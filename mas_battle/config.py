@@ -18,8 +18,8 @@ ROLE_ATTACKER = 1
 ROLE_HEALER = 2
 
 # Observation & network layout schema version
-OBS_VERSION = 1
-OBS_LAYOUT = "v1_2d_hier_et_gossip_ptr"
+OBS_VERSION = 2
+OBS_LAYOUT = "v2_2d_hier_et_gossip_ptr"
 
 # Fixed feature dimensions (completely decoupled from follower count N)
 NUM_SQUADS = 2

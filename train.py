@@ -26,6 +26,7 @@ from mas_battle.scripted import ScriptedLeaderPolicy
 from mas_battle.self_play import (
     JointTeamPolicy,
     PFSPOpponentPool,
+    compute_canonical_eval_signature,
     evaluate_canonical_team_score,
 )
 
@@ -242,6 +243,9 @@ def run_training(
     out_root = Path(out_dir) if out_dir else Path("results") / f"run_seed{seed}_{int(time.time())}"
     out_root.mkdir(parents=True, exist_ok=True)
     canon_file = canonical_path or canonical_best_model_path()
+    eval_sig = compute_canonical_eval_signature(
+        battle_cfg, scales=tuple(scale_list), games_per_anchor=eval_games_per_anchor, seed=2000
+    )
 
     learner_elo = 1000.0
     history: List[dict] = []
@@ -250,6 +254,11 @@ def run_training(
     best_follower_state = None
     best_leader_state = None
     best_leader_kind = "scripted"
+
+    # Keep the SAME opponent bound to each persistent scale env across continuation rollouts
+    # until a full match horizon completes, then reset cleanly when switching opponent (no mid-match swap!)
+    rollouts_per_opp_block = max(1, (battle_cfg.max_steps + rollout_steps - 1) // rollout_steps)
+    active_opp_per_scale: Dict[int, Optional[Tuple[object, JointTeamPolicy, int]]] = {n: None for n in scale_list}
 
     stages_to_run = (1, 2, 3) if stage == "all" else (int(stage),)
     stage_iter_map = {1: int(stage1_iters), 2: int(stage2_iters), 3: int(stage3_iters)}
@@ -260,10 +269,20 @@ def run_training(
         leader_kind = "learned" if st == 3 else "scripted"
         print(f"\n=== Stage {st} ({'Learned Leader' if leader_kind == 'learned' else 'Scripted Leader'}) | {n_iters} iters ===", flush=True)
 
+        # Reset active opponent bindings & envs at stage boundary so every match is pure within-stage
+        for n in scale_list:
+            active_opp_per_scale[n] = None
+
         if st == 2 and not any(not e.is_anchor for e in pool.entries):
-            pool.add_snapshot(f"s1_end", trainer.follower_actor, leader_kind="scripted", initial_elo=learner_elo)
+            pool.add_snapshot(
+                "s1_end", trainer.follower_actor, leader_kind="scripted",
+                initial_elo=learner_elo, eval_signature=eval_sig,
+            )
         if st == 3:
-            pool.add_snapshot(f"s2_end", trainer.follower_actor, leader_kind="scripted", initial_elo=learner_elo)
+            pool.add_snapshot(
+                "s2_end", trainer.follower_actor, leader_kind="scripted",
+                initial_elo=learner_elo, eval_signature=eval_sig,
+            )
 
         for local_i in range(1, n_iters + 1):
             global_iter += 1
@@ -277,13 +296,22 @@ def run_training(
             # paired evaluation swaps sides 50/50)
             learner_team = 0
 
-            # Select opponent
-            if st == 1:
-                anchors = [e for e in pool.entries if e.is_anchor]
-                opp_entry = anchors[(global_iter - 1) % len(anchors)]
-                opp_policy = pool.materialize(opp_entry, device=dev, ideal_broadcast=battle_cfg.ideal_broadcast)
+            # Bind one opponent per scale for a full match block (rollouts_per_opp_block); reset cleanly on opponent switch
+            bound = active_opp_per_scale[n_cur]
+            if bound is None or bound[2] >= rollouts_per_opp_block:
+                if st == 1:
+                    anchors = [e for e in pool.entries if e.is_anchor]
+                    opp_entry = anchors[(global_iter - 1) % len(anchors)]
+                    opp_policy = pool.materialize(opp_entry, device=dev, ideal_broadcast=battle_cfg.ideal_broadcast)
+                else:
+                    opp_entry, opp_policy = pool.sample_opponent(device=dev, ideal_broadcast=battle_cfg.ideal_broadcast)
+                reset_now = True
+                used_count = 1
             else:
-                opp_entry, opp_policy = pool.sample_opponent(device=dev, ideal_broadcast=battle_cfg.ideal_broadcast)
+                opp_entry, opp_policy, prev_used = bound
+                reset_now = False
+                used_count = prev_used + 1
+            active_opp_per_scale[n_cur] = (opp_entry, opp_policy, used_count)
 
             if st < 3:
                 batch, rstats = collect_on_policy_rollout(
@@ -293,7 +321,7 @@ def run_training(
                     scripted_leader=scripted_leader,
                     learner_team=learner_team,
                     seed=seed * 10000 + global_iter,
-                    reset_env=False,
+                    reset_env=reset_now,
                 )
                 ustats = trainer.update_follower(batch)
                 lstats = None
@@ -307,7 +335,7 @@ def run_training(
                     scripted_leader=scripted_leader,
                     learner_team=learner_team,
                     seed=seed * 10000 + global_iter,
-                    reset_env=False,
+                    reset_env=reset_now,
                 )
                 if update_leader_turn:
                     lstats = trainer.update_leader(batch)
@@ -329,6 +357,7 @@ def run_training(
                     leader_actor=trainer.leader_actor if leader_kind == "learned" else None,
                     leader_kind=leader_kind,
                     initial_elo=learner_elo,
+                    eval_signature=eval_sig,
                 )
 
             # Periodic anchor evaluation & best tracking

@@ -193,10 +193,12 @@ def _atomic_save_payload(path_str: str, payload: dict):
     finally:
         if tmp_file is not None:
             try:
-                tmp_file.close()
-                raw_file = getattr(tmp_file, "file", None)
-                if raw_file is not None and not raw_file.closed:
-                    raw_file.close()
+                try:
+                    tmp_file.close()
+                finally:
+                    raw_file = getattr(tmp_file, "file", None)
+                    if raw_file is not None and not raw_file.closed:
+                        raw_file.close()
             finally:
                 if not replaced:
                     try:
@@ -570,11 +572,17 @@ class TeamMAPPOTrainer:
         ticks_per_mb = max(1, min(TE, max(16, 1024 // max(1, N))))
         micro_cap = max(1, int(self.cfg.actor_microbatch_rows))
 
-        pi_losses, entropies, kls, team_kls, clips = [], [], [], [], []
+        pi_losses, entropies, team_kls = [], [], []
+        kl_weighted_sum = 0.0
+        clip_weighted_sum = 0.0
+        total_kl_rows = 0
+        max_mb_kl = 0.0
         early_stopped = False
 
         for _ in range(self.ppo_epochs):
             perm = torch.randperm(TE, device=self.device)
+            epoch_kl_sum = 0.0
+            epoch_rows = 0
             for start in range(0, TE, ticks_per_mb):
                 t_idx = perm[start : start + ticks_per_mb]
                 mb_alive = alive_flat[t_idx]  # (B_t, N)
@@ -604,10 +612,10 @@ class TeamMAPPOTrainer:
                 self.follower_opt.zero_grad(set_to_none=True)
                 total_pi = 0.0
                 total_ent = 0.0
-                total_kl_member = 0.0
+                mb_k3_sum = 0.0
                 total_kl_team = 0.0
-                total_clip = 0.0
-                m_act = act_self.shape[0]
+                mb_clip_sum = 0.0
+                m_act = int(act_self.shape[0])
 
                 for ms in range(0, m_act, micro_cap):
                     me = min(m_act, ms + micro_cap)
@@ -634,16 +642,26 @@ class TeamMAPPOTrainer:
                     with torch.no_grad():
                         total_pi += float(chunk_pi_loss.item())
                         total_ent += float(chunk_ent.item())
-                        # Member-mean KL is averaged strictly over total active follower rows m_act (not per-tick weighted!)
-                        total_kl_member += float(k3.sum().item()) / float(m_act)
+                        mb_k3_sum += float(k3.sum().item())
                         total_kl_team += float(k3.sum().item()) / mb_tick_denom
                         clipped = ((ratio - 1.0).abs() > self.clip_eps).to(torch.float32)
-                        total_clip += float(clipped.sum().item()) / float(m_act)
+                        mb_clip_sum += float(clipped.sum().item())
 
-                if total_kl_member > 1.5 * self.target_kl:
+                mb_kl_member = mb_k3_sum / float(m_act)
+                epoch_kl_sum += mb_k3_sum
+                epoch_rows += m_act
+                running_epoch_kl = epoch_kl_sum / float(epoch_rows)
+
+                kl_weighted_sum += mb_k3_sum
+                clip_weighted_sum += mb_clip_sum
+                total_kl_rows += m_act
+                max_mb_kl = max(max_mb_kl, mb_kl_member)
+                team_kls.append(total_kl_team)
+
+                # Guard against runaway KL using exact row-weighted epoch KL (prevents 1-row tail false stop
+                # AND ensures reported approx_kl is strictly consistent with early_stopped!)
+                if running_epoch_kl > 1.5 * self.target_kl:
                     self.follower_opt.zero_grad(set_to_none=True)
-                    kls.append(total_kl_member)
-                    team_kls.append(total_kl_team)
                     early_stopped = True
                     break
 
@@ -652,9 +670,6 @@ class TeamMAPPOTrainer:
 
                 pi_losses.append(total_pi)
                 entropies.append(total_ent)
-                kls.append(total_kl_member)
-                team_kls.append(total_kl_team)
-                clips.append(total_clip)
 
             if early_stopped:
                 break
@@ -663,9 +678,10 @@ class TeamMAPPOTrainer:
             "value_loss": v_loss,
             "policy_loss": float(np.mean(pi_losses)) if pi_losses else 0.0,
             "entropy": float(np.mean(entropies)) if entropies else 0.0,
-            "approx_kl": float(np.mean(kls)) if kls else 0.0,
+            "approx_kl": float(kl_weighted_sum / max(1, total_kl_rows)),
+            "max_mb_kl": float(max_mb_kl),
             "team_sum_kl": float(np.mean(team_kls)) if team_kls else 0.0,
-            "clip_frac": float(np.mean(clips)) if clips else 0.0,
+            "clip_frac": float(clip_weighted_sum / max(1, total_kl_rows)),
             "active_rows": float(alive_mask.sum().item()),
             "early_stopped": 1.0 if early_stopped else 0.0,
         }
