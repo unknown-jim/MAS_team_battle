@@ -496,7 +496,8 @@ def run_training(
     # Prevent stage snapshots in out_root from ever colliding with canonical_path:
     # 1) Check the literal directory entry (parent.resolve() + raw leaf name) so dangling symlinks are caught,
     #    because os.replace() replaces the symlink directory entry itself.
-    # 2) Use authoritative os.path.samefile() whenever both parent dirs exist (never false-positive on case-sensitive FS).
+    # 2) Use authoritative os.path.samefile() whenever both parent dirs exist, and compare the 4 reserved
+    #    stage snapshot names case-insensitively inside that same parent directory.
     out_root_resolved = out_root.resolve()
     canon_raw = Path(canon_file)
     canon_raw_parent = canon_raw.parent.resolve()
@@ -504,31 +505,17 @@ def run_training(
     reserved_stage_names = ("stage1_model.pt", "stage2_model.pt", "stage3_model.pt", "stage3_best_model.pt")
     reserved_lower = {name.lower() for name in reserved_stage_names}
 
-    # Detect whether out_root's filesystem is case-insensitive without writing anything
-    fs_case_insensitive = False
-    swapped_out = Path(str(out_root_resolved).swapcase())
-    if swapped_out != out_root_resolved and swapped_out.exists():
-        try:
-            fs_case_insensitive = os.path.samefile(out_root_resolved, swapped_out)
-        except OSError:
-            fs_case_insensitive = False
-
     def _same_dir(dir_a: Path, dir_b: Path) -> bool:
         if dir_a.exists() and dir_b.exists():
             try:
                 return os.path.samefile(dir_a, dir_b)
             except OSError:
                 return False
-        if dir_a == dir_b:
-            return True
-        return fs_case_insensitive and (str(dir_a).lower() == str(dir_b).lower())
-
-    def _matches_reserved_name(name: str) -> bool:
-        return (name.lower() in reserved_lower) if fs_case_insensitive else (name in reserved_stage_names)
+        return dir_a == dir_b
 
     collides = (
-        (_same_dir(canon_raw_parent, out_root_resolved) and _matches_reserved_name(canon_raw.name))
-        or (_same_dir(canon_resolved.parent, out_root_resolved) and _matches_reserved_name(canon_resolved.name))
+        (_same_dir(canon_raw_parent, out_root_resolved) and (canon_raw.name.lower() in reserved_lower))
+        or (_same_dir(canon_resolved.parent, out_root_resolved) and (canon_resolved.name.lower() in reserved_lower))
     )
     if not collides and canon_resolved.exists():
         for name in reserved_stage_names:
