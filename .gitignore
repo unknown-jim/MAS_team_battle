@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+/results/
+*.pt
+*.lock
+*.tmp
+!/models/
+!/models/best_team_mappo.pt
