@@ -168,6 +168,9 @@ def _module_weights_loadable(weights: object, template_module: nn.Module) -> boo
     try:
         probe = copy.deepcopy(template_module).to("cpu")
         probe.load_state_dict(weights, strict=True)
+        for p_tensor in probe.state_dict().values():
+            if (p_tensor.is_floating_point() or p_tensor.is_complex()) and not bool(torch.isfinite(p_tensor).all().item()):
+                return False
     except _OOM_TYPES:
         raise
     except RuntimeError as exc:
@@ -519,13 +522,17 @@ def load_team_checkpoint_for_training(
         if not isinstance(l_state, dict) or not _module_weights_loadable(l_state, leader_actor):
             raise ValueError(f"Checkpoint declares leader_kind='learned' but leader weights are missing or invalid: {path}")
 
-    follower_actor.load_state_dict(f_state, strict=True)
-    if leader_kind == "learned" and l_state is not None:
-        leader_actor.load_state_dict(l_state, strict=True)
-
+    # Parse ALL return metadata BEFORE committing weights so no exception can ever partially mutate actors
     raw_score = ckpt.get("canonical_score")
-    score_val = float(raw_score) if isinstance(raw_score, (int, float, np.number)) and not isinstance(raw_score, (bool, np.bool_)) and math.isfinite(float(raw_score)) else None
-    return {
+    score_val = None
+    if isinstance(raw_score, (int, float, np.number)) and not isinstance(raw_score, (bool, np.bool_)):
+        try:
+            cand_score = float(raw_score)
+        except OverflowError:
+            cand_score = float("nan")
+        if math.isfinite(cand_score):
+            score_val = cand_score
+    result = {
         "path": str(path),
         "leader_kind": str(leader_kind),
         "leader_style": str(leader_style),
@@ -534,6 +541,12 @@ def load_team_checkpoint_for_training(
         "eval_signature": "" if ckpt.get("eval_signature") is None else str(ckpt.get("eval_signature")),
         "canonical_score": score_val,
     }
+
+    follower_actor.load_state_dict(f_state, strict=True)
+    if leader_kind == "learned" and l_state is not None:
+        leader_actor.load_state_dict(l_state, strict=True)
+
+    return result
 
 
 def inspect_canonical_checkpoint(path: str) -> Optional[dict]:
@@ -894,6 +907,7 @@ class TeamMAPPOTrainer:
                 "team_sum_kl": 0.0,
                 "clip_frac": 0.0,
                 "active_rows": 0.0,
+                "opt_steps": 0.0,
                 "early_stopped": 0.0,
             }
 
@@ -920,6 +934,7 @@ class TeamMAPPOTrainer:
         total_kl_rows = 0
         last_epoch_kl = 0.0
         max_mb_kl = 0.0
+        opt_steps = 0
         early_stopped = False
 
         for _ in range(self.ppo_epochs):
@@ -1010,6 +1025,7 @@ class TeamMAPPOTrainer:
 
                 nn.utils.clip_grad_norm_(self.follower_actor.parameters(), self.max_grad_norm)
                 self.follower_opt.step()
+                opt_steps += 1
 
                 pi_losses.append(total_pi)
                 entropies.append(total_ent)
@@ -1026,6 +1042,7 @@ class TeamMAPPOTrainer:
             "team_sum_kl": float(np.mean(team_kls)) if team_kls else 0.0,
             "clip_frac": float(clip_weighted_sum / max(1, total_kl_rows)),
             "active_rows": float(alive_mask.sum().item()),
+            "opt_steps": float(opt_steps),
             "early_stopped": 1.0 if early_stopped else 0.0,
         }
 
@@ -1059,6 +1076,7 @@ class TeamMAPPOTrainer:
                 "move_entropy": 0.0,
                 "wp_entropy": 0.0,
                 "cmd_rows": 0.0,
+                "opt_steps": 0.0,
                 "early_stopped": 0.0,
             }
 
@@ -1077,6 +1095,7 @@ class TeamMAPPOTrainer:
         M_act = l_self.shape[0]
         mb_size = min(256, M_act)
         pi_losses, move_kls, wp_kls, move_ents, wp_ents = [], [], [], [], []
+        opt_steps = 0
         early_stopped = False
 
         for _ in range(self.ppo_epochs):
@@ -1121,6 +1140,7 @@ class TeamMAPPOTrainer:
                 loss.backward()
                 nn.utils.clip_grad_norm_(self.leader_actor.parameters(), self.max_grad_norm)
                 self.leader_opt.step()
+                opt_steps += 1
 
                 pi_losses.append(float(pi_loss.item()))
                 move_kls.append(float(k3_move.item()))
@@ -1139,5 +1159,6 @@ class TeamMAPPOTrainer:
             "move_entropy": float(np.mean(move_ents)) if move_ents else 0.0,
             "wp_entropy": float(np.mean(wp_ents)) if wp_ents else 0.0,
             "cmd_rows": float(act_cmd.sum().item()),
+            "opt_steps": float(opt_steps),
             "early_stopped": 1.0 if early_stopped else 0.0,
         }

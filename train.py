@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import json
+import os
 from pathlib import Path
 import random
 import time
@@ -492,14 +493,22 @@ def run_training(
     out_root.mkdir(parents=True, exist_ok=True)
     canon_file = canonical_path or canonical_best_model_path()
 
-    # Prevent stage snapshots in out_root from ever colliding with and clobbering canonical_path
+    # Prevent stage snapshots in out_root from ever colliding with canonical_path
+    # (checks ALL 4 reserved stage artifact names case-insensitively + samefile when present on disk)
+    out_root_resolved = out_root.resolve()
     canon_resolved = Path(canon_file).resolve()
-    stage_artifact_paths = {(out_root / f"stage{st}_model.pt").resolve() for st in stages_to_run}
-    if 3 in stages_to_run:
-        stage_artifact_paths.add((out_root / "stage3_best_model.pt").resolve())
-    if canon_resolved in stage_artifact_paths:
+    reserved_stage_names = ("stage1_model.pt", "stage2_model.pt", "stage3_model.pt", "stage3_best_model.pt")
+    reserved_lower = {name.lower() for name in reserved_stage_names}
+    collides = (canon_resolved.parent == out_root_resolved) and (canon_resolved.name.lower() in reserved_lower)
+    if not collides and canon_resolved.exists():
+        for name in reserved_stage_names:
+            cand = out_root_resolved / name
+            if cand.exists() and os.path.samefile(canon_resolved, cand):
+                collides = True
+                break
+    if collides:
         raise ValueError(
-            f"canonical_path ({canon_file}) must not collide with stage snapshot paths in out_dir ({out_root})"
+            f"canonical_path ({canon_file}) must not collide with reserved stage snapshot files in out_dir ({out_root})"
         )
 
     eval_sig = compute_canonical_eval_signature(
@@ -671,30 +680,49 @@ def run_training(
                 frozen_pool = list(pool.entries)
                 warm_rng = np.random.default_rng(seed * 53 + 7)
 
-                def _probe_heldout_value_mse(probe_seed: int) -> Dict[str, float]:
-                    per_scale_mse: Dict[str, float] = {}
-                    probe_rng = np.random.default_rng(probe_seed)
-                    for pn in scale_list:
-                        p_entry = pool.sample_entry_readonly(frozen_pool, probe_rng)
-                        p_opp = pool.materialize(p_entry, device=dev, ideal_broadcast=battle_cfg.ideal_broadcast)
-                        p_batch, _ = collect_on_policy_rollout(
-                            envs[pn], trainer, p_opp,
-                            rollout_steps=rollout_steps,
-                            leader_kind="learned",
-                            scripted_leader=scripted_leader,
-                            learner_team=0,
-                            seed=probe_seed * 17 + pn,
-                            reset_env=True,
-                        )
-                        _, p_ret = compute_team_gae(
-                            p_batch["rewards"], p_batch["values"], p_batch["next_values"],
-                            p_batch["terminated"], p_batch["done"],
-                            gamma=battle_cfg.gamma, gae_lambda=battle_cfg.gae_lambda,
-                        )
-                        per_scale_mse[str(pn)] = float(((p_batch["values"] - p_ret) ** 2).mean().item())
-                    return per_scale_mse
+                # Collect ONE fixed held-out rollout & fixed multi-step return target per scale BEFORE warmup,
+                # then evaluate the exact same (states, fixed targets) with value_net before & after warmup!
+                heldout_probes: Dict[str, Tuple[Dict[str, torch.Tensor], torch.Tensor]] = {}
+                probe_rng = np.random.default_rng(seed * 61 + 3)
+                for pn in scale_list:
+                    p_entry = pool.sample_entry_readonly(frozen_pool, probe_rng)
+                    p_opp = pool.materialize(p_entry, device=dev, ideal_broadcast=battle_cfg.ideal_broadcast)
+                    p_batch, _ = collect_on_policy_rollout(
+                        envs[pn], trainer, p_opp,
+                        rollout_steps=rollout_steps,
+                        leader_kind="learned",
+                        scripted_leader=scripted_leader,
+                        learner_team=0,
+                        seed=(seed * 61 + 3) * 17 + pn,
+                        reset_env=True,
+                    )
+                    _, p_fixed_ret = compute_team_gae(
+                        p_batch["rewards"], p_batch["values"], p_batch["next_values"],
+                        p_batch["terminated"], p_batch["done"],
+                        gamma=battle_cfg.gamma, gae_lambda=1.0,
+                    )
+                    heldout_probes[str(pn)] = (p_batch, p_fixed_ret.detach())
 
-                heldout_before = _probe_heldout_value_mse(seed * 61 + 3)
+                @torch.no_grad()
+                def _eval_fixed_heldout_mse() -> Dict[str, float]:
+                    out_mse: Dict[str, float] = {}
+                    for pn_str, (pb, p_ret) in heldout_probes.items():
+                        T_p, E_p = p_ret.shape
+                        N_p = T_p * E_p
+                        s_ent = pb["critic_self_entities"].reshape(N_p, *pb["critic_self_entities"].shape[2:])
+                        s_m = pb["critic_self_mask"].reshape(N_p, -1)
+                        o_ent = pb["critic_opp_entities"].reshape(N_p, *pb["critic_opp_entities"].shape[2:])
+                        o_m = pb["critic_opp_mask"].reshape(N_p, -1)
+                        g_feat = pb["critic_global"].reshape(N_p, -1)
+                        preds = []
+                        for st_i in range(0, N_p, 512):
+                            en_i = min(N_p, st_i + 512)
+                            preds.append(trainer.value_net(s_ent[st_i:en_i], s_m[st_i:en_i], o_ent[st_i:en_i], o_m[st_i:en_i], g_feat[st_i:en_i]))
+                        pred_v = torch.cat(preds, dim=0).reshape(T_p, E_p)
+                        out_mse[pn_str] = float(((pred_v - p_ret) ** 2).mean().item())
+                    return out_mse
+
+                heldout_before = _eval_fixed_heldout_mse()
                 mse_befores, mse_afters = [], []
                 warm_terms = 0.0
                 for w_i in range(int(stage3_critic_warmup_iters)):
@@ -725,7 +753,7 @@ def run_training(
                     mse_afters.append(c_st["mse_after"])
                     warm_terms += c_st["terminals"]
 
-                heldout_after = _probe_heldout_value_mse(seed * 61 + 3)
+                heldout_after = _eval_fixed_heldout_mse()
                 critic_report = {
                     "iters": int(stage3_critic_warmup_iters),
                     "train_mse_before_mean": float(np.mean(mse_befores)),
@@ -787,10 +815,14 @@ def run_training(
                 "comm_attempt_rate": float(ev0["mean_comm_attempt_rate"]),
                 "cmd_coverage": float(ev0["mean_cmd_coverage"]),
                 "rollout_wr": None,
+                "follower_ppo_calls": 0,
                 "follower_updates": 0,
+                "follower_opt_steps": 0,
                 "follower_kl": None,
                 "follower_early_stop_rate": None,
+                "leader_ppo_calls": 0,
                 "leader_updates": 0,
+                "leader_opt_steps": 0,
                 "leader_move_kl": None,
                 "leader_wp_kl": None,
                 "leader_early_stop_rate": None,
@@ -829,12 +861,15 @@ def run_training(
                     metrics=rec0,
                 )
 
-        # Per-eval-window PPO diagnostic accumulators (distinguishes "not updated" None vs updated 0.0 + tracks early_stop)
+        # Per-eval-window PPO diagnostic accumulators:
+        # separates ppo_calls (attempts), updates (calls with >=1 opt step), total opt_steps, and KL/early_stop
         win_f_kls: List[float] = []
         win_f_es: List[float] = []
+        win_f_opt_steps: List[int] = []
         win_l_move_kls: List[float] = []
         win_l_wp_kls: List[float] = []
         win_l_es: List[float] = []
+        win_l_opt_steps: List[int] = []
 
         for local_i in range(1, n_iters + 1):
             global_iter += 1
@@ -913,10 +948,12 @@ def run_training(
             if ustats is not None:
                 win_f_kls.append(float(ustats["approx_kl"]))
                 win_f_es.append(float(ustats["early_stopped"]))
+                win_f_opt_steps.append(int(ustats.get("opt_steps", 0.0)))
             if lstats is not None:
                 win_l_move_kls.append(float(lstats["move_kl"]))
                 win_l_wp_kls.append(float(lstats["wp_kl"]))
                 win_l_es.append(float(lstats["early_stopped"]))
+                win_l_opt_steps.append(int(lstats.get("opt_steps", 0.0)))
 
             if rstats["episodes"] > 0:
                 learner_elo = pool.record_result(
@@ -959,10 +996,14 @@ def run_training(
                     "comm_attempt_rate": float(ev["mean_comm_attempt_rate"]),
                     "cmd_coverage": float(ev["mean_cmd_coverage"]),
                     "rollout_wr": float(rstats["score_rate"]),
-                    "follower_updates": int(len(win_f_kls)),
+                    "follower_ppo_calls": int(len(win_f_kls)),
+                    "follower_updates": int(sum(1 for s in win_f_opt_steps if s > 0)),
+                    "follower_opt_steps": int(sum(win_f_opt_steps)),
                     "follower_kl": float(np.mean(win_f_kls)) if win_f_kls else None,
                     "follower_early_stop_rate": float(np.mean(win_f_es)) if win_f_es else None,
-                    "leader_updates": int(len(win_l_move_kls)),
+                    "leader_ppo_calls": int(len(win_l_move_kls)),
+                    "leader_updates": int(sum(1 for s in win_l_opt_steps if s > 0)),
+                    "leader_opt_steps": int(sum(win_l_opt_steps)),
                     "leader_move_kl": float(np.mean(win_l_move_kls)) if win_l_move_kls else None,
                     "leader_wp_kl": float(np.mean(win_l_wp_kls)) if win_l_wp_kls else None,
                     "leader_early_stop_rate": float(np.mean(win_l_es)) if win_l_es else None,
@@ -970,9 +1011,11 @@ def run_training(
                 }
                 win_f_kls.clear()
                 win_f_es.clear()
+                win_f_opt_steps.clear()
                 win_l_move_kls.clear()
                 win_l_wp_kls.clear()
                 win_l_es.clear()
+                win_l_opt_steps.clear()
 
                 history.append(rec)
                 print(
