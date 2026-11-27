@@ -34,7 +34,7 @@ from .config import (
     OBS_VERSION,
 )
 
-BETA_EPS = 1e-6
+BETA_EPS = 1e-5
 TANH_EPS = 1e-6
 
 
@@ -111,7 +111,7 @@ class _MaskedCrossEntityAttention(nn.Module):
 class FollowerHybridActor(nn.Module):
     """Decentralized scale-invariant Follower policy with hybrid continuous + Entity-Pointer outputs."""
 
-    def __init__(self, hidden_dim: int = 128, num_heads: int = 4):
+    def __init__(self, hidden_dim: int = 128, num_heads: int = 4, *, init_weights: bool = True):
         super().__init__()
         self.hidden_dim = int(hidden_dim)
         self.num_heads = int(num_heads)
@@ -154,7 +154,8 @@ class FollowerHybridActor(nn.Module):
         self.skill_query = nn.Linear(D, D)
         self.skill_key = nn.Linear(D, D)
 
-        self._init_weights()
+        if init_weights:
+            self._init_weights()
 
     def _init_weights(self):
         self.apply(lambda m: _ortho_init(m, gain=math.sqrt(2.0)))
@@ -317,9 +318,9 @@ class LeaderActor(nn.Module):
         self.ally_enc = nn.Sequential(nn.Linear(ENTITY_FEAT_DIM, D // 2), nn.Tanh())
         self.enemy_enc = nn.Sequential(nn.Linear(ENTITY_FEAT_DIM, D // 2), nn.Tanh())
 
-        # D (self) + D (ally mean+max) + D (enemy mean+max) = 3*D
+        # D (self) + D (ally mean+max) + D (enemy mean+max) + 2 (explicit visible counts) = 3*D + 2
         self.trunk = nn.Sequential(
-            nn.Linear(D * 3, D),
+            nn.Linear(D * 3 + 2, D),
             nn.LayerNorm(D),
             nn.Tanh(),
             nn.Linear(D, D),
@@ -353,7 +354,9 @@ class LeaderActor(nn.Module):
         h_self = self.self_enc(leader_self)
         h_a = _masked_mean_max(self.ally_enc(leader_ally_feats), leader_ally_mask)
         h_e = _masked_mean_max(self.enemy_enc(leader_enemy_feats), leader_enemy_mask)
-        h = self.trunk(torch.cat([h_self, h_a, h_e], dim=-1))
+        ally_cnt = leader_ally_mask.to(leader_self.dtype).sum(dim=-1, keepdim=True) / 20.0
+        enemy_cnt = leader_enemy_mask.to(leader_self.dtype).sum(dim=-1, keepdim=True) / 20.0
+        h = self.trunk(torch.cat([h_self, h_a, h_e, ally_cnt, enemy_cnt], dim=-1))
 
         m_dist = Normal(self.move_mean(h), torch.exp(torch.clamp(self.move_log_std(h), -4.0, 1.0)))
         w_dist = Normal(self.wp_mean(h), torch.exp(torch.clamp(self.wp_log_std(h), -4.0, 1.0)))
@@ -412,11 +415,15 @@ class LeaderActor(nn.Module):
         )
         logp_move = _tanh_normal_log_prob(m_dist, pre_move)
         ent_move = m_dist.entropy().sum(dim=-1)
-        logp_wp_raw = _tanh_normal_log_prob(w_dist, pre_wp)
-        ent_wp_raw = w_dist.entropy().sum(dim=-1)
 
-        logp_wp = torch.where(cmd_active, logp_wp_raw, torch.zeros_like(logp_wp_raw))
-        ent_wp = torch.where(cmd_active, ent_wp_raw, torch.zeros_like(ent_wp_raw))
+        # Evaluate waypoint distribution STRICTLY on cmd_active rows so inactive pre_wp (even NaN) never leaks
+        logp_wp = torch.zeros_like(logp_move)
+        ent_wp = torch.zeros_like(ent_move)
+        if cmd_active.any():
+            sub_dist = Normal(w_dist.loc[cmd_active], w_dist.scale[cmd_active])
+            logp_wp[cmd_active] = _tanh_normal_log_prob(sub_dist, pre_wp[cmd_active])
+            ent_wp[cmd_active] = sub_dist.entropy().sum(dim=-1)
+
         return {
             "logp": logp_move + logp_wp,
             "logp_move": logp_move,

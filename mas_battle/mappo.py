@@ -193,8 +193,10 @@ def _atomic_save_payload(path_str: str, payload: dict):
     finally:
         if tmp_file is not None:
             try:
-                if not tmp_file.closed:
-                    tmp_file.close()
+                tmp_file.close()
+                raw_file = getattr(tmp_file, "file", None)
+                if raw_file is not None and not raw_file.closed:
+                    raw_file.close()
             finally:
                 if not replaced:
                     try:
@@ -261,6 +263,11 @@ def save_canonical_team_checkpoint(
         raise ValueError(f"leader_kind must be 'scripted' or 'learned', got {leader_kind!r}")
     if leader_kind == "learned" and leader_actor is None:
         raise ValueError("leader_actor must be provided when leader_kind='learned'")
+    if leader_kind == "learned" and leader_actor is not None and int(leader_actor.hidden_dim) != int(follower_actor.hidden_dim):
+        raise ValueError(
+            f"leader_actor.hidden_dim ({leader_actor.hidden_dim}) must match "
+            f"follower_actor.hidden_dim ({follower_actor.hidden_dim})"
+        )
     if isinstance(score, (bool, np.bool_)) or not isinstance(score, (int, float, np.number)) or not math.isfinite(float(score)):
         raise ValueError(f"score must be a finite number, got {score!r}")
 
@@ -298,24 +305,43 @@ def save_canonical_team_checkpoint(
                     reason = "schema_changed_or_unreadable"
 
             if existing is not None:
-                f_ok = _module_weights_loadable(existing.get("follower"), follower_actor)
-                l_ok = True
-                if existing.get("leader_kind") == "learned":
-                    if leader_actor is not None:
-                        l_ok = _module_weights_loadable(existing.get("leader"), leader_actor)
+                ex_h = existing.get("hidden_dim")
+                ex_nh = existing.get("num_heads")
+                valid_dims = (
+                    isinstance(ex_h, int) and not isinstance(ex_h, bool) and ex_h > 0
+                    and isinstance(ex_nh, int) and not isinstance(ex_nh, bool) and ex_nh > 0
+                    and (ex_h % ex_nh == 0)
+                )
+                f_ok = False
+                l_ok = False
+                if valid_dims:
+                    if ex_h == follower_actor.hidden_dim and ex_nh == follower_actor.num_heads:
+                        f_ok = _module_weights_loadable(existing.get("follower"), follower_actor)
                     else:
                         with torch.device("meta"):
-                            tmp_l = LeaderActor(
-                                hidden_dim=int(existing.get("hidden_dim", follower_actor.hidden_dim)),
-                                init_weights=False,
-                            )
-                        tmp_l = tmp_l.to_empty(device="cpu")
-                        l_ok = _module_weights_loadable(existing.get("leader"), tmp_l)
+                            tmp_f = FollowerHybridActor(hidden_dim=ex_h, num_heads=ex_nh, init_weights=False)
+                        tmp_f = tmp_f.to_empty(device="cpu")
+                        f_ok = _module_weights_loadable(existing.get("follower"), tmp_f)
 
-                same_core_schema = (
+                    if existing.get("leader_kind") == "learned":
+                        if leader_actor is not None and ex_h == leader_actor.hidden_dim:
+                            l_ok = _module_weights_loadable(existing.get("leader"), leader_actor)
+                        else:
+                            with torch.device("meta"):
+                                tmp_l = LeaderActor(hidden_dim=ex_h, init_weights=False)
+                            tmp_l = tmp_l.to_empty(device="cpu")
+                            l_ok = _module_weights_loadable(existing.get("leader"), tmp_l)
+                    elif existing.get("leader_kind") == "scripted":
+                        l_ok = True
+
+                # Protocol compatibility checks obs/algorithm contract; differing hidden_dim MUST NOT bypass eval_signature or score gate!
+                same_protocol = (
                     f_ok
                     and l_ok
-                    and all(existing.get(k) == expected_schema[k] for k in ("algorithm", "obs_version", "obs_layout", "hidden_dim", "num_heads", "k_ctx_allies", "k_ctx_enemies", "k_skill_cands"))
+                    and all(
+                        existing.get(k) == expected_schema[k]
+                        for k in ("algorithm", "obs_version", "obs_layout", "k_ctx_allies", "k_ctx_enemies", "k_skill_cands")
+                    )
                 )
                 raw_prev = existing.get("canonical_score")
                 valid_prev = (
@@ -323,7 +349,7 @@ def save_canonical_team_checkpoint(
                     and isinstance(raw_prev, (int, float, np.number))
                     and math.isfinite(float(raw_prev))
                 )
-                if same_core_schema and valid_prev:
+                if same_protocol and valid_prev:
                     previous_score = float(raw_prev)
                     prev_sig = "" if existing.get("eval_signature") is None else str(existing.get("eval_signature"))
                     if cur_sig != prev_sig and not allow_eval_signature_replace:
@@ -608,13 +634,16 @@ class TeamMAPPOTrainer:
                     with torch.no_grad():
                         total_pi += float(chunk_pi_loss.item())
                         total_ent += float(chunk_ent.item())
-                        total_kl_member += float((k3 * w_chunk).sum().item())
-                        total_kl_team += float((k3.sum().item()) / mb_tick_denom)
+                        # Member-mean KL is averaged strictly over total active follower rows m_act (not per-tick weighted!)
+                        total_kl_member += float(k3.sum().item()) / float(m_act)
+                        total_kl_team += float(k3.sum().item()) / mb_tick_denom
                         clipped = ((ratio - 1.0).abs() > self.clip_eps).to(torch.float32)
-                        total_clip += float((clipped * w_chunk).sum().item())
+                        total_clip += float(clipped.sum().item()) / float(m_act)
 
                 if total_kl_member > 1.5 * self.target_kl:
                     self.follower_opt.zero_grad(set_to_none=True)
+                    kls.append(total_kl_member)
+                    team_kls.append(total_kl_team)
                     early_stopped = True
                     break
 
@@ -711,8 +740,10 @@ class TeamMAPPOTrainer:
                     k3_wp = torch.zeros((), device=self.device)
                     wp_ent_val = torch.zeros((), device=self.device)
 
-                # Independent KL early-stopping guards (P1-6)
+                # Independent KL early-stopping guards (P1-6); record triggering KL before breaking!
                 if float(k3_move.item()) > 1.5 * self.target_kl or float(k3_wp.item()) > 1.5 * self.leader_wp_target_kl:
+                    move_kls.append(float(k3_move.item()))
+                    wp_kls.append(float(k3_wp.item()))
                     early_stopped = True
                     break
 

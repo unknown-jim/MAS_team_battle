@@ -49,10 +49,15 @@ def collect_on_policy_rollout(
     scripted_leader: ScriptedLeaderPolicy,
     learner_team: int = 0,
     seed: Optional[int] = None,
+    reset_env: bool = False,
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, float]]:
-    """Collect a strictly on-policy rollout for `learner_team` using `auto_reset=False` for exact bootstrap."""
+    """Collect a strictly on-policy rollout for `learner_team` using `auto_reset=False`.
+
+    When `reset_env=False` (default), continues from the environment's current ongoing
+    episodes so multi-rollout trajectories naturally reach max_steps (e.g. 250) timeouts.
+    """
     opp_team = 1 - learner_team
-    obs = env.reset(seed=seed, symmetric=True)
+    obs = env.reset(seed=seed, symmetric=True) if reset_env else env.get_observations()
     T = int(rollout_steps)
     E = env.num_envs
     device = env.device
@@ -226,11 +231,12 @@ def run_training(
     scripted_leader = ScriptedLeaderPolicy("balanced")
     pool = PFSPOpponentPool(battle_cfg.hidden_dim, battle_cfg.num_heads, seed=seed + 7)
 
-    # Pre-build persistent envs per scale (auto_reset=False for exact bootstrap)
-    envs = {
-        int(n): BatchedTeamBattleEnv(num_followers=int(n), num_envs=num_envs, config=battle_cfg, device=dev, auto_reset=False)
-        for n in scales
-    }
+    # Pre-build persistent envs per scale (auto_reset=False for exact bootstrap & cross-rollout continuation)
+    envs = {}
+    for n in scales:
+        e_obj = BatchedTeamBattleEnv(num_followers=int(n), num_envs=num_envs, config=battle_cfg, device=dev, auto_reset=False)
+        e_obj.reset(seed=seed * 100 + int(n), symmetric=True)
+        envs[int(n)] = e_obj
     scale_list = [int(n) for n in scales]
 
     out_root = Path(out_dir) if out_dir else Path("results") / f"run_seed{seed}_{int(time.time())}"
@@ -261,9 +267,15 @@ def run_training(
 
         for local_i in range(1, n_iters + 1):
             global_iter += 1
-            n_cur = scale_list[(global_iter - 1) % len(scale_list)]
+            if st < 3:
+                n_cur = scale_list[(global_iter - 1) % len(scale_list)]
+            else:
+                # Decouple scale cycling from Follower/Leader alternation so BOTH get every scale!
+                n_cur = scale_list[((local_i - 1) // 2) % len(scale_list)]
             env = envs[n_cur]
-            learner_team = (global_iter - 1) % 2  # Alternate Blue/Red side to guarantee symmetry
+            # Keep learner on team 0 during multi-rollout continuation (exact 180-deg symmetry proven in env tests;
+            # paired evaluation swaps sides 50/50)
+            learner_team = 0
 
             # Select opponent
             if st == 1:
@@ -281,6 +293,7 @@ def run_training(
                     scripted_leader=scripted_leader,
                     learner_team=learner_team,
                     seed=seed * 10000 + global_iter,
+                    reset_env=False,
                 )
                 ustats = trainer.update_follower(batch)
                 lstats = None
@@ -294,6 +307,7 @@ def run_training(
                     scripted_leader=scripted_leader,
                     learner_team=learner_team,
                     seed=seed * 10000 + global_iter,
+                    reset_env=False,
                 )
                 if update_leader_turn:
                     lstats = trainer.update_leader(batch)

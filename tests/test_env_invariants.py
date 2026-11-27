@@ -189,6 +189,19 @@ class EnvInvariantTests(unittest.TestCase):
         self.assertEqual(int(info["invalid_skill_attempts"][0, 0].item()), 0)
         self.assertAlmostEqual(float(env.hp[0, 0, injured_id].item()), 55.0, places=5)
 
+        # R1 regression: 7 injured allies — lowest hp_frac (94%) at dist 3.95 MUST beat six 97% allies at dist 0..0.1!
+        env.reset(seed=6)
+        env.pos[0, 0, healer_a] = torch.tensor([0.0, 0.0])
+        for k, aid in enumerate(others[:6]):
+            env.pos[0, 0, aid] = torch.tensor([0.02 * k, 0.0])
+            env.hp[0, 0, aid] = 0.97 * env.max_hp[aid]
+        env.pos[0, 0, injured_id] = torch.tensor([3.95, 0.0])
+        env.hp[0, 0, injured_id] = 0.94 * env.max_hp[injured_id]
+        for aid in others[7:]:
+            env.pos[0, 0, aid] = torch.tensor([-9.0, -9.0])
+        obs_lex = env.get_observations()
+        self.assertEqual(int(obs_lex["skill_cand_ids"][0, 0, f_idx, 0].item()), injured_id)
+
     def test_net_combat_simultaneous_damage_and_heal_and_potential_shaping_invariance(self):
         cfg = BattleConfig(attack_range=4.0, heal_range=4.0, attack_damage=18.0, heal_amount=15.0, ideal_broadcast=True, gamma=0.99)
         env1 = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg, device="cpu", auto_reset=False)

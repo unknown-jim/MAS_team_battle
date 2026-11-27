@@ -269,37 +269,28 @@ class BatchedTeamBattleEnv:
         hp_f = tgt_hp_frac.unsqueeze(1).expand(E, N, A)
         roles_f = tgt_roles.to(torch.float32).view(1, 1, A).expand(E, N, A)
 
-        # Deterministic tie-breaking using canonical observable features first:
-        # primary: hp_frac (if prioritize_low_hp) or dist; secondary: dist, rel_x, rel_y, hp_frac, role
-        # Pack into a single high-precision float64 sort key for exact deterministic ordering on CPU/GPU
-        dist_64 = dist.to(torch.float64)
-        rx_64 = (rel_pos[..., 0].to(torch.float64) + 25.0) / 50.0
-        ry_64 = (rel_pos[..., 1].to(torch.float64) + 25.0) / 50.0
-        hp_64 = hp_f.to(torch.float64)
-        role_64 = roles_f.to(torch.float64) / 4.0
+        # Exact multi-pass stable lexicographic sort (least-significant key -> most-significant key)
+        # Guarantees lower hp_frac is NEVER overridden by distance when prioritize_low_hp=True!
+        idx = torch.arange(A, device=self.device).view(1, 1, A).expand(E, N, A)
 
+        def _stable_pass(cur_idx: torch.Tensor, key_tensor: torch.Tensor) -> torch.Tensor:
+            gathered = torch.gather(key_tensor, -1, cur_idx)
+            order = torch.argsort(gathered, dim=-1, stable=True)
+            return torch.gather(cur_idx, -1, order)
+
+        idx = _stable_pass(idx, roles_f)
+        idx = _stable_pass(idx, rel_pos[..., 1])
+        idx = _stable_pass(idx, rel_pos[..., 0])
         if prioritize_low_hp:
-            key = (
-                hp_64 * 1e4
-                + dist_64 * 1e2
-                + rx_64 * 1e-1
-                + ry_64 * 1e-4
-                + role_64 * 1e-7
-            )
+            idx = _stable_pass(idx, dist)
+            idx = _stable_pass(idx, hp_f)
         else:
-            key = (
-                dist_64 * 1e4
-                + hp_64 * 1e1
-                + rx_64 * 1e-2
-                + ry_64 * 1e-5
-                + role_64 * 1e-8
-            )
-
-        big = torch.full_like(key, 1e12)
-        sort_key = torch.where(valid_mask, key, big)
+            idx = _stable_pass(idx, hp_f)
+            idx = _stable_pass(idx, dist)
+        idx = _stable_pass(idx, (~valid_mask).to(torch.int8))
 
         k_eff = min(k_slots, A)
-        _, top_idx = torch.topk(sort_key, k=k_eff, dim=-1, largest=False, sorted=True)  # (E, N, k_eff)
+        top_idx = idx[..., :k_eff]  # (E, N, k_eff)
         top_valid = torch.gather(valid_mask, -1, top_idx)  # (E, N, k_eff)
 
         idx_2 = top_idx.unsqueeze(-1).expand(E, N, k_eff, 2)
@@ -664,6 +655,7 @@ class BatchedTeamBattleEnv:
                     l_wp_c[:, 0] / self.cfg.arena_half,
                     l_wp_c[:, 1] / self.cfg.arena_half,
                     opp_wp_c[:, 0] / self.cfg.arena_half,
+                    opp_wp_c[:, 1] / self.cfg.arena_half,
                 ],
                 dim=-1,
             )

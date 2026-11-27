@@ -31,7 +31,7 @@ FOLLOWER_SELF_DIM = 21
 ENTITY_FEAT_DIM = 10
 LEADER_SELF_DIM = 14
 CRITIC_ENTITY_DIM = 15
-CRITIC_GLOBAL_DIM = 14
+CRITIC_GLOBAL_DIM = 16
 
 
 def assign_squads_and_roles(num_followers: int) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:

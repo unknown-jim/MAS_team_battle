@@ -131,6 +131,61 @@ class MAPPOInvariantTests(unittest.TestCase):
             trainer.leader_actor.wp_mean.bias.add_(1.5)
         l_stats = trainer.update_leader(batch)
         self.assertEqual(l_stats["early_stopped"], 1.0)
+        # Triggering wp_kl must be recorded (not 0.0!)
+        self.assertGreater(l_stats["wp_kl"], 1.5 * trainer.leader_wp_target_kl)
+
+        # Inactive pre_wp filled with NaN must NOT raise ValueError
+        bad_batch = {k: v.clone() for k, v in batch.items()}
+        bad_batch["leader_pre_wp"][~bad_batch["cmd_active"]] = float("nan")
+        l_stats_nan = trainer.update_leader(bad_batch)
+        self.assertTrue(torch.isfinite(torch.tensor(l_stats_nan["wp_kl"])))
+
+    def test_r1_fixes_rollout_continuation_width_gate_and_pfsp_draws(self):
+        # 1) Multi-rollout continuation reaches max_steps=250 timeout naturally
+        cfg = BattleConfig(max_steps=250, attack_damage=0.0, hidden_dim=32)
+        env = BatchedTeamBattleEnv(num_followers=6, num_envs=2, config=cfg, device="cpu", auto_reset=False)
+        env.reset(seed=99)
+        trainer = TeamMAPPOTrainer(cfg, device="cpu", ppo_epochs=1)
+        opp = JointTeamPolicy.scripted("balanced")
+        s_lead = ScriptedLeaderPolicy("balanced")
+        _, st1 = collect_on_policy_rollout(env, trainer, opp, rollout_steps=128, leader_kind="scripted", scripted_leader=s_lead, reset_env=False)
+        _, st2 = collect_on_policy_rollout(env, trainer, opp, rollout_steps=128, leader_kind="scripted", scripted_leader=s_lead, reset_env=False)
+        self.assertEqual(st1["episodes"], 0.0)
+        self.assertEqual(st2["episodes"], 2.0)
+
+        # 2) Different network width must NOT bypass eval_signature or score protection; mismatched follower/leader rejected
+        f32 = FollowerHybridActor(hidden_dim=32, num_heads=4)
+        l32 = LeaderActor(hidden_dim=32)
+        f64 = FollowerHybridActor(hidden_dim=64, num_heads=4)
+        l64 = LeaderActor(hidden_dim=64)
+        with TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "best_team_mappo.pt"
+            save_canonical_team_checkpoint(str(ckpt), f32, leader_actor=l32, leader_kind="learned", score=100.0, eval_signature="sig_32")
+            orig = ckpt.read_bytes()
+
+            r_diff_sig = save_canonical_team_checkpoint(str(ckpt), f64, leader_actor=l64, leader_kind="learned", score=1.0, eval_signature="sig_64")
+            self.assertFalse(r_diff_sig["updated"])
+            self.assertEqual(r_diff_sig["reason"], "eval_signature_mismatch")
+            self.assertEqual(ckpt.read_bytes(), orig)
+
+            r_diff_low = save_canonical_team_checkpoint(str(ckpt), f64, leader_actor=l64, leader_kind="learned", score=1.0, eval_signature="sig_32")
+            self.assertFalse(r_diff_low["updated"])
+            self.assertEqual(r_diff_low["reason"], "existing_better_or_equal")
+            self.assertEqual(ckpt.read_bytes(), orig)
+
+            with self.assertRaises(ValueError):
+                save_canonical_team_checkpoint(str(ckpt), f32, leader_actor=l64, leader_kind="learned", score=200.0, eval_signature="sig_32")
+            self.assertEqual(ckpt.read_bytes(), orig)
+
+        # 3) PFSP fractional draw accounting is invariant to batching
+        from mas_battle.self_play import PFSPOpponentPool
+        p1 = PFSPOpponentPool(32, 4)
+        p2 = PFSPOpponentPool(32, 4)
+        p1.record_result(p1.entries[0], 2.0, 4, 1000.0)
+        for _ in range(4):
+            p2.record_result(p2.entries[0], 0.5, 1, 1000.0)
+        self.assertAlmostEqual(p1.entries[0].wins_against, 2.0, places=6)
+        self.assertAlmostEqual(p2.entries[0].wins_against, 2.0, places=6)
 
     def test_canonical_checkpoint_protections_stat_eio_short_read_oom_and_zero_rng(self):
         f_actor = FollowerHybridActor(hidden_dim=32, num_heads=4)

@@ -151,9 +151,11 @@ class PFSPPoolEntry:
     leader_style: str = "balanced"
     follower_style: str = "balanced"
     elo: float = 1000.0
-    wins_against: int = 0
+    wins_against: float = 0.0
     games_against: int = 0
     is_anchor: bool = False
+    schema: Optional[dict] = None
+    eval_signature: str = ""
 
 
 class PFSPOpponentPool:
@@ -192,7 +194,11 @@ class PFSPOpponentPool:
         leader_kind: str = "scripted",
         leader_style: str = "balanced",
         initial_elo: float = 1000.0,
+        schema: Optional[dict] = None,
+        eval_signature: str = "",
     ):
+        from .mappo import _checkpoint_schema
+
         f_state = {k: v.detach().cpu().clone() for k, v in follower_actor.state_dict().items()}
         l_state = (
             {k: v.detach().cpu().clone() for k, v in leader_actor.state_dict().items()}
@@ -208,6 +214,8 @@ class PFSPOpponentPool:
             leader_style=leader_style,
             elo=float(initial_elo),
             is_anchor=False,
+            schema=dict(schema) if schema is not None else _checkpoint_schema(follower_actor, leader_kind),
+            eval_signature=str(eval_signature),
         )
         self.entries.append(entry)
         # Keep all anchors + most recent max_snapshots learned entries
@@ -268,7 +276,7 @@ class PFSPOpponentPool:
     def record_result(self, entry: PFSPPoolEntry, learner_wins: float, total_games: int, learner_elo: float, k_factor: float = 24.0) -> float:
         if total_games <= 0:
             return learner_elo
-        entry.wins_against += int(round(learner_wins))
+        entry.wins_against += float(learner_wins)
         entry.games_against += int(total_games)
         score = float(learner_wins) / float(total_games)
         expected = 1.0 / (1.0 + 10.0 ** ((entry.elo - learner_elo) / 400.0))

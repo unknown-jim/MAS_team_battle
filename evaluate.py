@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -88,14 +89,10 @@ def evaluate_checkpoint_suite(
             "per_anchor": per_anchor,
         })
 
-    # Paired transmission ablation (P1-2): same frozen weights, paired seeds & opponents, switching only delivery
+    # Paired transmission ablation (P1-2): preserve ALL caller base_cfg fields, toggling ONLY ideal_broadcast
     opp_bal = JointTeamPolicy.scripted("balanced")
-    cfg_gossip = BattleConfig(
-        max_steps=base_cfg.max_steps, hidden_dim=base_cfg.hidden_dim, ideal_broadcast=False
-    )
-    cfg_ideal = BattleConfig(
-        max_steps=base_cfg.max_steps, hidden_dim=base_cfg.hidden_dim, ideal_broadcast=True
-    )
+    cfg_gossip = replace(base_cfg, ideal_broadcast=False)
+    cfg_ideal = replace(base_cfg, ideal_broadcast=True)
     policy_ideal = JointTeamPolicy.from_checkpoint(ckpt_path, device=dev, ideal_broadcast=True, policy_id="learner_ideal")
 
     ab_gossip = evaluate_matchup(
