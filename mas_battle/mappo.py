@@ -1,0 +1,753 @@
+"""Masked Per-Agent CTDE-MAPPO for Follower & Leader + hardened canonical checkpoint persistence.
+
+Implements all DEA Step 1.5 Red Team v2 invariants:
+- Team-level GAE computed strictly once per (env, tick):
+    bootstrap_mask = 1 - terminated (finite-horizon 250-step & KO are true terminal)
+    gae_cont_mask  = 1 - done       (never leaks GAE across episode resets)
+- Team-level advantage normalization across (E, T) with population std (unbiased=False)
+  so larger teams never dominate advantage statistics.
+- Active-row selection BEFORE distribution evaluation (zero NaN from dead/inactive rows).
+- Per-team-tick actor weighting + exact weighted microbatching (<= 4096 rows).
+- Independent KL early-stopping thresholds for Leader movement vs slow waypoint head.
+- Hardened single canonical checkpoint persistence (`models/best_team_mappo.pt`):
+  cross-process flock + thread lock, atomic NamedTemporaryFile with close-interrupt-safe
+  cleanup, os.stat/fstat EIO propagation, short-read re-verification, typed OOM protection,
+  and zero-RNG copy.deepcopy strict loadability verification.
+"""
+
+from __future__ import annotations
+
+import copy
+from contextlib import contextmanager
+import io
+import math
+import os
+import pickle
+import stat
+import struct
+import tempfile
+from threading import Lock
+from typing import Dict, List, Optional, Tuple
+import zipfile
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+
+from .config import (
+    BattleConfig,
+    DEFAULT_DEVICE,
+    K_CTX_ALLIES,
+    K_CTX_ENEMIES,
+    K_SKILL_CANDS,
+    OBS_LAYOUT,
+    OBS_VERSION,
+)
+from .networks import FollowerHybridActor, LeaderActor, TeamSetValue
+
+_CANONICAL_LOCKS_GUARD = Lock()
+_CANONICAL_THREAD_LOCKS: Dict[str, Lock] = {}
+
+_OOM_TYPES = tuple(
+    exc
+    for exc in (
+        MemoryError,
+        getattr(torch, "OutOfMemoryError", None),
+        getattr(torch.cuda, "OutOfMemoryError", None),
+    )
+    if isinstance(exc, type) and issubclass(exc, BaseException)
+)
+
+
+@contextmanager
+def _canonical_file_lock(path_str: str):
+    abs_path = os.path.abspath(path_str)
+    parent = os.path.dirname(abs_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    lock_path = os.path.join(parent, f".{os.path.basename(abs_path)}.lock")
+    with _CANONICAL_LOCKS_GUARD:
+        tlock = _CANONICAL_THREAD_LOCKS.setdefault(abs_path, Lock())
+    with tlock:
+        if fcntl is None:
+            yield
+            return
+        with open(lock_path, "a+") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _to_builtin_primitive(val):
+    if val is None or isinstance(val, bool):
+        return val
+    if isinstance(val, np.bool_):
+        return bool(val)
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, (float, np.floating)):
+        v = float(val)
+        return v if math.isfinite(v) else None
+    if isinstance(val, (str, np.str_)):
+        return str(val)
+    return None
+
+
+def _read_file_bytes_exact(path_str: str) -> bytes:
+    with open(path_str, "rb") as f:
+        expected_size = None
+        try:
+            fd = f.fileno()
+        except (AttributeError, io.UnsupportedOperation):
+            fd = None
+        if isinstance(fd, int) and fd >= 0:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode):
+                expected_size = int(st.st_size)
+        chunks = []
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        if expected_size is not None and len(data) != expected_size:
+            raise OSError(f"Short read verifying {path_str}: got {len(data)} of {expected_size} bytes")
+        return data
+
+
+def _is_corruption_error(exc: BaseException) -> bool:
+    if isinstance(exc, _OOM_TYPES):
+        return False
+    if isinstance(
+        exc,
+        (ValueError, EOFError, IndexError, struct.error, pickle.UnpicklingError, zipfile.BadZipFile, KeyError, TypeError),
+    ):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        if any(tok in msg for tok in ("memory", "alloc")):
+            return False
+        markers = (
+            "pytorchstreamreader",
+            "failed finding central directory",
+            "invalid load key",
+            "unexpected eof",
+            "zip archive",
+            "magic number",
+            "corrupt",
+            "inline_container",
+        )
+        return any(m in msg for m in markers)
+    return False
+
+
+def _module_weights_loadable(weights: object, template_module: nn.Module) -> bool:
+    expected = template_module.state_dict()
+    if not isinstance(weights, dict) or weights.keys() != expected.keys():
+        return False
+    for key, param in expected.items():
+        tensor = weights.get(key)
+        if (
+            not isinstance(tensor, torch.Tensor)
+            or tensor.is_meta
+            or tensor.layout != torch.strided
+            or tensor.shape != param.shape
+        ):
+            return False
+    try:
+        probe = copy.deepcopy(template_module).to("cpu")
+        probe.load_state_dict(weights, strict=True)
+    except _OOM_TYPES:
+        raise
+    except RuntimeError as exc:
+        if any(tok in str(exc).lower() for tok in ("memory", "alloc")):
+            raise
+        return False
+    except (ValueError, TypeError):
+        return False
+    return True
+
+
+def _atomic_save_payload(path_str: str, payload: dict):
+    parent = os.path.dirname(path_str) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp_file = None
+    replaced = False
+    try:
+        tmp_file = tempfile.NamedTemporaryFile(prefix=".tmp_ckpt_", suffix=".pt", dir=parent, delete=False)
+        try:
+            torch.save(payload, tmp_file)
+            tmp_file.flush()
+        finally:
+            tmp_file.close()
+        os.replace(tmp_file.name, path_str)
+        replaced = True
+    finally:
+        if tmp_file is not None:
+            try:
+                if not tmp_file.closed:
+                    tmp_file.close()
+            finally:
+                if not replaced:
+                    try:
+                        os.remove(tmp_file.name)
+                    except OSError:
+                        pass
+
+
+def _checkpoint_schema(follower_actor: FollowerHybridActor, leader_kind: str) -> dict:
+    return {
+        "algorithm": "TEAM_MAPPO",
+        "obs_version": int(OBS_VERSION),
+        "obs_layout": str(OBS_LAYOUT),
+        "hidden_dim": int(follower_actor.hidden_dim),
+        "num_heads": int(follower_actor.num_heads),
+        "k_ctx_allies": int(K_CTX_ALLIES),
+        "k_ctx_enemies": int(K_CTX_ENEMIES),
+        "k_skill_cands": int(K_SKILL_CANDS),
+        "leader_kind": str(leader_kind),
+    }
+
+
+def _read_team_checkpoint(path_or_buf, *, map_location="cpu") -> dict:
+    ckpt = torch.load(path_or_buf, map_location=map_location, weights_only=True)
+    if not isinstance(ckpt, dict):
+        raise ValueError("Expected team checkpoint dictionary")
+    if ckpt.get("algorithm") != "TEAM_MAPPO":
+        raise ValueError(f"Unsupported checkpoint algorithm {ckpt.get('algorithm')!r}")
+    if ckpt.get("obs_version") != int(OBS_VERSION):
+        raise ValueError(f"Incompatible obs_version {ckpt.get('obs_version')!r}")
+    if ckpt.get("obs_layout") != str(OBS_LAYOUT):
+        raise ValueError(f"Incompatible obs_layout {ckpt.get('obs_layout')!r}")
+    f_state = ckpt.get("follower")
+    if not isinstance(f_state, dict):
+        raise ValueError("Missing follower state_dict")
+    for k, expected in (("_obs_version", OBS_VERSION), ("_k_skill", K_SKILL_CANDS)):
+        v = f_state.get(k)
+        if (
+            not isinstance(v, torch.Tensor)
+            or v.is_meta
+            or v.layout != torch.strided
+            or v.shape != ()
+            or v.dtype != torch.int64
+            or v.item() != expected
+        ):
+            raise ValueError(f"Invalid follower buffer {k}")
+    return ckpt
+
+
+def save_canonical_team_checkpoint(
+    path: str,
+    follower_actor: FollowerHybridActor,
+    *,
+    leader_actor: Optional[LeaderActor] = None,
+    leader_kind: str = "scripted",
+    leader_style: str = "balanced",
+    score: float,
+    eval_signature: str,
+    metrics: Optional[dict] = None,
+    allow_eval_signature_replace: bool = False,
+) -> dict:
+    """Atomically maintain single canonical best joint team checkpoint in repo."""
+    if leader_kind not in ("scripted", "learned"):
+        raise ValueError(f"leader_kind must be 'scripted' or 'learned', got {leader_kind!r}")
+    if leader_kind == "learned" and leader_actor is None:
+        raise ValueError("leader_actor must be provided when leader_kind='learned'")
+    if isinstance(score, (bool, np.bool_)) or not isinstance(score, (int, float, np.number)) or not math.isfinite(float(score)):
+        raise ValueError(f"score must be a finite number, got {score!r}")
+
+    score_val = float(score)
+    cur_sig = "" if eval_signature is None else str(eval_signature)
+    path_str = str(path)
+    expected_schema = _checkpoint_schema(follower_actor, leader_kind)
+    previous_score = None
+    reason = "created"
+
+    with _canonical_file_lock(path_str):
+        try:
+            os.stat(path_str)
+            file_exists = True
+        except FileNotFoundError:
+            file_exists = False
+
+        if file_exists:
+            existing = None
+            try:
+                existing = _read_team_checkpoint(path_str, map_location="cpu")
+            except _OOM_TYPES:
+                raise
+            except Exception as first_exc:
+                if not _is_corruption_error(first_exc):
+                    raise
+                raw_bytes = _read_file_bytes_exact(path_str)
+                try:
+                    existing = _read_team_checkpoint(io.BytesIO(raw_bytes), map_location="cpu")
+                except _OOM_TYPES:
+                    raise
+                except Exception as second_exc:
+                    if not _is_corruption_error(second_exc):
+                        raise
+                    reason = "schema_changed_or_unreadable"
+
+            if existing is not None:
+                f_ok = _module_weights_loadable(existing.get("follower"), follower_actor)
+                l_ok = True
+                if existing.get("leader_kind") == "learned":
+                    if leader_actor is not None:
+                        l_ok = _module_weights_loadable(existing.get("leader"), leader_actor)
+                    else:
+                        with torch.device("meta"):
+                            tmp_l = LeaderActor(
+                                hidden_dim=int(existing.get("hidden_dim", follower_actor.hidden_dim)),
+                                init_weights=False,
+                            )
+                        tmp_l = tmp_l.to_empty(device="cpu")
+                        l_ok = _module_weights_loadable(existing.get("leader"), tmp_l)
+
+                same_core_schema = (
+                    f_ok
+                    and l_ok
+                    and all(existing.get(k) == expected_schema[k] for k in ("algorithm", "obs_version", "obs_layout", "hidden_dim", "num_heads", "k_ctx_allies", "k_ctx_enemies", "k_skill_cands"))
+                )
+                raw_prev = existing.get("canonical_score")
+                valid_prev = (
+                    not isinstance(raw_prev, (bool, np.bool_))
+                    and isinstance(raw_prev, (int, float, np.number))
+                    and math.isfinite(float(raw_prev))
+                )
+                if same_core_schema and valid_prev:
+                    previous_score = float(raw_prev)
+                    prev_sig = "" if existing.get("eval_signature") is None else str(existing.get("eval_signature"))
+                    if cur_sig != prev_sig and not allow_eval_signature_replace:
+                        return {
+                            "updated": False,
+                            "reason": "eval_signature_mismatch",
+                            "path": path_str,
+                            "new_score": score_val,
+                            "previous_score": previous_score,
+                        }
+                    if score_val <= previous_score:
+                        return {
+                            "updated": False,
+                            "reason": "existing_better_or_equal",
+                            "path": path_str,
+                            "new_score": score_val,
+                            "previous_score": previous_score,
+                        }
+                    reason = "improved"
+                else:
+                    reason = "schema_changed_or_unreadable"
+
+        clean_metrics = {}
+        if isinstance(metrics, dict):
+            for k, v in metrics.items():
+                coerced = _to_builtin_primitive(v)
+                if coerced is not None or v is None:
+                    clean_metrics[str(k)] = coerced
+
+        payload = {
+            **expected_schema,
+            "leader_style": str(leader_style),
+            "follower": {k: v.detach().cpu() for k, v in follower_actor.state_dict().items()},
+            "leader": (
+                {k: v.detach().cpu() for k, v in leader_actor.state_dict().items()}
+                if leader_kind == "learned" and leader_actor is not None
+                else None
+            ),
+            "canonical_score": score_val,
+            "eval_signature": cur_sig,
+            "canonical_metrics": clean_metrics,
+        }
+        _atomic_save_payload(path_str, payload)
+        return {
+            "updated": True,
+            "reason": reason,
+            "path": path_str,
+            "new_score": score_val,
+            "previous_score": previous_score,
+        }
+
+
+def compute_team_gae(
+    rewards: torch.Tensor,         # (T, E)
+    values: torch.Tensor,          # (T, E)
+    next_values: torch.Tensor,     # (T, E) value of s_{t+1} BEFORE reset (zeroed by bootstrap_mask when terminated)
+    terminated: torch.Tensor,      # (T, E) bool — true terminal stops bootstrap
+    done: torch.Tensor,            # (T, E) bool — episode boundary stops GAE recursion
+    *,
+    gamma: float = 0.99,
+    gae_lambda: float = 0.95,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute exact team-level GAE and returns strictly once per (tick, env)."""
+    T, E = rewards.shape
+    advantages = torch.zeros_like(rewards)
+    gae = torch.zeros(E, dtype=rewards.dtype, device=rewards.device)
+    bootstrap_mask = (~terminated).to(rewards.dtype)
+    cont_mask = (~done).to(rewards.dtype)
+
+    for t in range(T - 1, -1, -1):
+        delta = rewards[t] + gamma * bootstrap_mask[t] * next_values[t] - values[t]
+        gae = delta + gamma * gae_lambda * cont_mask[t] * gae
+        advantages[t] = gae
+
+    returns = advantages + values
+    return advantages, returns
+
+
+class TeamMAPPOTrainer:
+    """CTDE-MAPPO optimizer supporting both FollowerHybridActor and LeaderActor with shared TeamSetValue."""
+
+    def __init__(
+        self,
+        cfg: BattleConfig,
+        *,
+        device: torch.device | str = DEFAULT_DEVICE,
+        follower_lr: float = 3e-4,
+        leader_lr: float = 2e-4,
+        value_lr: float = 5e-4,
+        clip_eps: float = 0.18,
+        ppo_epochs: int = 4,
+        entropy_coef: float = 0.012,
+        leader_entropy_coef: float = 0.01,
+        target_kl: float = 0.02,
+        leader_wp_target_kl: float = 0.03,
+        max_grad_norm: float = 0.5,
+    ):
+        self.cfg = cfg
+        self.device = torch.device(device)
+        self.clip_eps = float(clip_eps)
+        self.ppo_epochs = int(ppo_epochs)
+        self.entropy_coef = float(entropy_coef)
+        self.leader_entropy_coef = float(leader_entropy_coef)
+        self.target_kl = float(target_kl)
+        self.leader_wp_target_kl = float(leader_wp_target_kl)
+        self.max_grad_norm = float(max_grad_norm)
+
+        self.follower_actor = FollowerHybridActor(hidden_dim=cfg.hidden_dim, num_heads=cfg.num_heads).to(self.device)
+        self.leader_actor = LeaderActor(hidden_dim=cfg.hidden_dim).to(self.device)
+        self.value_net = TeamSetValue(hidden_dim=cfg.hidden_dim).to(self.device)
+
+        self.follower_opt = optim.Adam(self.follower_actor.parameters(), lr=follower_lr, eps=1e-5)
+        self.leader_opt = optim.Adam(self.leader_actor.parameters(), lr=leader_lr, eps=1e-5)
+        self.value_opt = optim.Adam(self.value_net.parameters(), lr=value_lr, eps=1e-5)
+
+    @torch.no_grad()
+    def predict_value(self, obs: Dict[str, torch.Tensor], team: int) -> torch.Tensor:
+        return self.value_net(
+            obs["critic_self_entities"][:, team],
+            obs["critic_self_mask"][:, team],
+            obs["critic_opp_entities"][:, team],
+            obs["critic_opp_mask"][:, team],
+            obs["critic_global"][:, team],
+        )
+
+    def _update_value(
+        self,
+        batch: Dict[str, torch.Tensor],
+        returns: torch.Tensor,     # (T, E)
+        old_values: torch.Tensor,  # (T, E)
+    ) -> float:
+        T, E = returns.shape
+        N_tot = T * E
+        mb_size = min(256, N_tot)
+
+        s_ent = batch["critic_self_entities"].reshape(N_tot, *batch["critic_self_entities"].shape[2:])
+        s_m = batch["critic_self_mask"].reshape(N_tot, -1)
+        o_ent = batch["critic_opp_entities"].reshape(N_tot, *batch["critic_opp_entities"].shape[2:])
+        o_m = batch["critic_opp_mask"].reshape(N_tot, -1)
+        g_feat = batch["critic_global"].reshape(N_tot, -1)
+        ret_flat = returns.reshape(N_tot)
+        old_v_flat = old_values.reshape(N_tot)
+
+        losses = []
+        for _ in range(self.ppo_epochs):
+            perm = torch.randperm(N_tot, device=self.device)
+            for start in range(0, N_tot, mb_size):
+                idx = perm[start : start + mb_size]
+                pred = self.value_net(s_ent[idx], s_m[idx], o_ent[idx], o_m[idx], g_feat[idx])
+                v_clipped = old_v_flat[idx] + torch.clamp(pred - old_v_flat[idx], -self.clip_eps, self.clip_eps)
+                loss_unclipped = (pred - ret_flat[idx]) ** 2
+                loss_clipped = (v_clipped - ret_flat[idx]) ** 2
+                v_loss = 0.5 * torch.max(loss_unclipped, loss_clipped).mean()
+
+                self.value_opt.zero_grad(set_to_none=True)
+                v_loss.backward()
+                nn.utils.clip_grad_norm_(self.value_net.parameters(), self.max_grad_norm)
+                self.value_opt.step()
+                losses.append(float(v_loss.item()))
+        return float(np.mean(losses)) if losses else 0.0
+
+    def update_follower(self, batch: Dict[str, torch.Tensor]) -> Dict[str, float]:
+        """On-policy Masked Per-Agent MAPPO update for FollowerHybridActor + TeamSetValue.
+
+        All tensors in `batch` have leading shape (T, E, ...).
+        """
+        rewards = batch["rewards"]          # (T, E)
+        old_values = batch["values"]        # (T, E)
+        next_values = batch["next_values"]  # (T, E)
+        terminated = batch["terminated"]    # (T, E)
+        done = batch["done"]                # (T, E)
+
+        advantages, returns = compute_team_gae(
+            rewards, old_values, next_values, terminated, done,
+            gamma=self.cfg.gamma, gae_lambda=self.cfg.gae_lambda,
+        )
+        # Normalize team advantage strictly over (T, E) with population std (P1-5)
+        adv_mean = advantages.mean()
+        adv_std = advantages.std(unbiased=False)
+        adv_norm = (advantages - adv_mean) / (adv_std + 1e-8)  # (T, E)
+
+        v_loss = self._update_value(batch, returns, old_values)
+
+        T, E, N = batch["follower_alive"].shape
+        alive_mask = batch["follower_alive"]  # (T, E, N) bool — step-start alive_t!
+        # Per-team-tick inverse alive count so every team-tick has equal weight regardless of N (P1-5)
+        alive_per_tick = alive_mask.to(torch.float32).sum(dim=-1, keepdim=True).clamp(min=1.0)  # (T, E, 1)
+        row_weights = (alive_mask.to(torch.float32) / alive_per_tick)  # (T, E, N), sums to 1 per active team-tick
+        num_active_ticks = float((alive_mask.any(dim=-1)).to(torch.float32).sum().item())
+
+        if num_active_ticks < 1.0:
+            return {
+                "value_loss": v_loss,
+                "policy_loss": 0.0,
+                "entropy": 0.0,
+                "approx_kl": 0.0,
+                "team_sum_kl": 0.0,
+                "clip_frac": 0.0,
+                "active_rows": 0.0,
+                "early_stopped": 0.0,
+            }
+
+        # Flatten over (T*E) ticks so we shuffle whole team-ticks cleanly
+        TE = T * E
+        f_self = batch["follower_self"].reshape(TE, N, -1)
+        a_ctx = batch["ally_ctx"].reshape(TE, N, K_CTX_ALLIES, -1)
+        e_ctx = batch["enemy_ctx"].reshape(TE, N, K_CTX_ENEMIES, -1)
+        s_cand = batch["skill_cand_feats"].reshape(TE, N, K_SKILL_CANDS, -1)
+        s_mask = batch["skill_mask"].reshape(TE, N, 1 + K_SKILL_CANDS)
+        pre_move = batch["pre_move"].reshape(TE, N, 2)
+        theta_raw = batch["theta"].reshape(TE, N)
+        skill_slot = batch["skill_slot"].reshape(TE, N)
+        old_logp = batch["old_logp"].reshape(TE, N)
+        alive_flat = alive_mask.reshape(TE, N)
+        w_flat = row_weights.reshape(TE, N)
+        adv_flat = adv_norm.reshape(TE, 1).expand(TE, N)
+
+        ticks_per_mb = max(1, min(TE, max(16, 1024 // max(1, N))))
+        micro_cap = max(1, int(self.cfg.actor_microbatch_rows))
+
+        pi_losses, entropies, kls, team_kls, clips = [], [], [], [], []
+        early_stopped = False
+
+        for _ in range(self.ppo_epochs):
+            perm = torch.randperm(TE, device=self.device)
+            for start in range(0, TE, ticks_per_mb):
+                t_idx = perm[start : start + ticks_per_mb]
+                mb_alive = alive_flat[t_idx]  # (B_t, N)
+                active_coords = mb_alive.nonzero(as_tuple=False)  # (M_act, 2)
+                if active_coords.numel() == 0:
+                    continue
+
+                mb_tick_denom = float(mb_alive.any(dim=-1).to(torch.float32).sum().item())
+                if mb_tick_denom < 1.0:
+                    continue
+
+                # Gather strictly active rows BEFORE distribution evaluation (P1-4)
+                ti = t_idx[active_coords[:, 0]]
+                ni = active_coords[:, 1]
+                act_self = f_self[ti, ni]
+                act_a = a_ctx[ti, ni]
+                act_e = e_ctx[ti, ni]
+                act_sc = s_cand[ti, ni]
+                act_sm = s_mask[ti, ni]
+                act_pm = pre_move[ti, ni]
+                act_th = theta_raw[ti, ni]
+                act_sk = skill_slot[ti, ni]
+                act_old_lp = old_logp[ti, ni]
+                act_adv = adv_flat[ti, ni]
+                act_w = w_flat[ti, ni] / mb_tick_denom  # sums to 1.0 across the minibatch's active team-ticks
+
+                self.follower_opt.zero_grad(set_to_none=True)
+                total_pi = 0.0
+                total_ent = 0.0
+                total_kl_member = 0.0
+                total_kl_team = 0.0
+                total_clip = 0.0
+                m_act = act_self.shape[0]
+
+                for ms in range(0, m_act, micro_cap):
+                    me = min(m_act, ms + micro_cap)
+                    ev = self.follower_actor.evaluate_actions(
+                        act_self[ms:me], act_a[ms:me], act_e[ms:me],
+                        act_sc[ms:me], act_sm[ms:me],
+                        act_pm[ms:me], act_th[ms:me], act_sk[ms:me],
+                        ideal_broadcast=self.cfg.ideal_broadcast,
+                    )
+                    log_ratio = torch.clamp(ev["logp"] - act_old_lp[ms:me], -20.0, 20.0)
+                    ratio = torch.exp(log_ratio)
+                    # Schulman k3 unbiased non-negative KL
+                    k3 = torch.expm1(log_ratio) - log_ratio
+                    w_chunk = act_w[ms:me]
+                    adv_chunk = act_adv[ms:me]
+
+                    surr1 = ratio * adv_chunk
+                    surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * adv_chunk
+                    chunk_pi_loss = -(torch.minimum(surr1, surr2) * w_chunk).sum()
+                    chunk_ent = (ev["entropy"] * w_chunk).sum()
+                    loss = chunk_pi_loss - self.entropy_coef * chunk_ent
+                    loss.backward()
+
+                    with torch.no_grad():
+                        total_pi += float(chunk_pi_loss.item())
+                        total_ent += float(chunk_ent.item())
+                        total_kl_member += float((k3 * w_chunk).sum().item())
+                        total_kl_team += float((k3.sum().item()) / mb_tick_denom)
+                        clipped = ((ratio - 1.0).abs() > self.clip_eps).to(torch.float32)
+                        total_clip += float((clipped * w_chunk).sum().item())
+
+                if total_kl_member > 1.5 * self.target_kl:
+                    self.follower_opt.zero_grad(set_to_none=True)
+                    early_stopped = True
+                    break
+
+                nn.utils.clip_grad_norm_(self.follower_actor.parameters(), self.max_grad_norm)
+                self.follower_opt.step()
+
+                pi_losses.append(total_pi)
+                entropies.append(total_ent)
+                kls.append(total_kl_member)
+                team_kls.append(total_kl_team)
+                clips.append(total_clip)
+
+            if early_stopped:
+                break
+
+        return {
+            "value_loss": v_loss,
+            "policy_loss": float(np.mean(pi_losses)) if pi_losses else 0.0,
+            "entropy": float(np.mean(entropies)) if entropies else 0.0,
+            "approx_kl": float(np.mean(kls)) if kls else 0.0,
+            "team_sum_kl": float(np.mean(team_kls)) if team_kls else 0.0,
+            "clip_frac": float(np.mean(clips)) if clips else 0.0,
+            "active_rows": float(alive_mask.sum().item()),
+            "early_stopped": 1.0 if early_stopped else 0.0,
+        }
+
+    def update_leader(self, batch: Dict[str, torch.Tensor]) -> Dict[str, float]:
+        """On-policy Masked MAPPO update for LeaderActor with independent move & waypoint KL guards."""
+        rewards = batch["rewards"]
+        old_values = batch["values"]
+        next_values = batch["next_values"]
+        terminated = batch["terminated"]
+        done = batch["done"]
+
+        advantages, returns = compute_team_gae(
+            rewards, old_values, next_values, terminated, done,
+            gamma=self.cfg.gamma, gae_lambda=self.cfg.gae_lambda,
+        )
+        adv_norm = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
+
+        v_loss = self._update_value(batch, returns, old_values)
+
+        T, E = rewards.shape
+        TE = T * E
+        alive_flat = batch["leader_alive"].reshape(TE)
+        cmd_flat = batch["cmd_active"].reshape(TE) & alive_flat
+        active_idx = alive_flat.nonzero(as_tuple=False).flatten()
+        if active_idx.numel() == 0:
+            return {
+                "value_loss": v_loss,
+                "policy_loss": 0.0,
+                "move_kl": 0.0,
+                "wp_kl": 0.0,
+                "move_entropy": 0.0,
+                "wp_entropy": 0.0,
+                "cmd_rows": 0.0,
+                "early_stopped": 0.0,
+            }
+
+        l_self = batch["leader_self"].reshape(TE, -1)[active_idx]
+        l_af = batch["leader_ally_feats"].reshape(TE, *batch["leader_ally_feats"].shape[2:])[active_idx]
+        l_am = batch["leader_ally_mask"].reshape(TE, -1)[active_idx]
+        l_ef = batch["leader_enemy_feats"].reshape(TE, *batch["leader_enemy_feats"].shape[2:])[active_idx]
+        l_em = batch["leader_enemy_mask"].reshape(TE, -1)[active_idx]
+        pre_move = batch["leader_pre_move"].reshape(TE, 2)[active_idx]
+        pre_wp = batch["leader_pre_wp"].reshape(TE, 4)[active_idx]
+        old_lp_move = batch["leader_old_logp_move"].reshape(TE)[active_idx]
+        old_lp_wp = batch["leader_old_logp_wp"].reshape(TE)[active_idx]
+        act_cmd = cmd_flat[active_idx]
+        act_adv = adv_norm.reshape(TE)[active_idx]
+
+        M_act = l_self.shape[0]
+        mb_size = min(256, M_act)
+        pi_losses, move_kls, wp_kls, move_ents, wp_ents = [], [], [], [], []
+        early_stopped = False
+
+        for _ in range(self.ppo_epochs):
+            perm = torch.randperm(M_act, device=self.device)
+            for start in range(0, M_act, mb_size):
+                idx = perm[start : start + mb_size]
+                ev = self.leader_actor.evaluate_actions(
+                    l_self[idx], l_af[idx], l_am[idx], l_ef[idx], l_em[idx],
+                    pre_move[idx], pre_wp[idx], act_cmd[idx],
+                )
+                lr_move = torch.clamp(ev["logp_move"] - old_lp_move[idx], -20.0, 20.0)
+                k3_move = (torch.expm1(lr_move) - lr_move).mean()
+
+                cmd_sub = act_cmd[idx]
+                if cmd_sub.any():
+                    lr_wp = torch.clamp(ev["logp_wp"][cmd_sub] - old_lp_wp[idx][cmd_sub], -20.0, 20.0)
+                    k3_wp = (torch.expm1(lr_wp) - lr_wp).mean()
+                    wp_ent_val = ev["ent_wp"][cmd_sub].mean()
+                else:
+                    k3_wp = torch.zeros((), device=self.device)
+                    wp_ent_val = torch.zeros((), device=self.device)
+
+                # Independent KL early-stopping guards (P1-6)
+                if float(k3_move.item()) > 1.5 * self.target_kl or float(k3_wp.item()) > 1.5 * self.leader_wp_target_kl:
+                    early_stopped = True
+                    break
+
+                # Joint ratio on active heads (move always active; wp active on cmd_sub)
+                old_joint = old_lp_move[idx] + torch.where(cmd_sub, old_lp_wp[idx], torch.zeros_like(old_lp_wp[idx]))
+                lr_joint = torch.clamp(ev["logp"] - old_joint, -20.0, 20.0)
+                ratio = torch.exp(lr_joint)
+                adv_sub = act_adv[idx]
+                surr1 = ratio * adv_sub
+                surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * adv_sub
+                pi_loss = -torch.minimum(surr1, surr2).mean()
+                ent_bonus = ev["ent_move"].mean() + (wp_ent_val if cmd_sub.any() else 0.0)
+                loss = pi_loss - self.leader_entropy_coef * ent_bonus
+
+                self.leader_opt.zero_grad(set_to_none=True)
+                loss.backward()
+                nn.utils.clip_grad_norm_(self.leader_actor.parameters(), self.max_grad_norm)
+                self.leader_opt.step()
+
+                pi_losses.append(float(pi_loss.item()))
+                move_kls.append(float(k3_move.item()))
+                wp_kls.append(float(k3_wp.item()))
+                move_ents.append(float(ev["ent_move"].mean().item()))
+                wp_ents.append(float(wp_ent_val.item()))
+
+            if early_stopped:
+                break
+
+        return {
+            "value_loss": v_loss,
+            "policy_loss": float(np.mean(pi_losses)) if pi_losses else 0.0,
+            "move_kl": float(np.mean(move_kls)) if move_kls else 0.0,
+            "wp_kl": float(np.mean(wp_kls)) if wp_kls else 0.0,
+            "move_entropy": float(np.mean(move_ents)) if move_ents else 0.0,
+            "wp_entropy": float(np.mean(wp_ents)) if wp_ents else 0.0,
+            "cmd_rows": float(act_cmd.sum().item()),
+            "early_stopped": 1.0 if early_stopped else 0.0,
+        }

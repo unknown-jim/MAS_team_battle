@@ -1,0 +1,173 @@
+"""Benchmark evaluation, 21v21 zero-shot scaling, paired Gossip vs Ideal ablation, and 2D replay export."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+
+from mas_battle.config import BattleConfig, DEFAULT_DEVICE, canonical_best_model_path
+from mas_battle.self_play import JointTeamPolicy, evaluate_matchup
+from mas_battle.visualize import render_battle_gif, render_battle_keyframes
+
+
+@torch.no_grad()
+def evaluate_checkpoint_suite(
+    ckpt_path: str,
+    *,
+    scales: Tuple[int, ...] = (6, 10, 20),
+    games_per_anchor: int = 12,
+    ablation_scale: int = 10,
+    ablation_games: int = 16,
+    seed: int = 3000,
+    device: str | torch.device = DEFAULT_DEVICE,
+    replay_gif_path: Optional[str] = None,
+    keyframes_png_path: Optional[str] = None,
+    replay_scale: int = 10,
+    cfg: Optional[BattleConfig] = None,
+) -> Dict[str, object]:
+    """Run comprehensive multi-scale + paired Gossip vs Ideal Broadcast evaluation."""
+    base_cfg = cfg if cfg is not None else BattleConfig(ideal_broadcast=False)
+    dev = torch.device(device)
+    policy_gossip = JointTeamPolicy.from_checkpoint(ckpt_path, device=dev, ideal_broadcast=False, policy_id="learner_gossip")
+    anchors = ("balanced", "aggressive", "defensive")
+
+    scale_reports: List[dict] = []
+    replay_frames: List[dict] = []
+
+    for s_idx, n in enumerate(scales):
+        per_anchor = {}
+        wrs, kos, srs, margins, comms, dels, covs, ages, heals, dmgs, lens = ([] for _ in range(11))
+        for a_idx, style in enumerate(anchors):
+            opp = JointTeamPolicy.scripted(style)
+            want_replay = (replay_gif_path is not None or keyframes_png_path is not None) and (n == replay_scale) and (style == "balanced") and (not replay_frames)
+            res = evaluate_matchup(
+                policy_gossip, opp,
+                num_followers=n,
+                num_games=games_per_anchor,
+                cfg=base_cfg,
+                device=dev,
+                seed=seed + 100 * s_idx + 17 * a_idx,
+                deterministic=True,
+                swap_sides=True,
+                record_replay_first=want_replay,
+            )
+            if want_replay:
+                replay_frames = res["replay_frames"]
+            per_anchor[style] = {k: v for k, v in res.items() if k != "replay_frames"}
+            wrs.append(res["win_rate"])
+            kos.append(res["ko_win_rate"])
+            srs.append(res["score_rate"])
+            margins.append(res["mean_hp_margin"])
+            comms.append(res["mean_comm_attempt_rate"])
+            dels.append(res["mean_comm_delivery_rate"])
+            covs.append(res["mean_cmd_coverage"])
+            ages.append(res["mean_cmd_age"])
+            heals.append(res["mean_healing_done"])
+            dmgs.append(res["mean_damage_dealt"])
+            lens.append(res["mean_ep_len"])
+
+        scale_reports.append({
+            "N": int(n),
+            "team_size": f"{1 + int(n)}v{1 + int(n)}",
+            "win_rate": float(np.mean(wrs)),
+            "ko_win_rate": float(np.mean(kos)),
+            "score_rate": float(np.mean(srs)),
+            "mean_hp_margin": float(np.mean(margins)),
+            "mean_comm_attempt_rate": float(np.mean(comms)),
+            "mean_comm_delivery_rate": float(np.mean(dels)),
+            "mean_cmd_coverage": float(np.mean(covs)),
+            "mean_cmd_age": float(np.mean(ages)),
+            "mean_healing_done": float(np.mean(heals)),
+            "mean_damage_dealt": float(np.mean(dmgs)),
+            "mean_ep_len": float(np.mean(lens)),
+            "per_anchor": per_anchor,
+        })
+
+    # Paired transmission ablation (P1-2): same frozen weights, paired seeds & opponents, switching only delivery
+    opp_bal = JointTeamPolicy.scripted("balanced")
+    cfg_gossip = BattleConfig(
+        max_steps=base_cfg.max_steps, hidden_dim=base_cfg.hidden_dim, ideal_broadcast=False
+    )
+    cfg_ideal = BattleConfig(
+        max_steps=base_cfg.max_steps, hidden_dim=base_cfg.hidden_dim, ideal_broadcast=True
+    )
+    policy_ideal = JointTeamPolicy.from_checkpoint(ckpt_path, device=dev, ideal_broadcast=True, policy_id="learner_ideal")
+
+    ab_gossip = evaluate_matchup(
+        policy_gossip, opp_bal,
+        num_followers=ablation_scale, num_games=ablation_games,
+        cfg=cfg_gossip, device=dev, seed=seed + 900, deterministic=True, swap_sides=True,
+    )
+    ab_ideal = evaluate_matchup(
+        policy_ideal, opp_bal,
+        num_followers=ablation_scale, num_games=ablation_games,
+        cfg=cfg_ideal, device=dev, seed=seed + 900, deterministic=True, swap_sides=True,
+    )
+
+    artifacts = {}
+    if replay_frames:
+        if replay_gif_path:
+            artifacts["replay_gif"] = render_battle_gif(
+                replay_frames, replay_gif_path,
+                title_prefix=f"MAS {1+replay_scale}v{1+replay_scale} ({policy_gossip.leader_kind} leader)",
+            )
+        if keyframes_png_path:
+            artifacts["keyframes_png"] = render_battle_keyframes(
+                replay_frames, keyframes_png_path,
+                suptitle=f"MAS_team_battle — {1+replay_scale}v{1+replay_scale} ({policy_gossip.leader_kind} Leader) vs Scripted Balanced",
+            )
+
+    return {
+        "checkpoint": str(ckpt_path),
+        "leader_kind": policy_gossip.leader_kind,
+        "scales": scale_reports,
+        "comm_ablation": {
+            "N": int(ablation_scale),
+            "gossip": {k: v for k, v in ab_gossip.items() if k != "replay_frames"},
+            "ideal": {k: v for k, v in ab_ideal.items() if k != "replay_frames"},
+        },
+        "artifacts": artifacts,
+    }
+
+
+def main():
+    p = argparse.ArgumentParser(description="Evaluate MAS_team_battle checkpoint")
+    p.add_argument("--checkpoint", default=canonical_best_model_path())
+    p.add_argument("--scales", type=int, nargs="+", default=[6, 10, 20])
+    p.add_argument("--games", type=int, default=12)
+    p.add_argument("--ablation-scale", type=int, default=10)
+    p.add_argument("--ablation-games", type=int, default=16)
+    p.add_argument("--replay-scale", type=int, default=10)
+    p.add_argument("--replay-gif", default=None)
+    p.add_argument("--keyframes-png", default=None)
+    p.add_argument("--output-json", default=None)
+    p.add_argument("--seed", type=int, default=3000)
+    p.add_argument("--device", default=str(DEFAULT_DEVICE))
+    args = p.parse_args()
+
+    report = evaluate_checkpoint_suite(
+        args.checkpoint,
+        scales=tuple(args.scales),
+        games_per_anchor=args.games,
+        ablation_scale=args.ablation_scale,
+        ablation_games=args.ablation_games,
+        seed=args.seed,
+        device=args.device,
+        replay_gif_path=args.replay_gif,
+        keyframes_png_path=args.keyframes_png,
+        replay_scale=args.replay_scale,
+    )
+    text = json.dumps(report, indent=2)
+    if args.output_json:
+        Path(args.output_json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.output_json).write_text(text + "\n", encoding="utf-8")
+    print(text)
+
+
+if __name__ == "__main__":
+    main()

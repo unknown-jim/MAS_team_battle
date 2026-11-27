@@ -1,0 +1,489 @@
+"""Joint team policy wrapper, immutable snapshots, PFSP self-play pool, and Elo rating."""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass, field
+import hashlib
+import json
+import math
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+
+from .config import BattleConfig, DEFAULT_DEVICE
+from .env import BatchedTeamBattleEnv
+from .mappo import _read_team_checkpoint
+from .networks import FollowerHybridActor, LeaderActor
+from .scripted import ScriptedFollowerPolicy, ScriptedLeaderPolicy
+
+
+@dataclass
+class JointTeamPolicy:
+    """Unified team controller (works identically for team=0 Blue or team=1 Red)."""
+
+    policy_id: str
+    leader_kind: str  # "scripted" | "learned"
+    follower_kind: str  # "scripted" | "learned"
+    leader_actor: Optional[LeaderActor] = None
+    follower_actor: Optional[FollowerHybridActor] = None
+    scripted_leader: Optional[ScriptedLeaderPolicy] = None
+    scripted_follower: Optional[ScriptedFollowerPolicy] = None
+    ideal_broadcast: bool = False
+
+    def __post_init__(self):
+        if self.leader_kind == "scripted" and self.scripted_leader is None:
+            self.scripted_leader = ScriptedLeaderPolicy("balanced")
+        if self.follower_kind == "scripted" and self.scripted_follower is None:
+            self.scripted_follower = ScriptedFollowerPolicy("balanced")
+
+    @torch.no_grad()
+    def act(
+        self,
+        obs: Dict[str, torch.Tensor],
+        team: int,
+        *,
+        deterministic: bool = True,
+    ) -> Dict[str, torch.Tensor]:
+        if self.follower_kind == "learned":
+            assert self.follower_actor is not None
+            f_out = self.follower_actor.act(
+                obs["follower_self"][:, team],
+                obs["ally_ctx"][:, team],
+                obs["enemy_ctx"][:, team],
+                obs["skill_cand_feats"][:, team],
+                obs["skill_mask"][:, team],
+                deterministic=deterministic,
+                ideal_broadcast=self.ideal_broadcast,
+            )
+            f_move = f_out["move"]
+            f_theta = f_out["theta"]
+            f_skill = f_out["skill_slot"]
+        else:
+            assert self.scripted_follower is not None
+            f_move, f_theta, f_skill = self.scripted_follower.act(obs, team)
+            f_out = {}
+
+        if self.leader_kind == "learned":
+            assert self.leader_actor is not None
+            l_out = self.leader_actor.act(
+                obs["leader_self"][:, team],
+                obs["leader_ally_feats"][:, team],
+                obs["leader_ally_mask"][:, team],
+                obs["leader_enemy_feats"][:, team],
+                obs["leader_enemy_mask"][:, team],
+                obs["cmd_active"][:, team],
+                deterministic=deterministic,
+            )
+            l_move = l_out["move"]
+            l_wp = l_out["waypoints"]
+        else:
+            assert self.scripted_leader is not None
+            l_move, l_wp = self.scripted_leader.act(obs, team)
+            l_out = {}
+
+        return {
+            "follower_move": f_move,
+            "follower_theta": f_theta,
+            "follower_skill": f_skill,
+            "leader_move": l_move,
+            "leader_wp": l_wp,
+            "f_raw": f_out,
+            "l_raw": l_out,
+        }
+
+    @classmethod
+    def scripted(cls, style: str = "balanced", policy_id: Optional[str] = None) -> "JointTeamPolicy":
+        return cls(
+            policy_id=policy_id or f"scripted_{style}",
+            leader_kind="scripted",
+            follower_kind="scripted",
+            scripted_leader=ScriptedLeaderPolicy(style),
+            scripted_follower=ScriptedFollowerPolicy(style),
+        )
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        path: str,
+        *,
+        device: torch.device | str = DEFAULT_DEVICE,
+        ideal_broadcast: bool = False,
+        policy_id: Optional[str] = None,
+    ) -> "JointTeamPolicy":
+        ckpt = _read_team_checkpoint(path, map_location=device)
+        dev = torch.device(device)
+        h = int(ckpt["hidden_dim"])
+        nh = int(ckpt["num_heads"])
+        f_actor = FollowerHybridActor(hidden_dim=h, num_heads=nh).to(dev)
+        f_actor.load_state_dict(ckpt["follower"], strict=True)
+        f_actor.eval()
+
+        l_kind = str(ckpt["leader_kind"])
+        l_actor = None
+        s_leader = None
+        if l_kind == "learned":
+            l_actor = LeaderActor(hidden_dim=h).to(dev)
+            l_actor.load_state_dict(ckpt["leader"], strict=True)
+            l_actor.eval()
+        else:
+            s_leader = ScriptedLeaderPolicy(str(ckpt.get("leader_style", "balanced")))
+
+        return cls(
+            policy_id=policy_id or f"ckpt_{l_kind}",
+            leader_kind=l_kind,
+            follower_kind="learned",
+            leader_actor=l_actor,
+            follower_actor=f_actor,
+            scripted_leader=s_leader,
+            ideal_broadcast=ideal_broadcast,
+        )
+
+
+@dataclass
+class PFSPPoolEntry:
+    policy_id: str
+    leader_kind: str
+    follower_kind: str
+    follower_state: Optional[dict]
+    leader_state: Optional[dict]
+    leader_style: str = "balanced"
+    follower_style: str = "balanced"
+    elo: float = 1000.0
+    wins_against: int = 0
+    games_against: int = 0
+    is_anchor: bool = False
+
+
+class PFSPOpponentPool:
+    """Prioritized Fictitious Self-Play pool with anchor retention and Elo ratings."""
+
+    def __init__(self, hidden_dim: int, num_heads: int, *, max_snapshots: int = 12, anchor_prob: float = 0.25, seed: int = 42):
+        self.hidden_dim = int(hidden_dim)
+        self.num_heads = int(num_heads)
+        self.max_snapshots = int(max_snapshots)
+        self.anchor_prob = float(anchor_prob)
+        self.rng = np.random.default_rng(seed)
+        self.entries: List[PFSPPoolEntry] = []
+
+        # Always include 3 scripted anchors to prevent catastrophic forgetting
+        for style in ("balanced", "aggressive", "defensive"):
+            self.entries.append(
+                PFSPPoolEntry(
+                    policy_id=f"anchor_scripted_{style}",
+                    leader_kind="scripted",
+                    follower_kind="scripted",
+                    follower_state=None,
+                    leader_state=None,
+                    leader_style=style,
+                    follower_style=style,
+                    elo=1000.0,
+                    is_anchor=True,
+                )
+            )
+
+    def add_snapshot(
+        self,
+        policy_id: str,
+        follower_actor: FollowerHybridActor,
+        *,
+        leader_actor: Optional[LeaderActor] = None,
+        leader_kind: str = "scripted",
+        leader_style: str = "balanced",
+        initial_elo: float = 1000.0,
+    ):
+        f_state = {k: v.detach().cpu().clone() for k, v in follower_actor.state_dict().items()}
+        l_state = (
+            {k: v.detach().cpu().clone() for k, v in leader_actor.state_dict().items()}
+            if leader_kind == "learned" and leader_actor is not None
+            else None
+        )
+        entry = PFSPPoolEntry(
+            policy_id=policy_id,
+            leader_kind=leader_kind,
+            follower_kind="learned",
+            follower_state=f_state,
+            leader_state=l_state,
+            leader_style=leader_style,
+            elo=float(initial_elo),
+            is_anchor=False,
+        )
+        self.entries.append(entry)
+        # Keep all anchors + most recent max_snapshots learned entries
+        non_anchors = [e for e in self.entries if not e.is_anchor]
+        if len(non_anchors) > self.max_snapshots:
+            drop = non_anchors[0]
+            self.entries.remove(drop)
+
+    def sample_opponent(self, device: torch.device | str, ideal_broadcast: bool = False) -> Tuple[PFSPPoolEntry, JointTeamPolicy]:
+        anchors = [e for e in self.entries if e.is_anchor]
+        learned = [e for e in self.entries if not e.is_anchor]
+
+        if not learned or self.rng.random() < self.anchor_prob:
+            pool = anchors
+        else:
+            pool = learned
+
+        # PFSP weighting: prioritize harder opponents (lower current learner win rate against them)
+        weights = []
+        for e in pool:
+            wr = (e.wins_against + 1.0) / (e.games_against + 2.0)
+            weights.append((1.0 - wr + 0.15) ** 2)
+        probs = np.asarray(weights, dtype=np.float64)
+        probs = probs / probs.sum()
+        chosen = pool[int(self.rng.choice(len(pool), p=probs))]
+        return chosen, self.materialize(chosen, device=device, ideal_broadcast=ideal_broadcast)
+
+    def materialize(self, entry: PFSPPoolEntry, device: torch.device | str, ideal_broadcast: bool = False) -> JointTeamPolicy:
+        dev = torch.device(device)
+        if entry.follower_kind == "scripted":
+            return JointTeamPolicy.scripted(entry.follower_style, policy_id=entry.policy_id)
+
+        f_actor = FollowerHybridActor(hidden_dim=self.hidden_dim, num_heads=self.num_heads).to(dev)
+        assert entry.follower_state is not None
+        f_actor.load_state_dict(entry.follower_state, strict=True)
+        f_actor.eval()
+
+        l_actor = None
+        s_leader = None
+        if entry.leader_kind == "learned":
+            l_actor = LeaderActor(hidden_dim=self.hidden_dim).to(dev)
+            assert entry.leader_state is not None
+            l_actor.load_state_dict(entry.leader_state, strict=True)
+            l_actor.eval()
+        else:
+            s_leader = ScriptedLeaderPolicy(entry.leader_style)
+
+        return JointTeamPolicy(
+            policy_id=entry.policy_id,
+            leader_kind=entry.leader_kind,
+            follower_kind="learned",
+            leader_actor=l_actor,
+            follower_actor=f_actor,
+            scripted_leader=s_leader,
+            ideal_broadcast=ideal_broadcast,
+        )
+
+    def record_result(self, entry: PFSPPoolEntry, learner_wins: float, total_games: int, learner_elo: float, k_factor: float = 24.0) -> float:
+        if total_games <= 0:
+            return learner_elo
+        entry.wins_against += int(round(learner_wins))
+        entry.games_against += int(total_games)
+        score = float(learner_wins) / float(total_games)
+        expected = 1.0 / (1.0 + 10.0 ** ((entry.elo - learner_elo) / 400.0))
+        new_learner_elo = learner_elo + k_factor * (score - expected)
+        entry.elo = entry.elo + k_factor * ((1.0 - score) - (1.0 - expected))
+        return new_learner_elo
+
+
+@torch.no_grad()
+def evaluate_matchup(
+    blue_policy: JointTeamPolicy,
+    red_policy: JointTeamPolicy,
+    *,
+    num_followers: int = 6,
+    num_games: int = 16,
+    cfg: Optional[BattleConfig] = None,
+    device: torch.device | str = DEFAULT_DEVICE,
+    seed: int = 1000,
+    deterministic: bool = True,
+    swap_sides: bool = True,
+    record_replay_first: bool = False,
+) -> Dict[str, object]:
+    """Evaluate blue_policy vs red_policy with exact paired side-swapping (eliminates any spawn bias)."""
+    c = cfg if cfg is not None else BattleConfig()
+    dev = torch.device(device)
+    half_games = num_games // 2 if swap_sides and num_games >= 2 else num_games
+    rem_games = num_games - half_games if swap_sides and num_games >= 2 else 0
+
+    sides_plan = [(blue_policy, red_policy, half_games, False)]
+    if rem_games > 0:
+        sides_plan.append((red_policy, blue_policy, rem_games, True))
+
+    p0_wins = 0.0
+    p0_ko_wins = 0.0
+    p0_losses = 0.0
+    draws = 0.0
+    total_games = 0
+    ep_lengths = []
+    hp_margins = []
+    comm_attempts = []
+    comm_deliveries = []
+    cmd_coverages = []
+    cmd_ages = []
+    wp_dists = []
+    heal_totals = []
+    dmg_totals = []
+    replay_frames = []
+
+    for p_blue, p_red, n_g, swapped in sides_plan:
+        env = BatchedTeamBattleEnv(num_followers=num_followers, num_envs=n_g, config=c, device=dev, auto_reset=False)
+        obs = env.reset(seed=seed, symmetric=True)
+        finished = torch.zeros(n_g, dtype=torch.bool, device=dev)
+        p0_team = 1 if swapped else 0
+
+        if record_replay_first and not swapped:
+            replay_frames.append(env.snapshot_frame(0))
+
+        # Per-env accumulators while alive
+        sum_comm_att = torch.zeros(n_g, device=dev)
+        sum_comm_del = torch.zeros(n_g, device=dev)
+        sum_cov = torch.zeros(n_g, device=dev)
+        sum_age = torch.zeros(n_g, device=dev)
+        sum_wp = torch.zeros(n_g, device=dev)
+        sum_heal = torch.zeros(n_g, device=dev)
+        sum_dmg = torch.zeros(n_g, device=dev)
+        steps_taken = torch.zeros(n_g, device=dev)
+        final_winner = torch.full((n_g,), -1, dtype=torch.long, device=dev)
+        final_ko = torch.zeros(n_g, dtype=torch.bool, device=dev)
+        final_margin = torch.zeros(n_g, device=dev)
+
+        for _ in range(c.max_steps):
+            if finished.all():
+                break
+            b_act = p_blue.act(obs, team=0, deterministic=deterministic)
+            r_act = p_red.act(obs, team=1, deterministic=deterministic)
+
+            f_move = torch.stack([b_act["follower_move"], r_act["follower_move"]], dim=1)
+            f_theta = torch.stack([b_act["follower_theta"], r_act["follower_theta"]], dim=1)
+            f_skill = torch.stack([b_act["follower_skill"], r_act["follower_skill"]], dim=1)
+            l_move = torch.stack([b_act["leader_move"], r_act["leader_move"]], dim=1)
+            l_wp = torch.stack([b_act["leader_wp"], r_act["leader_wp"]], dim=1)
+
+            obs, _, terminated, info = env.step(f_move, f_theta, f_skill, l_move, l_wp)
+            active = ~finished
+            af = active.to(torch.float32)
+            steps_taken += af
+            sum_comm_att += info["comm_attempt_rate"][:, p0_team] * af
+            sum_comm_del += info["comm_delivery_rate"][:, p0_team] * af
+            sum_cov += info["cmd_coverage"][:, p0_team] * af
+            sum_age += info["mean_cmd_age"][:, p0_team] * af
+            sum_wp += info["mean_wp_dist"][:, p0_team] * af
+            sum_heal += info["healing_done"][:, p0_team] * af
+            sum_dmg += info["damage_dealt"][:, p0_team] * af
+
+            newly_done = active & terminated
+            if newly_done.any():
+                final_winner = torch.where(newly_done, info["winner"], final_winner)
+                final_ko = torch.where(newly_done, info["ko_done"], final_ko)
+                margin_p0 = info["team_hp_margin"] if p0_team == 0 else -info["team_hp_margin"]
+                final_margin = torch.where(newly_done, margin_p0, final_margin)
+                finished = finished | newly_done
+
+            if record_replay_first and not swapped and (not finished[0].item() or newly_done[0].item()):
+                replay_frames.append(env.snapshot_frame(0))
+
+        p0_w = (final_winner == p0_team)
+        p0_l = (final_winner == (1 - p0_team))
+        d_m = (final_winner == -1)
+
+        p0_wins += float(p0_w.sum().item())
+        p0_ko_wins += float((p0_w & final_ko).sum().item())
+        p0_losses += float(p0_l.sum().item())
+        draws += float(d_m.sum().item())
+        total_games += n_g
+
+        denom = steps_taken.clamp(min=1.0)
+        ep_lengths.extend(steps_taken.cpu().tolist())
+        hp_margins.extend(final_margin.cpu().tolist())
+        comm_attempts.extend((sum_comm_att / denom).cpu().tolist())
+        comm_deliveries.extend((sum_comm_del / denom).cpu().tolist())
+        cmd_coverages.extend((sum_cov / denom).cpu().tolist())
+        cmd_ages.extend((sum_age / denom).cpu().tolist())
+        wp_dists.extend((sum_wp / denom).cpu().tolist())
+        heal_totals.extend(sum_heal.cpu().tolist())
+        dmg_totals.extend(sum_dmg.cpu().tolist())
+
+    win_rate = p0_wins / max(1, total_games)
+    score_rate = (p0_wins + 0.5 * draws) / max(1, total_games)
+    return {
+        "games": int(total_games),
+        "wins": float(p0_wins),
+        "ko_wins": float(p0_ko_wins),
+        "losses": float(p0_losses),
+        "draws": float(draws),
+        "win_rate": float(win_rate),
+        "score_rate": float(score_rate),
+        "ko_win_rate": float(p0_ko_wins / max(1, total_games)),
+        "mean_ep_len": float(np.mean(ep_lengths)),
+        "mean_hp_margin": float(np.mean(hp_margins)),
+        "mean_comm_attempt_rate": float(np.mean(comm_attempts)),
+        "mean_comm_delivery_rate": float(np.mean(comm_deliveries)),
+        "mean_cmd_coverage": float(np.mean(cmd_coverages)),
+        "mean_cmd_age": float(np.mean(cmd_ages)),
+        "mean_wp_dist": float(np.mean(wp_dists)),
+        "mean_healing_done": float(np.mean(heal_totals)),
+        "mean_damage_dealt": float(np.mean(dmg_totals)),
+        "replay_frames": replay_frames,
+    }
+
+
+def compute_canonical_eval_signature(
+    cfg: BattleConfig,
+    scales: Tuple[int, ...] = (6, 10),
+    games_per_anchor: int = 8,
+    seed: int = 2000,
+) -> str:
+    payload = {
+        "cfg": cfg.to_signature_dict(),
+        "scales": [int(s) for s in scales],
+        "games_per_anchor": int(games_per_anchor),
+        "seed": int(seed),
+        "anchors": ["balanced", "aggressive", "defensive"],
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+    return f"battle_v1:{digest}:N={'-'.join(map(str, scales))}:g={games_per_anchor}:s={seed}"
+
+
+@torch.no_grad()
+def evaluate_canonical_team_score(
+    policy: JointTeamPolicy,
+    *,
+    cfg: Optional[BattleConfig] = None,
+    scales: Tuple[int, ...] = (6, 10),
+    games_per_anchor: int = 8,
+    seed: int = 2000,
+    device: torch.device | str = DEFAULT_DEVICE,
+) -> Dict[str, object]:
+    """Deterministic multi-scale anchor benchmark used to gate models/best_team_mappo.pt."""
+    c = cfg if cfg is not None else BattleConfig()
+    anchors = ("balanced", "aggressive", "defensive")
+    score_rates = []
+    win_rates = []
+    hp_margins = []
+    comm_rates = []
+    coverages = []
+
+    for s_idx, n in enumerate(scales):
+        for a_idx, style in enumerate(anchors):
+            opp = JointTeamPolicy.scripted(style)
+            res = evaluate_matchup(
+                policy, opp,
+                num_followers=n,
+                num_games=games_per_anchor,
+                cfg=c,
+                device=device,
+                seed=seed + 100 * s_idx + 17 * a_idx,
+                deterministic=True,
+                swap_sides=True,
+            )
+            score_rates.append(res["score_rate"])
+            win_rates.append(res["win_rate"])
+            hp_margins.append(res["mean_hp_margin"])
+            comm_rates.append(res["mean_comm_attempt_rate"])
+            coverages.append(res["mean_cmd_coverage"])
+
+    # Primary score = anchor score_rate + small tiebreaker on HP margin
+    mean_sr = float(np.mean(score_rates))
+    mean_margin = float(np.mean(hp_margins))
+    canonical_score = mean_sr + 0.05 * mean_margin
+    return {
+        "score": float(canonical_score),
+        "anchor_score_rate": mean_sr,
+        "anchor_win_rate": float(np.mean(win_rates)),
+        "mean_hp_margin": mean_margin,
+        "mean_comm_attempt_rate": float(np.mean(comm_rates)),
+        "mean_cmd_coverage": float(np.mean(coverages)),
+        "eval_signature": compute_canonical_eval_signature(c, scales=scales, games_per_anchor=games_per_anchor, seed=seed),
+    }
