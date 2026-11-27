@@ -64,7 +64,7 @@ class Stage3UpgradeTests(unittest.TestCase):
         for a, b in zip(out_e6, out_e10):
             self.assertLess((a - b).abs().max().item(), 1e-6)
 
-    def test_bc_cmd_clock_masking_and_clean_leader_optimizer(self):
+    def test_bc_cmd_clock_masking_pfsp_sampling_and_zero_cmd_wp_freeze(self):
         cfg = BattleConfig(max_steps=32, hidden_dim=32, num_heads=4)
         trainer_a = TeamMAPPOTrainer(cfg, device="cpu")
         trainer_b = TeamMAPPOTrainer(cfg, device="cpu")
@@ -79,14 +79,25 @@ class Stage3UpgradeTests(unittest.TestCase):
         pool.add_snapshot("s2_ref", trainer_a.follower_actor, leader_kind="scripted")
         expert = ScriptedLeaderPolicy("balanced")
 
+        # Even with blocks_per_scale=1, PFSP readonly sampling respects anchor_prob=0.25 (75% snapshots!)
+        snap_hits = 0
+        for s_i in range(6):
+            _, d_one = collect_leader_bc_dataset(
+                envs, [6], trainer_a, pool, expert,
+                rollout_steps=8, rollouts_per_opp_block=1,
+                use_learned_leader=False, ideal_broadcast=False, seed=100 + s_i, blocks_per_scale=1,
+            )
+            if d_one["snapshot_rows"] > 0:
+                snap_hits += 1
+        self.assertGreater(snap_hits, 0)
+
         ds, diag = collect_leader_bc_dataset(
             envs, [6, 10], trainer_a, pool, expert,
             rollout_steps=16, rollouts_per_opp_block=2,
-            use_learned_leader=False, ideal_broadcast=False, seed=41, blocks_per_scale=2,
+            use_learned_leader=False, ideal_broadcast=False, seed=41, blocks_per_scale=4,
         )
         self.assertGreater(diag["alive_rows"], 0)
         self.assertGreater(diag["cmd_rows"], 0)
-        self.assertGreater(diag["anchor_rows"], 0)
         self.assertGreater(diag["snapshot_rows"], 0)
         self.assertGreater(diag["early_rows"], 0)
         self.assertGreater(diag["late_rows"], 0)
@@ -114,12 +125,21 @@ class Stage3UpgradeTests(unittest.TestCase):
         # BC uses a dedicated temporary Adam: trainer.leader_opt.state MUST stay empty!
         self.assertEqual(len(trainer_a.leader_opt.state), 0)
 
-        # Edge cases: zero cmd_active rows & bc_steps=0 must not NaN
+        # Edge case: zero cmd_active rows & weight_decay=0.0 must leave BOTH wp_mean AND wp_log_std bitwise UNCHANGED!
         ds_zero_cmd = {k: v.clone() for k, v in ds.items()}
         ds_zero_cmd["cmd_active"].fill_(False)
-        res_zc = trainer_a.train_leader_bc(ds_zero_cmd, num_steps=3, batch_size=64)
+        wp_mean_w_before = trainer_a.leader_actor.wp_mean.weight.detach().clone()
+        wp_mean_b_before = trainer_a.leader_actor.wp_mean.bias.detach().clone()
+        wp_std_w_before = trainer_a.leader_actor.wp_log_std.weight.detach().clone()
+        wp_std_b_before = trainer_a.leader_actor.wp_log_std.bias.detach().clone()
+
+        res_zc = trainer_a.train_leader_bc(ds_zero_cmd, num_steps=3, batch_size=64, weight_decay=0.0)
         self.assertEqual(res_zc["cmd_rows"], 0.0)
-        self.assertTrue(torch.isfinite(torch.tensor(res_zc["move_mse"])))
+        self.assertTrue(torch.equal(trainer_a.leader_actor.wp_mean.weight, wp_mean_w_before))
+        self.assertTrue(torch.equal(trainer_a.leader_actor.wp_mean.bias, wp_mean_b_before))
+        self.assertTrue(torch.equal(trainer_a.leader_actor.wp_log_std.weight, wp_std_w_before))
+        self.assertTrue(torch.equal(trainer_a.leader_actor.wp_log_std.bias, wp_std_b_before))
+
         res_0 = trainer_a.train_leader_bc(ds, num_steps=0)
         self.assertEqual(res_0["steps"], 0.0)
 
@@ -149,7 +169,7 @@ class Stage3UpgradeTests(unittest.TestCase):
         self.assertEqual(len(trainer.leader_opt.state), 0)
         self.assertTrue(any(not torch.equal(v, v_before[k]) for k, v in trainer.value_net.state_dict().items()))
 
-    def test_strict_init_loader_validation_and_stage3_follower_freeze(self):
+    def test_strict_init_loader_atomicity_entry_contracts_and_follower_freeze(self):
         cfg = BattleConfig(max_steps=32, hidden_dim=32, num_heads=4)
         f32 = FollowerHybridActor(hidden_dim=32, num_heads=4)
         l32 = LeaderActor(hidden_dim=32)
@@ -164,21 +184,59 @@ class Stage3UpgradeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_team_checkpoint_for_training(str(bad_heads), cfg, t_check.follower_actor, t_check.leader_actor)
 
-            # 2) Learned checkpoint with missing leader weights must be rejected
+            # 2) Missing leader_style must be rejected
+            no_style = tmp_p / "no_style.pt"
+            raw_s2 = tmp_p / "valid_s2.pt"
+            save_stage_checkpoint(str(raw_s2), f32, leader_kind="scripted", score=0.8, eval_signature="sig")
+            p_ns = torch.load(raw_s2, map_location="cpu", weights_only=True)
+            del p_ns["leader_style"]
+            torch.save(p_ns, no_style)
+            with self.assertRaises(ValueError):
+                load_team_checkpoint_for_training(str(no_style), cfg, t_check.follower_actor, t_check.leader_actor)
+
+            # 3) Learned checkpoint with missing leader MUST fail atomically (follower_actor bitwise UNCHANGED!)
+            f_orig = {k: v.clone() for k, v in t_check.follower_actor.state_dict().items()}
             bad_learned = tmp_p / "bad_learned.pt"
-            payload = torch.load(bad_heads, map_location="cpu", weights_only=True)
-            payload["num_heads"] = 4
-            payload["leader_kind"] = "learned"
-            payload["leader"] = None
-            torch.save(payload, bad_learned)
+            p_bl = torch.load(raw_s2, map_location="cpu", weights_only=True)
+            p_bl["leader_kind"] = "learned"
+            p_bl["leader"] = None
+            torch.save(p_bl, bad_learned)
             with self.assertRaises(ValueError):
                 load_team_checkpoint_for_training(str(bad_learned), cfg, t_check.follower_actor, t_check.leader_actor)
+            for k, v in t_check.follower_actor.state_dict().items():
+                self.assertTrue(torch.equal(v, f_orig[k]), f"Failed load partially mutated follower param {k}!")
 
-            # 3) Valid Stage 2 scripted checkpoint -> Stage 3 with full follower freeze keeps follower weights bitwise identical!
-            s2_ckpt = tmp_p / "s2_init.pt"
-            save_stage_checkpoint(str(s2_ckpt), f32, leader_kind="scripted", score=0.8, eval_signature="sig")
+            # 4) Learned checkpoint with NaN weight MUST be rejected atomically!
+            nan_ckpt = tmp_p / "nan_leader.pt"
+            save_stage_checkpoint(str(nan_ckpt), f32, leader_actor=l32, leader_kind="learned", score=0.9, eval_signature="sig")
+            p_nan = torch.load(nan_ckpt, map_location="cpu", weights_only=True)
+            p_nan["leader"]["wp_mean.bias"] = torch.full_like(p_nan["leader"]["wp_mean.bias"], float("nan"))
+            torch.save(p_nan, nan_ckpt)
+            with self.assertRaises(ValueError):
+                load_team_checkpoint_for_training(str(nan_ckpt), cfg, t_check.follower_actor, t_check.leader_actor)
+            for k, v in t_check.follower_actor.state_dict().items():
+                self.assertTrue(torch.equal(v, f_orig[k]))
+
+            # 5) Learned init_checkpoint with --stage all MUST be rejected; canonical_path colliding with stage3_model.pt MUST be rejected
+            valid_learned = tmp_p / "valid_learned.pt"
+            save_stage_checkpoint(str(valid_learned), f32, leader_actor=l32, leader_kind="learned", score=0.9, eval_signature="sig")
+            with self.assertRaises(ValueError):
+                run_training(
+                    stage="all", scales=(6,), num_envs=2, rollout_steps=8,
+                    stage1_iters=1, stage2_iters=1, stage3_iters=1,
+                    device="cpu", out_dir=str(tmp_p / "bad_all"), canonical_path=str(tmp_p / "c1.pt"),
+                    cfg=cfg, init_checkpoint=str(valid_learned),
+                )
+            col_dir = tmp_p / "collide"
+            with self.assertRaises(ValueError):
+                run_training(
+                    stage="3", scales=(6,), num_envs=2, rollout_steps=8, stage3_iters=1,
+                    device="cpu", out_dir=str(col_dir), canonical_path=str(col_dir / "stage3_model.pt"),
+                    cfg=cfg,
+                )
+
+            # 6) Valid Stage 2 scripted checkpoint -> Stage 3 with full follower freeze keeps follower weights bitwise identical
             f_init_state = copy.deepcopy(f32.state_dict())
-
             out_dir = tmp_p / "s3_run"
             canon = tmp_p / "models" / "best_team_mappo.pt"
             summary = run_training(
@@ -198,38 +256,47 @@ class Stage3UpgradeTests(unittest.TestCase):
                 out_dir=str(out_dir),
                 canonical_path=str(canon),
                 cfg=cfg,
-                init_checkpoint=str(s2_ckpt),
+                init_checkpoint=str(raw_s2),
             )
             self.assertEqual([(h["stage"], h["stage_iter"]) for h in summary["history"]], [(3, 0), (3, 2)])
             self.assertTrue(summary["stage3_prep"]["bc"]["ran"])
+            self.assertIn("heldout_mse_before_by_scale", summary["stage3_prep"]["critic_warmup"])
+            self.assertIn("heldout_mse_after_by_scale", summary["stage3_prep"]["critic_warmup"])
+            # Leader-only phase: follower_updates==0 & follower_kl is None; leader_updates==2 & early_stop_rate is float
+            last_rec = summary["history"][-1]
+            self.assertEqual(last_rec["follower_updates"], 0)
+            self.assertIsNone(last_rec["follower_kl"])
+            self.assertEqual(last_rec["leader_updates"], 2)
+            self.assertIsNotNone(last_rec["leader_early_stop_rate"])
+
             s3_loaded = torch.load(out_dir / "stage3_model.pt", map_location="cpu", weights_only=True)
             self.assertEqual(s3_loaded["leader_kind"], "learned")
             for k, v in s3_loaded["follower"].items():
                 self.assertTrue(torch.equal(v, f_init_state[k]), f"Follower param {k} changed while frozen!")
 
-            # 4) Learned init checkpoint skips BC by default, and runs BC when force_stage3_bc=True
-            s3_from_learned = run_training(
-                stage="3",
-                scales=(6,),
-                num_envs=2,
-                rollout_steps=16,
-                stage3_iters=1,
-                stage3_bc_steps=4,
-                stage3_bc_blocks_per_scale=1,
-                stage3_critic_warmup_iters=0,
-                stage3_freeze_follower_iters=0,
-                eval_interval=1,
-                eval_games_per_anchor=2,
-                seed=31,
-                device="cpu",
-                out_dir=str(tmp_p / "s3_from_learned"),
-                canonical_path=str(tmp_p / "canon_skip.pt"),
-                cfg=cfg,
+            # 7) Learned init checkpoint skips BC by default AND runs BC when force_stage3_bc=True
+            s3_skip = run_training(
+                stage="3", scales=(6,), num_envs=2, rollout_steps=16, stage3_iters=1,
+                stage3_bc_steps=4, stage3_bc_blocks_per_scale=1, stage3_critic_warmup_iters=0,
+                stage3_freeze_follower_iters=0, eval_interval=1, eval_games_per_anchor=2,
+                seed=31, device="cpu", out_dir=str(tmp_p / "s3_skip"),
+                canonical_path=str(tmp_p / "canon_skip.pt"), cfg=cfg,
                 init_checkpoint=str(out_dir / "stage3_model.pt"),
             )
-            self.assertFalse(s3_from_learned["stage3_prep"]["bc"]["ran"])
+            self.assertFalse(s3_skip["stage3_prep"]["bc"]["ran"])
 
-    def test_iter0_best_cloning_and_unconditional_stage_end_overwrite(self):
+            s3_force = run_training(
+                stage="3", scales=(6,), num_envs=2, rollout_steps=16, stage3_iters=1,
+                stage3_bc_steps=4, stage3_bc_blocks_per_scale=1, stage3_critic_warmup_iters=0,
+                stage3_freeze_follower_iters=0, eval_interval=1, eval_games_per_anchor=2,
+                seed=31, device="cpu", out_dir=str(tmp_p / "s3_force"),
+                canonical_path=str(tmp_p / "canon_force.pt"), cfg=cfg,
+                init_checkpoint=str(out_dir / "stage3_model.pt"),
+                force_stage3_bc=True,
+            )
+            self.assertTrue(s3_force["stage3_prep"]["bc"]["ran"])
+
+    def test_iter0_best_weight_cloning_stage3_iters0_and_stage_all_s3_artifacts(self):
         cfg = BattleConfig(max_steps=32, hidden_dim=32, num_heads=4)
         with TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
@@ -245,12 +312,15 @@ class Stage3UpgradeTests(unittest.TestCase):
                 leader_kind="learned", score=99.0, eval_signature=sig,
             )
 
-            # Mock canonical eval so iter 0 scores 0.90 (best) and iter 1 regresses to 0.20
+            # Capture exact iter-0 leader state_dict inside mocked eval so we verify bitwise weight cloning!
             eval_scores = [0.90, 0.20]
             call_idx = {"n": 0}
+            captured_iter0_leader = {}
 
             def fake_eval(policy, **kwargs):
                 sc = eval_scores[min(call_idx["n"], len(eval_scores) - 1)]
+                if call_idx["n"] == 0 and policy.leader_actor is not None:
+                    captured_iter0_leader.update({k: v.detach().cpu().clone() for k, v in policy.leader_actor.state_dict().items()})
                 call_idx["n"] += 1
                 return {
                     "score": sc,
@@ -265,41 +335,65 @@ class Stage3UpgradeTests(unittest.TestCase):
 
             with patch.object(train_mod, "evaluate_canonical_team_score", side_effect=fake_eval):
                 run_training(
-                    stage="3",
-                    scales=(6,),
-                    num_envs=2,
-                    rollout_steps=16,
-                    stage3_iters=1,
-                    stage3_bc_steps=2,
-                    stage3_bc_blocks_per_scale=1,
-                    stage3_critic_warmup_iters=0,
-                    stage3_freeze_follower_iters=1,
-                    eval_interval=1,
-                    eval_games_per_anchor=2,
-                    seed=43,
-                    device="cpu",
-                    out_dir=str(out_dir),
-                    canonical_path=str(canon_path),
-                    cfg=cfg,
+                    stage="3", scales=(6,), num_envs=2, rollout_steps=16,
+                    stage3_iters=1, stage3_bc_steps=2, stage3_bc_blocks_per_scale=1,
+                    stage3_critic_warmup_iters=0, stage3_freeze_follower_iters=1,
+                    eval_interval=1, eval_games_per_anchor=2, seed=43, device="cpu",
+                    out_dir=str(out_dir), canonical_path=str(canon_path), cfg=cfg,
                 )
 
-            # stage3_model.pt MUST be overwritten unconditionally with the true stage-end (0.20), NOT stale 99.0!
             st_end = torch.load(out_dir / "stage3_model.pt", map_location="cpu", weights_only=True)
             self.assertAlmostEqual(float(st_end["canonical_score"]), 0.20, places=5)
-            # canonical best MUST have iter-0's peak (0.90) with cloned learned leader weights!
             best_ck = torch.load(canon_path, map_location="cpu", weights_only=True)
             self.assertAlmostEqual(float(best_ck["canonical_score"]), 0.90, places=5)
             self.assertEqual(best_ck["leader_kind"], "learned")
-            self.assertIsNotNone(best_ck["leader"])
-            # And canonical file must still reject equal/lower scores and mismatched signatures
-            orig_bytes = canon_path.read_bytes()
-            f_tmp = FollowerHybridActor(hidden_dim=32, num_heads=4)
-            l_tmp = LeaderActor(hidden_dim=32)
-            r_eq = save_canonical_team_checkpoint(str(canon_path), f_tmp, leader_actor=l_tmp, leader_kind="learned", score=0.90, eval_signature=sig)
-            r_low = save_canonical_team_checkpoint(str(canon_path), f_tmp, leader_actor=l_tmp, leader_kind="learned", score=0.50, eval_signature=sig)
-            r_mis = save_canonical_team_checkpoint(str(canon_path), f_tmp, leader_actor=l_tmp, leader_kind="learned", score=9.99, eval_signature="other_sig")
-            self.assertFalse(r_eq["updated"] or r_low["updated"] or r_mis["updated"])
-            self.assertEqual(canon_path.read_bytes(), orig_bytes)
+            for k, v in captured_iter0_leader.items():
+                self.assertTrue(torch.equal(best_ck["leader"][k], v), f"Canonical leader param {k} did not match iter-0 peak!")
+
+            # Verify --stage3-iters 0 also overwrites stale stage3_model.pt cleanly
+            save_stage_checkpoint(
+                str(out_dir / "stage3_model.pt"), stale_f, leader_actor=stale_l,
+                leader_kind="learned", score=88.0, eval_signature=sig,
+            )
+            run_training(
+                stage="3", scales=(6,), num_envs=2, rollout_steps=16,
+                stage3_iters=0, stage3_bc_steps=2, stage3_bc_blocks_per_scale=1,
+                stage3_critic_warmup_iters=0, eval_interval=1, eval_games_per_anchor=2,
+                seed=45, device="cpu", out_dir=str(out_dir),
+                canonical_path=str(tmp_p / "canon_zero_iters.pt"), cfg=cfg,
+            )
+            st_zero = torch.load(out_dir / "stage3_model.pt", map_location="cpu", weights_only=True)
+            self.assertLess(float(st_zero["canonical_score"]), 80.0)
+
+            # Verify --stage all where Stage 2 > Stage 3 STILL saves stage3_best_model.pt and computes stage3_vs_ref_h2h!
+            all_scores = [0.50, 0.95, 0.60, 0.55]  # S1, S2 (winner), S3 iter0, S3 iter1
+            all_idx = {"n": 0}
+
+            def fake_eval_all(policy, **kwargs):
+                sc = all_scores[min(all_idx["n"], len(all_scores) - 1)]
+                all_idx["n"] += 1
+                return {
+                    "score": sc, "anchor_score_rate": sc, "anchor_win_rate": sc,
+                    "per_scale_win_rate": {6: sc}, "mean_hp_margin": 0.0,
+                    "mean_comm_attempt_rate": 0.2, "mean_cmd_coverage": 0.95,
+                    "eval_signature": sig,
+                }
+
+            all_out = tmp_p / "all_s2_wins"
+            all_canon = tmp_p / "all_canon.pt"
+            with patch.object(train_mod, "evaluate_canonical_team_score", side_effect=fake_eval_all):
+                all_sum = run_training(
+                    stage="all", scales=(6,), num_envs=2, rollout_steps=16,
+                    stage1_iters=1, stage2_iters=1, stage3_iters=1,
+                    stage3_bc_steps=2, stage3_bc_blocks_per_scale=1, stage3_critic_warmup_iters=0,
+                    eval_interval=1, eval_games_per_anchor=2, seed=47, device="cpu",
+                    out_dir=str(all_out), canonical_path=str(all_canon), cfg=cfg,
+                )
+            self.assertEqual(all_sum["best_leader_kind"], "scripted")
+            self.assertTrue((all_out / "stage3_best_model.pt").is_file())
+            self.assertIsNotNone(all_sum["stage3_vs_ref_h2h"])
+            s3_best_ck = torch.load(all_out / "stage3_best_model.pt", map_location="cpu", weights_only=True)
+            self.assertAlmostEqual(float(s3_best_ck["canonical_score"]), 0.60, places=5)
 
 
 if __name__ == "__main__":

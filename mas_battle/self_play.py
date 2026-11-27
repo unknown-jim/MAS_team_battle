@@ -224,23 +224,30 @@ class PFSPOpponentPool:
             drop = non_anchors[0]
             self.entries.remove(drop)
 
-    def sample_opponent(self, device: torch.device | str, ideal_broadcast: bool = False) -> Tuple[PFSPPoolEntry, JointTeamPolicy]:
-        anchors = [e for e in self.entries if e.is_anchor]
-        learned = [e for e in self.entries if not e.is_anchor]
+    def sample_entry_readonly(
+        self,
+        entries_view: List[PFSPPoolEntry],
+        rng: np.random.Generator,
+    ) -> PFSPPoolEntry:
+        """Sample an opponent entry using exact PFSP probabilities without mutating pool RNG or stats."""
+        anchors = [e for e in entries_view if e.is_anchor]
+        learned = [e for e in entries_view if not e.is_anchor]
 
-        if not learned or self.rng.random() < self.anchor_prob:
-            pool = anchors
+        if not learned or float(rng.random()) < self.anchor_prob:
+            candidates = anchors
         else:
-            pool = learned
+            candidates = learned
 
-        # PFSP weighting: prioritize harder opponents (lower current learner win rate against them)
         weights = []
-        for e in pool:
+        for e in candidates:
             wr = (e.wins_against + 1.0) / (e.games_against + 2.0)
             weights.append((1.0 - wr + 0.15) ** 2)
         probs = np.asarray(weights, dtype=np.float64)
         probs = probs / probs.sum()
-        chosen = pool[int(self.rng.choice(len(pool), p=probs))]
+        return candidates[int(rng.choice(len(candidates), p=probs))]
+
+    def sample_opponent(self, device: torch.device | str, ideal_broadcast: bool = False) -> Tuple[PFSPPoolEntry, JointTeamPolicy]:
+        chosen = self.sample_entry_readonly(self.entries, self.rng)
         return chosen, self.materialize(chosen, device=device, ideal_broadcast=ideal_broadcast)
 
     def materialize(self, entry: PFSPPoolEntry, device: torch.device | str, ideal_broadcast: bool = False) -> JointTeamPolicy:

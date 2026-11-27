@@ -163,6 +163,8 @@ def _module_weights_loadable(weights: object, template_module: nn.Module) -> boo
             or tensor.shape != param.shape
         ):
             return False
+        if (tensor.is_floating_point() or tensor.is_complex()) and not bool(torch.isfinite(tensor).all().item()):
+            return False
     try:
         probe = copy.deepcopy(template_module).to("cpu")
         probe.load_state_dict(weights, strict=True)
@@ -500,19 +502,25 @@ def load_team_checkpoint_for_training(
     leader_kind = ckpt.get("leader_kind")
     if leader_kind not in ("scripted", "learned"):
         raise ValueError(f"Invalid checkpoint leader_kind: {leader_kind!r}")
-    leader_style = ckpt.get("leader_style", "balanced")
+    if "leader_style" not in ckpt:
+        raise ValueError(f"Checkpoint missing required metadata key 'leader_style': {path}")
+    leader_style = ckpt.get("leader_style")
     if leader_style not in ("balanced", "aggressive", "defensive"):
         raise ValueError(f"Invalid checkpoint leader_style: {leader_style!r}")
 
+    # Validate ALL required weights BEFORE mutating either actor (atomic load-or-fail)
     f_state = ckpt.get("follower")
     if not _module_weights_loadable(f_state, follower_actor):
-        raise ValueError(f"Checkpoint follower weights failed strict schema validation: {path}")
-    follower_actor.load_state_dict(f_state, strict=True)
+        raise ValueError(f"Checkpoint follower weights failed strict validation: {path}")
 
+    l_state = None
     if leader_kind == "learned":
         l_state = ckpt.get("leader")
         if not isinstance(l_state, dict) or not _module_weights_loadable(l_state, leader_actor):
             raise ValueError(f"Checkpoint declares leader_kind='learned' but leader weights are missing or invalid: {path}")
+
+    follower_actor.load_state_dict(f_state, strict=True)
+    if leader_kind == "learned" and l_state is not None:
         leader_actor.load_state_dict(l_state, strict=True)
 
     raw_score = ckpt.get("canonical_score")
@@ -779,18 +787,18 @@ class TeamMAPPOTrainer:
                 move_loss = F.mse_loss(pred_move, target_move[idx])
 
                 cmd_sub = cmd_active[idx]
+                reg_std_move = (m_log_std_raw - float(target_move_log_std)).pow(2).mean()
                 if cmd_sub.any():
                     pred_wp = torch.tanh(w_mean[cmd_sub])
                     wp_loss = F.mse_loss(pred_wp, target_wp[idx][cmd_sub])
                     reg_logit = m_mean.pow(2).mean() + w_mean[cmd_sub].pow(2).mean()
+                    reg_std_wp = (w_log_std_raw[cmd_sub] - float(target_wp_log_std)).pow(2).mean()
                 else:
                     wp_loss = torch.zeros((), device=self.device)
                     reg_logit = m_mean.pow(2).mean()
+                    reg_std_wp = torch.zeros((), device=self.device)
 
-                reg_std = (
-                    (m_log_std_raw - float(target_move_log_std)).pow(2).mean()
-                    + (w_log_std_raw - float(target_wp_log_std)).pow(2).mean()
-                )
+                reg_std = reg_std_move + reg_std_wp
                 loss = move_loss + wp_loss + float(logit_reg) * reg_logit + float(std_reg) * reg_std
 
                 bc_opt.zero_grad(set_to_none=True)
@@ -820,10 +828,8 @@ class TeamMAPPOTrainer:
                 pm = torch.tanh(mm)
                 m_mse_sum += float(((pm - target_move[start:end]) ** 2).mean(dim=-1).sum().item())
                 m_std_sum += float(torch.exp(torch.clamp(mls, -4.0, 1.0)).mean(dim=-1).sum().item())
-                w_std_sum += float(torch.exp(torch.clamp(wls, -4.0, 1.0)).mean(dim=-1).sum().item())
                 m_sat_sum += float((pm.abs() > 0.95).to(torch.float32).mean(dim=-1).sum().item())
                 m_clamp_sum += float(((mls < -4.0) | (mls > 1.0)).to(torch.float32).mean(dim=-1).sum().item())
-                w_clamp_sum += float(((wls < -4.0) | (wls > 1.0)).to(torch.float32).mean(dim=-1).sum().item())
 
                 cs = cmd_active[start:end]
                 if cs.any():
@@ -831,7 +837,9 @@ class TeamMAPPOTrainer:
                     c_cnt = int(cs.sum().item())
                     cmd_total += c_cnt
                     wp_mse_sum += float(((pw - target_wp[start:end][cs]) ** 2).mean(dim=-1).sum().item())
+                    w_std_sum += float(torch.exp(torch.clamp(wls[cs], -4.0, 1.0)).mean(dim=-1).sum().item())
                     w_sat_sum += float((pw.abs() > 0.95).to(torch.float32).mean(dim=-1).sum().item())
+                    w_clamp_sum += float(((wls[cs] < -4.0) | (wls[cs] > 1.0)).to(torch.float32).mean(dim=-1).sum().item())
 
         return {
             "steps": float(num_steps),
@@ -840,11 +848,11 @@ class TeamMAPPOTrainer:
             "move_mse": m_mse_sum / max(1, M),
             "wp_mse": wp_mse_sum / max(1, cmd_total) if cmd_total > 0 else 0.0,
             "move_std_mean": m_std_sum / max(1, M),
-            "wp_std_mean": w_std_sum / max(1, M),
+            "wp_std_mean": w_std_sum / max(1, cmd_total) if cmd_total > 0 else 0.0,
             "move_sat_rate": m_sat_sum / max(1, M),
             "wp_sat_rate": w_sat_sum / max(1, cmd_total) if cmd_total > 0 else 0.0,
             "move_clamp_rate": m_clamp_sum / max(1, M),
-            "wp_clamp_rate": w_clamp_sum / max(1, M),
+            "wp_clamp_rate": w_clamp_sum / max(1, cmd_total) if cmd_total > 0 else 0.0,
         }
 
     def update_follower(self, batch: Dict[str, torch.Tensor]) -> Dict[str, float]:
