@@ -29,6 +29,9 @@ class TrainingAndVisualizationTests(unittest.TestCase):
                 stage1_iters=2,
                 stage2_iters=2,
                 stage3_iters=2,
+                stage3_bc_steps=4,
+                stage3_bc_blocks_per_scale=1,
+                stage3_critic_warmup_iters=1,
                 eval_interval=2,
                 eval_games_per_anchor=2,
                 seed=19,
@@ -42,7 +45,10 @@ class TrainingAndVisualizationTests(unittest.TestCase):
             self.assertTrue((out_dir / "stage1_model.pt").is_file())
             self.assertTrue((out_dir / "stage2_model.pt").is_file())
             self.assertTrue((out_dir / "stage3_model.pt").is_file())
-            self.assertEqual(len(summary["history"]), 3)
+            self.assertEqual(
+                [(h["stage"], h["stage_iter"]) for h in summary["history"]],
+                [(1, 2), (2, 2), (3, 0), (3, 2)],
+            )
 
             # Reload stage3 learned-leader checkpoint and verify deterministic re-evaluation parity
             p_a = JointTeamPolicy.from_checkpoint(str(out_dir / "stage3_model.pt"), device="cpu")

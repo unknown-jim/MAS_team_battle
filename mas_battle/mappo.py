@@ -38,6 +38,7 @@ except ImportError:  # pragma: no cover
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 
 from .config import (
@@ -404,6 +405,149 @@ def save_canonical_team_checkpoint(
         }
 
 
+def save_stage_checkpoint(
+    path: str,
+    follower_actor: FollowerHybridActor,
+    *,
+    leader_actor: Optional[LeaderActor] = None,
+    leader_kind: str = "scripted",
+    leader_style: str = "balanced",
+    score: float,
+    eval_signature: str,
+    metrics: Optional[dict] = None,
+) -> dict:
+    """Unconditionally and atomically save an end-of-stage snapshot (never retains stale prior files)."""
+    if leader_kind not in ("scripted", "learned"):
+        raise ValueError(f"leader_kind must be 'scripted' or 'learned', got {leader_kind!r}")
+    if leader_style not in ("balanced", "aggressive", "defensive"):
+        raise ValueError(f"leader_style must be balanced/aggressive/defensive, got {leader_style!r}")
+    if leader_kind == "learned" and leader_actor is None:
+        raise ValueError("leader_actor must be provided when leader_kind='learned'")
+    if leader_kind == "learned" and leader_actor is not None and int(leader_actor.hidden_dim) != int(follower_actor.hidden_dim):
+        raise ValueError(
+            f"leader_actor.hidden_dim ({leader_actor.hidden_dim}) must match "
+            f"follower_actor.hidden_dim ({follower_actor.hidden_dim})"
+        )
+    if isinstance(score, (bool, np.bool_)) or not isinstance(score, (int, float, np.number)) or not math.isfinite(float(score)):
+        raise ValueError(f"score must be a finite number, got {score!r}")
+
+    clean_metrics = {}
+    if isinstance(metrics, dict):
+        for k, v in metrics.items():
+            coerced = _to_builtin_primitive(v)
+            if coerced is not None or v is None:
+                clean_metrics[str(k)] = coerced
+
+    path_str = str(path)
+    payload = {
+        **_checkpoint_schema(follower_actor, leader_kind),
+        "leader_style": str(leader_style),
+        "follower": {k: v.detach().cpu() for k, v in follower_actor.state_dict().items()},
+        "leader": (
+            {k: v.detach().cpu() for k, v in leader_actor.state_dict().items()}
+            if leader_kind == "learned" and leader_actor is not None
+            else None
+        ),
+        "canonical_score": float(score),
+        "eval_signature": "" if eval_signature is None else str(eval_signature),
+        "canonical_metrics": clean_metrics,
+    }
+    with _canonical_file_lock(path_str):
+        _atomic_save_payload(path_str, payload)
+    return {
+        "updated": True,
+        "reason": "stage_snapshot",
+        "path": path_str,
+        "score": float(score),
+        "leader_kind": leader_kind,
+    }
+
+
+def load_team_checkpoint_for_training(
+    path: str,
+    cfg: BattleConfig,
+    follower_actor: FollowerHybridActor,
+    leader_actor: LeaderActor,
+    *,
+    device: torch.device | str = "cpu",
+) -> dict:
+    """Strictly validate and load actor weights from a team checkpoint for actor-only warm start."""
+    dev = torch.device(device)
+    ckpt = _read_team_checkpoint(str(path), map_location=dev)
+
+    for k, expected in (
+        ("k_ctx_allies", K_CTX_ALLIES),
+        ("k_ctx_enemies", K_CTX_ENEMIES),
+        ("k_skill_cands", K_SKILL_CANDS),
+    ):
+        if ckpt.get(k) != int(expected):
+            raise ValueError(f"Incompatible checkpoint {k}: got {ckpt.get(k)!r}, expected {expected}")
+
+    h_dim = ckpt.get("hidden_dim")
+    n_heads = ckpt.get("num_heads")
+    if (
+        isinstance(h_dim, bool) or not isinstance(h_dim, int) or h_dim <= 0
+        or isinstance(n_heads, bool) or not isinstance(n_heads, int) or n_heads <= 0
+        or (h_dim % n_heads != 0)
+    ):
+        raise ValueError(f"Invalid checkpoint architecture dims: hidden_dim={h_dim!r}, num_heads={n_heads!r}")
+    if h_dim != int(cfg.hidden_dim) or n_heads != int(cfg.num_heads):
+        raise ValueError(
+            f"Checkpoint architecture (hidden_dim={h_dim}, num_heads={n_heads}) does not match "
+            f"training config (hidden_dim={cfg.hidden_dim}, num_heads={cfg.num_heads})"
+        )
+
+    leader_kind = ckpt.get("leader_kind")
+    if leader_kind not in ("scripted", "learned"):
+        raise ValueError(f"Invalid checkpoint leader_kind: {leader_kind!r}")
+    leader_style = ckpt.get("leader_style", "balanced")
+    if leader_style not in ("balanced", "aggressive", "defensive"):
+        raise ValueError(f"Invalid checkpoint leader_style: {leader_style!r}")
+
+    f_state = ckpt.get("follower")
+    if not _module_weights_loadable(f_state, follower_actor):
+        raise ValueError(f"Checkpoint follower weights failed strict schema validation: {path}")
+    follower_actor.load_state_dict(f_state, strict=True)
+
+    if leader_kind == "learned":
+        l_state = ckpt.get("leader")
+        if not isinstance(l_state, dict) or not _module_weights_loadable(l_state, leader_actor):
+            raise ValueError(f"Checkpoint declares leader_kind='learned' but leader weights are missing or invalid: {path}")
+        leader_actor.load_state_dict(l_state, strict=True)
+
+    raw_score = ckpt.get("canonical_score")
+    score_val = float(raw_score) if isinstance(raw_score, (int, float, np.number)) and not isinstance(raw_score, (bool, np.bool_)) and math.isfinite(float(raw_score)) else None
+    return {
+        "path": str(path),
+        "leader_kind": str(leader_kind),
+        "leader_style": str(leader_style),
+        "hidden_dim": int(h_dim),
+        "num_heads": int(n_heads),
+        "eval_signature": "" if ckpt.get("eval_signature") is None else str(ckpt.get("eval_signature")),
+        "canonical_score": score_val,
+    }
+
+
+def inspect_canonical_checkpoint(path: str) -> Optional[dict]:
+    """Read-only summary of an existing canonical checkpoint (returns None if missing or unreadable)."""
+    p_str = str(path)
+    if not os.path.isfile(p_str):
+        return None
+    try:
+        ckpt = _read_team_checkpoint(p_str, map_location="cpu")
+    except Exception:
+        return None
+    return {
+        "path": p_str,
+        "leader_kind": ckpt.get("leader_kind"),
+        "leader_style": ckpt.get("leader_style"),
+        "hidden_dim": ckpt.get("hidden_dim"),
+        "num_heads": ckpt.get("num_heads"),
+        "eval_signature": ckpt.get("eval_signature"),
+        "canonical_score": ckpt.get("canonical_score"),
+    }
+
+
 def compute_team_gae(
     rewards: torch.Tensor,         # (T, E)
     values: torch.Tensor,          # (T, E)
@@ -451,6 +595,8 @@ class TeamMAPPOTrainer:
     ):
         self.cfg = cfg
         self.device = torch.device(device)
+        self.base_follower_lr = float(follower_lr)
+        self.base_leader_lr = float(leader_lr)
         self.clip_eps = float(clip_eps)
         self.ppo_epochs = int(ppo_epochs)
         self.entropy_coef = float(entropy_coef)
@@ -463,9 +609,20 @@ class TeamMAPPOTrainer:
         self.leader_actor = LeaderActor(hidden_dim=cfg.hidden_dim).to(self.device)
         self.value_net = TeamSetValue(hidden_dim=cfg.hidden_dim).to(self.device)
 
-        self.follower_opt = optim.Adam(self.follower_actor.parameters(), lr=follower_lr, eps=1e-5)
-        self.leader_opt = optim.Adam(self.leader_actor.parameters(), lr=leader_lr, eps=1e-5)
+        self.follower_opt = optim.Adam(self.follower_actor.parameters(), lr=self.base_follower_lr, eps=1e-5)
+        self.leader_opt = optim.Adam(self.leader_actor.parameters(), lr=self.base_leader_lr, eps=1e-5)
         self.value_opt = optim.Adam(self.value_net.parameters(), lr=value_lr, eps=1e-5)
+
+    def reset_leader_optimizer(self, lr: Optional[float] = None):
+        """Recreate leader Adam optimizer cleanly (ensures zero supervised/stale momentum enters PPO)."""
+        new_lr = float(self.base_leader_lr if lr is None else lr)
+        self.leader_opt = optim.Adam(self.leader_actor.parameters(), lr=new_lr, eps=1e-5)
+
+    def set_follower_lr_scale(self, scale: float):
+        """Idempotently set follower optimizer LR relative to base_follower_lr."""
+        target_lr = self.base_follower_lr * float(scale)
+        for pg in self.follower_opt.param_groups:
+            pg["lr"] = target_lr
 
     @torch.no_grad()
     def predict_value(self, obs: Dict[str, torch.Tensor], team: int) -> torch.Tensor:
@@ -482,6 +639,8 @@ class TeamMAPPOTrainer:
         batch: Dict[str, torch.Tensor],
         returns: torch.Tensor,     # (T, E)
         old_values: torch.Tensor,  # (T, E)
+        *,
+        clip_value: bool = True,
     ) -> float:
         T, E = returns.shape
         N_tot = T * E
@@ -501,10 +660,13 @@ class TeamMAPPOTrainer:
             for start in range(0, N_tot, mb_size):
                 idx = perm[start : start + mb_size]
                 pred = self.value_net(s_ent[idx], s_m[idx], o_ent[idx], o_m[idx], g_feat[idx])
-                v_clipped = old_v_flat[idx] + torch.clamp(pred - old_v_flat[idx], -self.clip_eps, self.clip_eps)
                 loss_unclipped = (pred - ret_flat[idx]) ** 2
-                loss_clipped = (v_clipped - ret_flat[idx]) ** 2
-                v_loss = 0.5 * torch.max(loss_unclipped, loss_clipped).mean()
+                if clip_value:
+                    v_clipped = old_v_flat[idx] + torch.clamp(pred - old_v_flat[idx], -self.clip_eps, self.clip_eps)
+                    loss_clipped = (v_clipped - ret_flat[idx]) ** 2
+                    v_loss = 0.5 * torch.max(loss_unclipped, loss_clipped).mean()
+                else:
+                    v_loss = 0.5 * loss_unclipped.mean()
 
                 self.value_opt.zero_grad(set_to_none=True)
                 v_loss.backward()
@@ -512,6 +674,178 @@ class TeamMAPPOTrainer:
                 self.value_opt.step()
                 losses.append(float(v_loss.item()))
         return float(np.mean(losses)) if losses else 0.0
+
+    def update_value_only(self, batch: Dict[str, torch.Tensor], *, clip_value: bool = False) -> Dict[str, float]:
+        """Calibrate TeamSetValue ONLY without touching FollowerHybridActor, LeaderActor, or their optimizers."""
+        rewards = batch["rewards"]
+        old_values = batch["values"]
+        next_values = batch["next_values"]
+        terminated = batch["terminated"]
+        done = batch["done"]
+
+        _, returns = compute_team_gae(
+            rewards, old_values, next_values, terminated, done,
+            gamma=self.cfg.gamma, gae_lambda=self.cfg.gae_lambda,
+        )
+        with torch.no_grad():
+            mse_before = float(((old_values - returns) ** 2).mean().item())
+
+        v_loss = self._update_value(batch, returns, old_values, clip_value=clip_value)
+
+        with torch.no_grad():
+            T, E = returns.shape
+            N_tot = T * E
+            s_ent = batch["critic_self_entities"].reshape(N_tot, *batch["critic_self_entities"].shape[2:])
+            s_m = batch["critic_self_mask"].reshape(N_tot, -1)
+            o_ent = batch["critic_opp_entities"].reshape(N_tot, *batch["critic_opp_entities"].shape[2:])
+            o_m = batch["critic_opp_mask"].reshape(N_tot, -1)
+            g_feat = batch["critic_global"].reshape(N_tot, -1)
+            preds = []
+            for start in range(0, N_tot, 512):
+                end = min(N_tot, start + 512)
+                preds.append(self.value_net(s_ent[start:end], s_m[start:end], o_ent[start:end], o_m[start:end], g_feat[start:end]))
+            pred_after = torch.cat(preds, dim=0).reshape(T, E)
+            mse_after = float(((pred_after - returns) ** 2).mean().item())
+
+        return {
+            "value_loss": v_loss,
+            "mse_before": mse_before,
+            "mse_after": mse_after,
+            "terminals": float(terminated.sum().item()),
+        }
+
+    def train_leader_bc(
+        self,
+        dataset: Dict[str, torch.Tensor],
+        *,
+        num_steps: int = 100,
+        batch_size: int = 256,
+        lr: float = 1e-3,
+        weight_decay: float = 1e-5,
+        logit_reg: float = 1e-3,
+        std_reg: float = 0.05,
+        target_move_log_std: float = -1.1,
+        target_wp_log_std: float = -1.0,
+    ) -> Dict[str, float]:
+        """Supervised BC/DAgger warm-start for LeaderActor using a dedicated temporary optimizer.
+
+        Strictly supervises:
+        - `move` on all step-start `leader_alive` rows (dataset is pre-filtered to alive rows)
+        - `waypoints` strictly on step-start `leader_alive & cmd_active` rows (skipped safely if 0 cmd rows)
+        - raw (unclamped) `move_log_std` and `wp_log_std` toward crisp-yet-explorable targets
+        """
+        l_self = dataset["leader_self"].to(self.device)
+        M = int(l_self.shape[0])
+        if M == 0 or int(num_steps) <= 0:
+            return {
+                "steps": 0.0,
+                "alive_rows": float(M),
+                "cmd_rows": 0.0,
+                "move_mse": 0.0,
+                "wp_mse": 0.0,
+                "move_std_mean": 0.0,
+                "wp_std_mean": 0.0,
+                "move_sat_rate": 0.0,
+                "wp_sat_rate": 0.0,
+                "move_clamp_rate": 0.0,
+                "wp_clamp_rate": 0.0,
+            }
+
+        l_af = dataset["leader_ally_feats"].to(self.device)
+        l_am = dataset["leader_ally_mask"].to(self.device)
+        l_ef = dataset["leader_enemy_feats"].to(self.device)
+        l_em = dataset["leader_enemy_mask"].to(self.device)
+        cmd_active = dataset["cmd_active"].to(self.device, dtype=torch.bool)
+        target_move = dataset["target_move"].to(self.device)
+        target_wp = dataset["target_wp"].to(self.device).reshape(M, -1)
+
+        mb = min(int(batch_size), M)
+        # Dedicated temporary Adam so supervised moments NEVER pollute self.leader_opt!
+        bc_opt = optim.Adam(self.leader_actor.parameters(), lr=float(lr), weight_decay=float(weight_decay))
+
+        was_training = self.leader_actor.training
+        self.leader_actor.train()
+        try:
+            for _ in range(int(num_steps)):
+                if mb < M:
+                    idx = torch.randint(0, M, (mb,), device=self.device)
+                else:
+                    idx = torch.arange(M, device=self.device)
+
+                m_mean, m_log_std_raw, w_mean, w_log_std_raw = self.leader_actor.distribution_params(
+                    l_self[idx], l_af[idx], l_am[idx], l_ef[idx], l_em[idx]
+                )
+                pred_move = torch.tanh(m_mean)
+                move_loss = F.mse_loss(pred_move, target_move[idx])
+
+                cmd_sub = cmd_active[idx]
+                if cmd_sub.any():
+                    pred_wp = torch.tanh(w_mean[cmd_sub])
+                    wp_loss = F.mse_loss(pred_wp, target_wp[idx][cmd_sub])
+                    reg_logit = m_mean.pow(2).mean() + w_mean[cmd_sub].pow(2).mean()
+                else:
+                    wp_loss = torch.zeros((), device=self.device)
+                    reg_logit = m_mean.pow(2).mean()
+
+                reg_std = (
+                    (m_log_std_raw - float(target_move_log_std)).pow(2).mean()
+                    + (w_log_std_raw - float(target_wp_log_std)).pow(2).mean()
+                )
+                loss = move_loss + wp_loss + float(logit_reg) * reg_logit + float(std_reg) * reg_std
+
+                bc_opt.zero_grad(set_to_none=True)
+                loss.backward()
+                nn.utils.clip_grad_norm_(self.leader_actor.parameters(), 1.0)
+                bc_opt.step()
+        finally:
+            self.leader_actor.train(was_training)
+
+        # Compute full-dataset diagnostics cleanly in eval + no_grad mode
+        self.leader_actor.eval()
+        with torch.no_grad():
+            m_mse_sum = 0.0
+            wp_mse_sum = 0.0
+            cmd_total = 0
+            m_std_sum = 0.0
+            w_std_sum = 0.0
+            m_sat_sum = 0.0
+            w_sat_sum = 0.0
+            m_clamp_sum = 0.0
+            w_clamp_sum = 0.0
+            for start in range(0, M, 512):
+                end = min(M, start + 512)
+                mm, mls, wm, wls = self.leader_actor.distribution_params(
+                    l_self[start:end], l_af[start:end], l_am[start:end], l_ef[start:end], l_em[start:end]
+                )
+                pm = torch.tanh(mm)
+                m_mse_sum += float(((pm - target_move[start:end]) ** 2).mean(dim=-1).sum().item())
+                m_std_sum += float(torch.exp(torch.clamp(mls, -4.0, 1.0)).mean(dim=-1).sum().item())
+                w_std_sum += float(torch.exp(torch.clamp(wls, -4.0, 1.0)).mean(dim=-1).sum().item())
+                m_sat_sum += float((pm.abs() > 0.95).to(torch.float32).mean(dim=-1).sum().item())
+                m_clamp_sum += float(((mls < -4.0) | (mls > 1.0)).to(torch.float32).mean(dim=-1).sum().item())
+                w_clamp_sum += float(((wls < -4.0) | (wls > 1.0)).to(torch.float32).mean(dim=-1).sum().item())
+
+                cs = cmd_active[start:end]
+                if cs.any():
+                    pw = torch.tanh(wm[cs])
+                    c_cnt = int(cs.sum().item())
+                    cmd_total += c_cnt
+                    wp_mse_sum += float(((pw - target_wp[start:end][cs]) ** 2).mean(dim=-1).sum().item())
+                    w_sat_sum += float((pw.abs() > 0.95).to(torch.float32).mean(dim=-1).sum().item())
+
+        return {
+            "steps": float(num_steps),
+            "alive_rows": float(M),
+            "cmd_rows": float(cmd_total),
+            "move_mse": m_mse_sum / max(1, M),
+            "wp_mse": wp_mse_sum / max(1, cmd_total) if cmd_total > 0 else 0.0,
+            "move_std_mean": m_std_sum / max(1, M),
+            "wp_std_mean": w_std_sum / max(1, M),
+            "move_sat_rate": m_sat_sum / max(1, M),
+            "wp_sat_rate": w_sat_sum / max(1, cmd_total) if cmd_total > 0 else 0.0,
+            "move_clamp_rate": m_clamp_sum / max(1, M),
+            "wp_clamp_rate": w_clamp_sum / max(1, M),
+        }
 
     def update_follower(self, batch: Dict[str, torch.Tensor]) -> Dict[str, float]:
         """On-policy Masked Per-Agent MAPPO update for FollowerHybridActor + TeamSetValue.

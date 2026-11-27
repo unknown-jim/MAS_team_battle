@@ -462,8 +462,10 @@ def evaluate_canonical_team_score(
     hp_margins = []
     comm_rates = []
     coverages = []
+    per_scale_win_rate: Dict[int, float] = {}
 
     for s_idx, n in enumerate(scales):
+        scale_wrs = []
         for a_idx, style in enumerate(anchors):
             opp = JointTeamPolicy.scripted(style)
             res = evaluate_matchup(
@@ -478,9 +480,11 @@ def evaluate_canonical_team_score(
             )
             score_rates.append(res["score_rate"])
             win_rates.append(res["win_rate"])
+            scale_wrs.append(res["win_rate"])
             hp_margins.append(res["mean_hp_margin"])
             comm_rates.append(res["mean_comm_attempt_rate"])
             coverages.append(res["mean_cmd_coverage"])
+        per_scale_win_rate[int(n)] = float(np.mean(scale_wrs))
 
     # Primary score = anchor score_rate + small tiebreaker on HP margin
     mean_sr = float(np.mean(score_rates))
@@ -490,6 +494,7 @@ def evaluate_canonical_team_score(
         "score": float(canonical_score),
         "anchor_score_rate": mean_sr,
         "anchor_win_rate": float(np.mean(win_rates)),
+        "per_scale_win_rate": per_scale_win_rate,
         "mean_hp_margin": mean_margin,
         "mean_comm_attempt_rate": float(np.mean(comm_rates)),
         "mean_cmd_coverage": float(np.mean(coverages)),

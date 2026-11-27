@@ -343,6 +343,23 @@ class LeaderActor(nn.Module):
         with torch.no_grad():
             self.wp_mean.bias.copy_(torch.tensor([0.2, 0.3, 0.2, -0.3]))
 
+    def distribution_params(
+        self,
+        leader_self: torch.Tensor,          # (B, 14)
+        leader_ally_feats: torch.Tensor,    # (B, N, 10)
+        leader_ally_mask: torch.Tensor,     # (B, N)
+        leader_enemy_feats: torch.Tensor,   # (B, A, 10)
+        leader_enemy_mask: torch.Tensor,    # (B, A)
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return (move_mean, move_log_std_raw, wp_mean, wp_log_std_raw) before log_std clamping."""
+        h_self = self.self_enc(leader_self)
+        h_a = _masked_mean_max(self.ally_enc(leader_ally_feats), leader_ally_mask)
+        h_e = _masked_mean_max(self.enemy_enc(leader_enemy_feats), leader_enemy_mask)
+        ally_cnt = leader_ally_mask.to(leader_self.dtype).sum(dim=-1, keepdim=True) / 20.0
+        enemy_cnt = leader_enemy_mask.to(leader_self.dtype).sum(dim=-1, keepdim=True) / 20.0
+        h = self.trunk(torch.cat([h_self, h_a, h_e, ally_cnt, enemy_cnt], dim=-1))
+        return self.move_mean(h), self.move_log_std(h), self.wp_mean(h), self.wp_log_std(h)
+
     def _distributions(
         self,
         leader_self: torch.Tensor,          # (B, 14)
@@ -351,15 +368,11 @@ class LeaderActor(nn.Module):
         leader_enemy_feats: torch.Tensor,   # (B, A, 10)
         leader_enemy_mask: torch.Tensor,    # (B, A)
     ) -> Tuple[Normal, Normal]:
-        h_self = self.self_enc(leader_self)
-        h_a = _masked_mean_max(self.ally_enc(leader_ally_feats), leader_ally_mask)
-        h_e = _masked_mean_max(self.enemy_enc(leader_enemy_feats), leader_enemy_mask)
-        ally_cnt = leader_ally_mask.to(leader_self.dtype).sum(dim=-1, keepdim=True) / 20.0
-        enemy_cnt = leader_enemy_mask.to(leader_self.dtype).sum(dim=-1, keepdim=True) / 20.0
-        h = self.trunk(torch.cat([h_self, h_a, h_e, ally_cnt, enemy_cnt], dim=-1))
-
-        m_dist = Normal(self.move_mean(h), torch.exp(torch.clamp(self.move_log_std(h), -4.0, 1.0)))
-        w_dist = Normal(self.wp_mean(h), torch.exp(torch.clamp(self.wp_log_std(h), -4.0, 1.0)))
+        m_mean, m_log_std_raw, w_mean, w_log_std_raw = self.distribution_params(
+            leader_self, leader_ally_feats, leader_ally_mask, leader_enemy_feats, leader_enemy_mask
+        )
+        m_dist = Normal(m_mean, torch.exp(torch.clamp(m_log_std_raw, -4.0, 1.0)))
+        w_dist = Normal(w_mean, torch.exp(torch.clamp(w_log_std_raw, -4.0, 1.0)))
         return m_dist, w_dist
 
     def act(
