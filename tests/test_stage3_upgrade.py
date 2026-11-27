@@ -250,8 +250,10 @@ class Stage3UpgradeTests(unittest.TestCase):
             col_dir = tmp_p / "collide"
             col_dir.mkdir(parents=True, exist_ok=True)
             col_dir_upper = tmp_p / "COLLIDE"
+            dangling_link = col_dir / "stage3_model.pt"
+            dangling_link.symlink_to(tmp_p / "nonexistent_target.pt")
             for bad_path in (
-                col_dir / "stage3_model.pt",
+                dangling_link,
                 col_dir / "STAGE3_MODEL.PT",
                 col_dir / "stage2_model.pt",
                 col_dir / "Stage3_Best_Model.pt",
@@ -414,10 +416,12 @@ class Stage3UpgradeTests(unittest.TestCase):
             h_norm = norm_sum["history"][-1]
             self.assertEqual(h_norm["follower_ppo_calls"], 1)
             self.assertEqual(h_norm["follower_updates"], 1)
-            self.assertGreater(h_norm["follower_opt_steps"], 0)
+            self.assertEqual(h_norm["follower_opt_steps"], 4)
+            self.assertEqual(h_norm["follower_early_stop_rate"], 0.0)
             self.assertEqual(h_norm["leader_ppo_calls"], 1)
             self.assertEqual(h_norm["leader_updates"], 1)
-            self.assertGreater(h_norm["leader_opt_steps"], 0)
+            self.assertEqual(h_norm["leader_opt_steps"], 4)
+            self.assertEqual(h_norm["leader_early_stop_rate"], 0.0)
 
             real_collect = train_mod.collect_on_policy_rollout
 

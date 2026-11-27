@@ -493,24 +493,53 @@ def run_training(
     out_root.mkdir(parents=True, exist_ok=True)
     canon_file = canonical_path or canonical_best_model_path()
 
-    # Prevent stage snapshots in out_root from ever colliding with canonical_path
-    # (checks ALL 4 reserved stage artifact names case-insensitively, including case-variant/symlink parent dirs)
+    # Prevent stage snapshots in out_root from ever colliding with canonical_path:
+    # 1) Check the literal directory entry (parent.resolve() + raw leaf name) so dangling symlinks are caught,
+    #    because os.replace() replaces the symlink directory entry itself.
+    # 2) Use authoritative os.path.samefile() whenever both parent dirs exist (never false-positive on case-sensitive FS).
     out_root_resolved = out_root.resolve()
-    canon_resolved = Path(canon_file).resolve()
+    canon_raw = Path(canon_file)
+    canon_raw_parent = canon_raw.parent.resolve()
+    canon_resolved = canon_raw.resolve()
     reserved_stage_names = ("stage1_model.pt", "stage2_model.pt", "stage3_model.pt", "stage3_best_model.pt")
     reserved_lower = {name.lower() for name in reserved_stage_names}
-    same_parent = (
-        canon_resolved.parent == out_root_resolved
-        or (canon_resolved.parent.exists() and os.path.samefile(canon_resolved.parent, out_root_resolved))
-        or (str(canon_resolved.parent).lower() == str(out_root_resolved).lower())
+
+    # Detect whether out_root's filesystem is case-insensitive without writing anything
+    fs_case_insensitive = False
+    swapped_out = Path(str(out_root_resolved).swapcase())
+    if swapped_out != out_root_resolved and swapped_out.exists():
+        try:
+            fs_case_insensitive = os.path.samefile(out_root_resolved, swapped_out)
+        except OSError:
+            fs_case_insensitive = False
+
+    def _same_dir(dir_a: Path, dir_b: Path) -> bool:
+        if dir_a.exists() and dir_b.exists():
+            try:
+                return os.path.samefile(dir_a, dir_b)
+            except OSError:
+                return False
+        if dir_a == dir_b:
+            return True
+        return fs_case_insensitive and (str(dir_a).lower() == str(dir_b).lower())
+
+    def _matches_reserved_name(name: str) -> bool:
+        return (name.lower() in reserved_lower) if fs_case_insensitive else (name in reserved_stage_names)
+
+    collides = (
+        (_same_dir(canon_raw_parent, out_root_resolved) and _matches_reserved_name(canon_raw.name))
+        or (_same_dir(canon_resolved.parent, out_root_resolved) and _matches_reserved_name(canon_resolved.name))
     )
-    collides = same_parent and (canon_resolved.name.lower() in reserved_lower)
     if not collides and canon_resolved.exists():
         for name in reserved_stage_names:
             cand = out_root_resolved / name
-            if cand.exists() and os.path.samefile(canon_resolved, cand):
-                collides = True
-                break
+            if cand.exists():
+                try:
+                    if os.path.samefile(canon_resolved, cand):
+                        collides = True
+                        break
+                except OSError:
+                    pass
     if collides:
         raise ValueError(
             f"canonical_path ({canon_file}) must not collide with reserved stage snapshot files in out_dir ({out_root})"
@@ -701,7 +730,7 @@ def run_training(
                             seed=(seed * 61 + 3) * 17 + pn,
                             reset_env=True,
                         )
-                        _, p_fixed_ret = compute_team_gae(
+                        p_adv, p_fixed_ret = compute_team_gae(
                             p_batch["rewards"], p_batch["values"], p_batch["next_values"],
                             p_batch["terminated"], p_batch["done"],
                             gamma=battle_cfg.gamma, gae_lambda=1.0,
@@ -716,7 +745,7 @@ def run_training(
                             p_batch["critic_global"].reshape(N_p, -1).detach(),
                             p_fixed_ret.reshape(N_p).detach(),
                         )
-                        del p_batch, p_fixed_ret
+                        del p_batch, p_adv, p_fixed_ret
 
                     @torch.no_grad()
                     def _eval_fixed_heldout_mse() -> Dict[str, float]:
