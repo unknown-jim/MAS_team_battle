@@ -548,6 +548,7 @@ class TeamMAPPOTrainer:
                 "policy_loss": 0.0,
                 "entropy": 0.0,
                 "approx_kl": 0.0,
+                "max_mb_kl": 0.0,
                 "team_sum_kl": 0.0,
                 "clip_frac": 0.0,
                 "active_rows": 0.0,
@@ -573,9 +574,9 @@ class TeamMAPPOTrainer:
         micro_cap = max(1, int(self.cfg.actor_microbatch_rows))
 
         pi_losses, entropies, team_kls = [], [], []
-        kl_weighted_sum = 0.0
         clip_weighted_sum = 0.0
         total_kl_rows = 0
+        last_epoch_kl = 0.0
         max_mb_kl = 0.0
         early_stopped = False
 
@@ -651,15 +652,15 @@ class TeamMAPPOTrainer:
                 epoch_kl_sum += mb_k3_sum
                 epoch_rows += m_act
                 running_epoch_kl = epoch_kl_sum / float(epoch_rows)
+                last_epoch_kl = running_epoch_kl
 
-                kl_weighted_sum += mb_k3_sum
                 clip_weighted_sum += mb_clip_sum
                 total_kl_rows += m_act
                 max_mb_kl = max(max_mb_kl, mb_kl_member)
                 team_kls.append(total_kl_team)
 
                 # Guard against runaway KL using exact row-weighted epoch KL (prevents 1-row tail false stop
-                # AND ensures reported approx_kl is strictly consistent with early_stopped!)
+                # AND ensures reported approx_kl == running_epoch_kl > 1.5 * target_kl whenever early_stopped!)
                 if running_epoch_kl > 1.5 * self.target_kl:
                     self.follower_opt.zero_grad(set_to_none=True)
                     early_stopped = True
@@ -678,7 +679,7 @@ class TeamMAPPOTrainer:
             "value_loss": v_loss,
             "policy_loss": float(np.mean(pi_losses)) if pi_losses else 0.0,
             "entropy": float(np.mean(entropies)) if entropies else 0.0,
-            "approx_kl": float(kl_weighted_sum / max(1, total_kl_rows)),
+            "approx_kl": float(last_epoch_kl),
             "max_mb_kl": float(max_mb_kl),
             "team_sum_kl": float(np.mean(team_kls)) if team_kls else 0.0,
             "clip_frac": float(clip_weighted_sum / max(1, total_kl_rows)),
