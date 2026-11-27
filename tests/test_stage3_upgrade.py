@@ -248,11 +248,19 @@ class Stage3UpgradeTests(unittest.TestCase):
                     cfg=cfg, init_checkpoint=str(valid_learned),
                 )
             col_dir = tmp_p / "collide"
-            for bad_name in ("stage3_model.pt", "STAGE3_MODEL.PT", "stage2_model.pt", "Stage3_Best_Model.pt"):
+            col_dir.mkdir(parents=True, exist_ok=True)
+            col_dir_upper = tmp_p / "COLLIDE"
+            for bad_path in (
+                col_dir / "stage3_model.pt",
+                col_dir / "STAGE3_MODEL.PT",
+                col_dir / "stage2_model.pt",
+                col_dir / "Stage3_Best_Model.pt",
+                col_dir_upper / "STAGE3_MODEL.PT",
+            ):
                 with self.assertRaises(ValueError):
                     run_training(
                         stage="3", scales=(6,), num_envs=2, rollout_steps=8, stage3_iters=1,
-                        device="cpu", out_dir=str(col_dir), canonical_path=str(col_dir / bad_name),
+                        device="cpu", out_dir=str(col_dir), canonical_path=str(bad_path),
                         cfg=cfg,
                     )
 
@@ -395,19 +403,49 @@ class Stage3UpgradeTests(unittest.TestCase):
             cw = z_sum["stage3_prep"]["critic_warmup"]
             self.assertEqual(cw["heldout_mse_before_by_scale"], cw["heldout_mse_after_by_scale"])
 
-            # Verify first-minibatch KL early-stop records opt_steps=0 / updates=0 while preserving ppo_calls=1 & triggering KL
-            t_es = TeamMAPPOTrainer(cfg, device="cpu", ppo_epochs=2, target_kl=1e-6, leader_wp_target_kl=1e-6)
-            env_es = BatchedTeamBattleEnv(num_followers=6, num_envs=2, config=cfg, device="cpu", auto_reset=False)
-            b_es, _ = collect_on_policy_rollout(
-                env_es, t_es, JointTeamPolicy.scripted("balanced"),
-                rollout_steps=12, leader_kind="learned",
-                scripted_leader=ScriptedLeaderPolicy("balanced"), seed=71, reset_env=True,
+            # Verify run_training() history distinguishes normal vs first-minibatch KL early-stop for BOTH actors!
+            norm_sum = run_training(
+                stage="3", scales=(6,), num_envs=2, rollout_steps=16,
+                stage3_iters=2, stage3_bc_steps=0, stage3_critic_warmup_iters=0,
+                stage3_freeze_follower_iters=0, eval_interval=2, eval_games_per_anchor=2,
+                seed=71, device="cpu", out_dir=str(tmp_p / "norm_hist"),
+                canonical_path=str(tmp_p / "canon_norm_hist.pt"), cfg=cfg,
             )
-            b_es["leader_old_logp_move"] = b_es["leader_old_logp_move"] + 5.0
-            es_stats = t_es.update_leader(b_es)
-            self.assertEqual(es_stats["early_stopped"], 1.0)
-            self.assertEqual(es_stats["opt_steps"], 0.0)
-            self.assertGreater(es_stats["move_kl"], 1.0)
+            h_norm = norm_sum["history"][-1]
+            self.assertEqual(h_norm["follower_ppo_calls"], 1)
+            self.assertEqual(h_norm["follower_updates"], 1)
+            self.assertGreater(h_norm["follower_opt_steps"], 0)
+            self.assertEqual(h_norm["leader_ppo_calls"], 1)
+            self.assertEqual(h_norm["leader_updates"], 1)
+            self.assertGreater(h_norm["leader_opt_steps"], 0)
+
+            real_collect = train_mod.collect_on_policy_rollout
+
+            def perturbed_collect(*args, **kwargs):
+                b_out, st_out = real_collect(*args, **kwargs)
+                b_out["old_logp"] = b_out["old_logp"] + 5.0
+                b_out["leader_old_logp_move"] = b_out["leader_old_logp_move"] + 5.0
+                return b_out, st_out
+
+            with patch.object(train_mod, "collect_on_policy_rollout", side_effect=perturbed_collect):
+                es_sum = run_training(
+                    stage="3", scales=(6,), num_envs=2, rollout_steps=16,
+                    stage3_iters=2, stage3_bc_steps=0, stage3_critic_warmup_iters=0,
+                    stage3_freeze_follower_iters=0, eval_interval=2, eval_games_per_anchor=2,
+                    seed=71, device="cpu", out_dir=str(tmp_p / "es_hist"),
+                    canonical_path=str(tmp_p / "canon_es_hist.pt"), cfg=cfg,
+                )
+            h_es = es_sum["history"][-1]
+            self.assertEqual(h_es["follower_ppo_calls"], 1)
+            self.assertEqual(h_es["follower_updates"], 0)
+            self.assertEqual(h_es["follower_opt_steps"], 0)
+            self.assertEqual(h_es["follower_early_stop_rate"], 1.0)
+            self.assertGreater(h_es["follower_kl"], 1.0)
+            self.assertEqual(h_es["leader_ppo_calls"], 1)
+            self.assertEqual(h_es["leader_updates"], 0)
+            self.assertEqual(h_es["leader_opt_steps"], 0)
+            self.assertEqual(h_es["leader_early_stop_rate"], 1.0)
+            self.assertGreater(h_es["leader_move_kl"], 1.0)
 
             # Verify --stage3-iters 0 also overwrites stale stage3_model.pt cleanly
             save_stage_checkpoint(

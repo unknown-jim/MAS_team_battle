@@ -494,12 +494,17 @@ def run_training(
     canon_file = canonical_path or canonical_best_model_path()
 
     # Prevent stage snapshots in out_root from ever colliding with canonical_path
-    # (checks ALL 4 reserved stage artifact names case-insensitively + samefile when present on disk)
+    # (checks ALL 4 reserved stage artifact names case-insensitively, including case-variant/symlink parent dirs)
     out_root_resolved = out_root.resolve()
     canon_resolved = Path(canon_file).resolve()
     reserved_stage_names = ("stage1_model.pt", "stage2_model.pt", "stage3_model.pt", "stage3_best_model.pt")
     reserved_lower = {name.lower() for name in reserved_stage_names}
-    collides = (canon_resolved.parent == out_root_resolved) and (canon_resolved.name.lower() in reserved_lower)
+    same_parent = (
+        canon_resolved.parent == out_root_resolved
+        or (canon_resolved.parent.exists() and os.path.samefile(canon_resolved.parent, out_root_resolved))
+        or (str(canon_resolved.parent).lower() == str(out_root_resolved).lower())
+    )
+    collides = same_parent and (canon_resolved.name.lower() in reserved_lower)
     if not collides and canon_resolved.exists():
         for name in reserved_stage_names:
             cand = out_root_resolved / name
@@ -676,98 +681,105 @@ def run_training(
             # Phase 3b: Critic-only calibration (unclipped MSE, actors strictly untouched, no Elo writes)
             critic_report: Dict[str, object] = {"iters": 0}
             if int(stage3_critic_warmup_iters) > 0:
-                warm_opp_per_scale: Dict[int, Optional[Tuple[object, JointTeamPolicy, int]]] = {n: None for n in scale_list}
-                frozen_pool = list(pool.entries)
-                warm_rng = np.random.default_rng(seed * 53 + 7)
-
                 # Collect ONE fixed held-out rollout & fixed multi-step return target per scale BEFORE warmup,
-                # then evaluate the exact same (states, fixed targets) with value_net before & after warmup!
-                heldout_probes: Dict[str, Tuple[Dict[str, torch.Tensor], torch.Tensor]] = {}
-                probe_rng = np.random.default_rng(seed * 61 + 3)
-                for pn in scale_list:
-                    p_entry = pool.sample_entry_readonly(frozen_pool, probe_rng)
-                    p_opp = pool.materialize(p_entry, device=dev, ideal_broadcast=battle_cfg.ideal_broadcast)
-                    p_batch, _ = collect_on_policy_rollout(
-                        envs[pn], trainer, p_opp,
-                        rollout_steps=rollout_steps,
-                        leader_kind="learned",
-                        scripted_leader=scripted_leader,
-                        learner_team=0,
-                        seed=(seed * 61 + 3) * 17 + pn,
-                        reset_env=True,
-                    )
-                    _, p_fixed_ret = compute_team_gae(
-                        p_batch["rewards"], p_batch["values"], p_batch["next_values"],
-                        p_batch["terminated"], p_batch["done"],
-                        gamma=battle_cfg.gamma, gae_lambda=1.0,
-                    )
-                    heldout_probes[str(pn)] = (p_batch, p_fixed_ret.detach())
-
-                @torch.no_grad()
-                def _eval_fixed_heldout_mse() -> Dict[str, float]:
-                    out_mse: Dict[str, float] = {}
-                    for pn_str, (pb, p_ret) in heldout_probes.items():
-                        T_p, E_p = p_ret.shape
+                # retaining ONLY the 5 critic input tensors + fixed target (released immediately after warmup!)
+                def _run_critic_warmup() -> Dict[str, object]:
+                    warm_opp_per_scale: Dict[int, Optional[Tuple[object, JointTeamPolicy, int]]] = {n: None for n in scale_list}
+                    frozen_pool = list(pool.entries)
+                    warm_rng = np.random.default_rng(seed * 53 + 7)
+                    heldout_probes: Dict[str, Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+                    probe_rng = np.random.default_rng(seed * 61 + 3)
+                    for pn in scale_list:
+                        p_entry = pool.sample_entry_readonly(frozen_pool, probe_rng)
+                        p_opp = pool.materialize(p_entry, device=dev, ideal_broadcast=battle_cfg.ideal_broadcast)
+                        p_batch, _ = collect_on_policy_rollout(
+                            envs[pn], trainer, p_opp,
+                            rollout_steps=rollout_steps,
+                            leader_kind="learned",
+                            scripted_leader=scripted_leader,
+                            learner_team=0,
+                            seed=(seed * 61 + 3) * 17 + pn,
+                            reset_env=True,
+                        )
+                        _, p_fixed_ret = compute_team_gae(
+                            p_batch["rewards"], p_batch["values"], p_batch["next_values"],
+                            p_batch["terminated"], p_batch["done"],
+                            gamma=battle_cfg.gamma, gae_lambda=1.0,
+                        )
+                        T_p, E_p = p_fixed_ret.shape
                         N_p = T_p * E_p
-                        s_ent = pb["critic_self_entities"].reshape(N_p, *pb["critic_self_entities"].shape[2:])
-                        s_m = pb["critic_self_mask"].reshape(N_p, -1)
-                        o_ent = pb["critic_opp_entities"].reshape(N_p, *pb["critic_opp_entities"].shape[2:])
-                        o_m = pb["critic_opp_mask"].reshape(N_p, -1)
-                        g_feat = pb["critic_global"].reshape(N_p, -1)
-                        preds = []
-                        for st_i in range(0, N_p, 512):
-                            en_i = min(N_p, st_i + 512)
-                            preds.append(trainer.value_net(s_ent[st_i:en_i], s_m[st_i:en_i], o_ent[st_i:en_i], o_m[st_i:en_i], g_feat[st_i:en_i]))
-                        pred_v = torch.cat(preds, dim=0).reshape(T_p, E_p)
-                        out_mse[pn_str] = float(((pred_v - p_ret) ** 2).mean().item())
-                    return out_mse
+                        heldout_probes[str(pn)] = (
+                            p_batch["critic_self_entities"].reshape(N_p, *p_batch["critic_self_entities"].shape[2:]).detach(),
+                            p_batch["critic_self_mask"].reshape(N_p, -1).detach(),
+                            p_batch["critic_opp_entities"].reshape(N_p, *p_batch["critic_opp_entities"].shape[2:]).detach(),
+                            p_batch["critic_opp_mask"].reshape(N_p, -1).detach(),
+                            p_batch["critic_global"].reshape(N_p, -1).detach(),
+                            p_fixed_ret.reshape(N_p).detach(),
+                        )
+                        del p_batch, p_fixed_ret
 
-                heldout_before = _eval_fixed_heldout_mse()
-                mse_befores, mse_afters = [], []
-                warm_terms = 0.0
-                for w_i in range(int(stage3_critic_warmup_iters)):
-                    w_n = scale_list[w_i % len(scale_list)]
-                    w_bound = warm_opp_per_scale[w_n]
-                    if w_bound is None or w_bound[2] >= rollouts_per_opp_block:
-                        w_entry = pool.sample_entry_readonly(frozen_pool, warm_rng)
-                        w_opp = pool.materialize(w_entry, device=dev, ideal_broadcast=battle_cfg.ideal_broadcast)
-                        w_reset = True
-                        w_used = 1
-                    else:
-                        w_entry, w_opp, w_prev = w_bound
-                        w_reset = False
-                        w_used = w_prev + 1
-                    warm_opp_per_scale[w_n] = (w_entry, w_opp, w_used)
+                    @torch.no_grad()
+                    def _eval_fixed_heldout_mse() -> Dict[str, float]:
+                        out_mse: Dict[str, float] = {}
+                        for pn_str, (s_ent, s_m, o_ent, o_m, g_feat, p_ret_flat) in heldout_probes.items():
+                            N_p = int(p_ret_flat.shape[0])
+                            preds = []
+                            for st_i in range(0, N_p, 512):
+                                en_i = min(N_p, st_i + 512)
+                                preds.append(trainer.value_net(s_ent[st_i:en_i], s_m[st_i:en_i], o_ent[st_i:en_i], o_m[st_i:en_i], g_feat[st_i:en_i]))
+                            pred_v = torch.cat(preds, dim=0)
+                            out_mse[pn_str] = float(((pred_v - p_ret_flat) ** 2).mean().item())
+                        return out_mse
 
-                    w_batch, _ = collect_on_policy_rollout(
-                        envs[w_n], trainer, w_opp,
-                        rollout_steps=rollout_steps,
-                        leader_kind="learned",
-                        scripted_leader=scripted_leader,
-                        learner_team=0,
-                        seed=seed * 7000 + w_i,
-                        reset_env=w_reset,
-                    )
-                    c_st = trainer.update_value_only(w_batch, clip_value=False)
-                    mse_befores.append(c_st["mse_before"])
-                    mse_afters.append(c_st["mse_after"])
-                    warm_terms += c_st["terminals"]
+                    heldout_before = _eval_fixed_heldout_mse()
+                    mse_befores, mse_afters = [], []
+                    warm_terms = 0.0
+                    for w_i in range(int(stage3_critic_warmup_iters)):
+                        w_n = scale_list[w_i % len(scale_list)]
+                        w_bound = warm_opp_per_scale[w_n]
+                        if w_bound is None or w_bound[2] >= rollouts_per_opp_block:
+                            w_entry = pool.sample_entry_readonly(frozen_pool, warm_rng)
+                            w_opp = pool.materialize(w_entry, device=dev, ideal_broadcast=battle_cfg.ideal_broadcast)
+                            w_reset = True
+                            w_used = 1
+                        else:
+                            w_entry, w_opp, w_prev = w_bound
+                            w_reset = False
+                            w_used = w_prev + 1
+                        warm_opp_per_scale[w_n] = (w_entry, w_opp, w_used)
 
-                heldout_after = _eval_fixed_heldout_mse()
-                critic_report = {
-                    "iters": int(stage3_critic_warmup_iters),
-                    "train_mse_before_mean": float(np.mean(mse_befores)),
-                    "train_mse_after_mean": float(np.mean(mse_afters)),
-                    "heldout_mse_before_by_scale": heldout_before,
-                    "heldout_mse_after_by_scale": heldout_after,
-                    "heldout_mse_before_mean": float(np.mean(list(heldout_before.values()))),
-                    "heldout_mse_after_mean": float(np.mean(list(heldout_after.values()))),
-                    "terminals": float(warm_terms),
-                }
+                        w_batch, _ = collect_on_policy_rollout(
+                            envs[w_n], trainer, w_opp,
+                            rollout_steps=rollout_steps,
+                            leader_kind="learned",
+                            scripted_leader=scripted_leader,
+                            learner_team=0,
+                            seed=seed * 7000 + w_i,
+                            reset_env=w_reset,
+                        )
+                        c_st = trainer.update_value_only(w_batch, clip_value=False)
+                        mse_befores.append(c_st["mse_before"])
+                        mse_afters.append(c_st["mse_after"])
+                        warm_terms += c_st["terminals"]
+
+                    heldout_after = _eval_fixed_heldout_mse()
+                    heldout_probes.clear()
+                    return {
+                        "iters": int(stage3_critic_warmup_iters),
+                        "train_mse_before_mean": float(np.mean(mse_befores)),
+                        "train_mse_after_mean": float(np.mean(mse_afters)),
+                        "heldout_mse_before_by_scale": heldout_before,
+                        "heldout_mse_after_by_scale": heldout_after,
+                        "heldout_mse_before_mean": float(np.mean(list(heldout_before.values()))),
+                        "heldout_mse_after_mean": float(np.mean(list(heldout_after.values()))),
+                        "terminals": float(warm_terms),
+                    }
+
+                critic_report = _run_critic_warmup()
                 print(
                     f"[S3 Critic-Warmup] iters={critic_report['iters']} | "
                     f"heldout_mse: {critic_report['heldout_mse_before_mean']:.4f} -> {critic_report['heldout_mse_after_mean']:.4f} | "
-                    f"by_scale_after={heldout_after} | terminals={int(warm_terms)}",
+                    f"by_scale_after={critic_report['heldout_mse_after_by_scale']} | terminals={int(critic_report['terminals'])}",
                     flush=True,
                 )
 
