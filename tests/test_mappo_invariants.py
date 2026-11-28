@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import io
 from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
@@ -270,8 +271,18 @@ class MAPPOInvariantTests(unittest.TestCase):
             self.assertFalse(r_keep["updated"])
             self.assertTrue(torch.equal(expected_seq, actual_seq))
 
-            # 6) Genuine truncated pickle (struct.error) recovers cleanly
-            with patch.object(mappo_mod.torch, "load", side_effect=struct.error("unpack requires 2 bytes")):
+            # 6) Genuine truncated pickle (struct.error) on existing file recovers cleanly while still validating new bytes
+            real_load_6 = mappo_mod.torch.load
+            existing_bytes_6 = ckpt_path.read_bytes()
+
+            def _struct_err_on_existing(f_arg, *a, **kw):
+                if isinstance(f_arg, (str, Path)) and str(f_arg) == str(ckpt_path):
+                    raise struct.error("unpack requires 2 bytes")
+                if isinstance(f_arg, io.BytesIO) and f_arg.getvalue() == existing_bytes_6:
+                    raise struct.error("unpack requires 2 bytes")
+                return real_load_6(f_arg, *a, **kw)
+
+            with patch.object(mappo_mod.torch, "load", side_effect=_struct_err_on_existing):
                 r_rec = save_canonical_team_checkpoint(
                     str(ckpt_path), f_actor, leader_actor=l_actor, leader_kind="learned",
                     score=5.0, eval_signature="sig_v1",

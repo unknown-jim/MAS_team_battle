@@ -37,6 +37,27 @@ def evaluate_checkpoint_suite(
     """Run comprehensive multi-scale + paired Gossip vs Ideal Broadcast evaluation."""
     base_cfg = cfg if cfg is not None else BattleConfig(ideal_broadcast=False)
     dev = torch.device(device)
+
+    # Validate & materialize explicit pool_dir UPFRONT (under lock, zero-RNG, before expensive anchor eval!)
+    loaded_pool_policies: Optional[List[Tuple[dict, JointTeamPolicy]]] = None
+    if pool_dir is not None:
+        pool_path = Path(pool_dir)
+        if not pool_path.is_dir() or not (pool_path / "manifest.json").is_file():
+            raise FileNotFoundError(f"League pool directory or manifest.json not found: {pool_dir}")
+        pool_entries = read_league_pool_entries(pool_path)
+        loaded_pool_policies = []
+        for rec, ckpt in pool_entries:
+            eid = str(rec["entry_id"])
+            opp_p = JointTeamPolicy.from_checkpoint_dict(
+                ckpt,
+                device=dev,
+                ideal_broadcast=False,
+                policy_id=eid,
+                arena_half=base_cfg.arena_half,
+                source_label=f"{pool_dir}:{rec['filename']}",
+            )
+            loaded_pool_policies.append((rec, opp_p))
+
     policy_gossip = JointTeamPolicy.from_checkpoint(
         ckpt_path, device=dev, ideal_broadcast=False, policy_id="learner_gossip", arena_half=base_cfg.arena_half
     )
@@ -134,24 +155,19 @@ def evaluate_checkpoint_suite(
             )
 
     league_h2h_report: Optional[Dict[str, object]] = None
-    if pool_dir and Path(pool_dir).is_dir():
-        pool_entries = read_league_pool_entries(pool_dir, map_location="cpu")
-        if pool_entries:
+    if loaded_pool_policies is not None:
+        if loaded_pool_policies:
             per_entry: Dict[str, object] = {}
             all_srs: List[float] = []
             all_wrs: List[float] = []
-            for p_idx, (rec, _ckpt) in enumerate(pool_entries):
+            for p_idx, (rec, opp_p) in enumerate(loaded_pool_policies):
                 eid = str(rec["entry_id"])
-                ep_path = str(Path(pool_dir) / str(rec["file"]))
-                opp_p = JointTeamPolicy.from_checkpoint(
-                    ep_path, device=dev, ideal_broadcast=False, policy_id=eid, arena_half=base_cfg.arena_half
-                )
                 by_scale: Dict[str, dict] = {}
                 e_srs, e_wrs, e_mgs = [], [], []
                 for s_idx, n in enumerate(scales):
                     rh = evaluate_matchup(
                         policy_gossip, opp_p,
-                        num_followers=n, num_games=max(2, int(pool_games)),
+                        num_followers=n, num_games=int(pool_games),
                         cfg=base_cfg, device=dev, seed=seed + 5000 + 100 * p_idx + 17 * s_idx,
                         deterministic=True, swap_sides=True,
                     )
@@ -166,6 +182,7 @@ def evaluate_checkpoint_suite(
                 per_entry[eid] = {
                     "role": rec.get("role"),
                     "generation": rec.get("generation"),
+                    "sha256": rec.get("sha256"),
                     "mean_score_rate": mean_sr,
                     "mean_win_rate": mean_wr,
                     "mean_hp_margin": float(np.mean(e_mgs)),
@@ -173,10 +190,18 @@ def evaluate_checkpoint_suite(
                 }
             league_h2h_report = {
                 "pool_dir": str(pool_dir),
-                "num_opponents": len(pool_entries),
+                "num_opponents": len(loaded_pool_policies),
                 "mean_score_rate": float(np.mean(all_srs)),
                 "mean_win_rate": float(np.mean(all_wrs)),
                 "per_entry": per_entry,
+            }
+        else:
+            league_h2h_report = {
+                "pool_dir": str(pool_dir),
+                "num_opponents": 0,
+                "mean_score_rate": None,
+                "mean_win_rate": None,
+                "per_entry": {},
             }
 
     return {

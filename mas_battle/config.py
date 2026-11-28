@@ -112,14 +112,33 @@ def deterministic_vantage_fallback_points(
     if _vantage_layout_feasible(cand, ah, vantage_radius):
         return cand
 
-    # Compact tight-arena C_2-symmetric ring fallback (e.g., 15°-rotated regular hexagon for K=6)
+    # Compact tight-arena C_2-symmetric fallbacks:
+    # 1) Exact square corners for K=4 (feasible whenever min_sep/2 <= lim, e.g. ah=5.0, r=2.2)
+    if count == 4:
+        c_sq = min(lim, max(0.5 * min_sep + 1e-3, 0.55 * lim))
+        sq_cand = ((c_sq, c_sq), (-c_sq, -c_sq), (c_sq, -c_sq), (-c_sq, c_sq))
+        if _vantage_layout_feasible(sq_cand, ah, vantage_radius):
+            return sq_cand
+
+    # 2) Exact regular polygon circumradius fallback (2*num_pairs vertices, optional center for odd K)
     if count >= 2:
         num_pairs = count // 2
         has_center = (count % 2 == 1)
-        # Try radii starting at min_sep (exact side length of regular hexagon!) up to lim
-        for angle_deg in (15.0, 0.0, 30.0, 45.0):
+        poly_r_min = min_sep / max(1e-6, 2.0 * math.sin(math.pi / (2.0 * num_pairs)))
+        if has_center:
+            poly_r_min = max(poly_r_min, min_sep)
+        for angle_deg in (45.0, 15.0, 0.0, 30.0):
             base_rad = math.radians(angle_deg)
-            ring_r = min_sep if (num_pairs <= 3) else min(lim, min_sep / max(1e-6, 2.0 * math.sin(math.pi / (2.0 * num_pairs))))
+            # Compute max axis-aligned scale allowed by box [-lim, lim]^2 at this rotation
+            max_proj = max(
+                max(abs(math.cos(base_rad + (math.pi * p_i) / float(num_pairs))),
+                    abs(math.sin(base_rad + (math.pi * p_i) / float(num_pairs))))
+                for p_i in range(num_pairs)
+            )
+            r_cap = lim / max(1e-6, max_proj)
+            if poly_r_min > r_cap + 1e-6:
+                continue
+            ring_r = min(r_cap, max(poly_r_min + 1e-3, 0.70 * r_cap))
             ring_pts = [(0.0, 0.0)] if has_center else []
             for p_i in range(num_pairs):
                 theta = base_rad + (math.pi * p_i) / float(num_pairs)

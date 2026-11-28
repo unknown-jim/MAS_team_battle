@@ -120,16 +120,17 @@ class JointTeamPolicy:
         )
 
     @classmethod
-    def from_checkpoint(
+    def from_checkpoint_dict(
         cls,
-        path: str,
+        ckpt: dict,
         *,
         device: torch.device | str = DEFAULT_DEVICE,
         ideal_broadcast: bool = False,
         policy_id: Optional[str] = None,
         arena_half: float = BattleConfig.arena_half,
+        source_label: str = "<ckpt>",
     ) -> "JointTeamPolicy":
-        ckpt = _read_team_checkpoint(path, map_location=device)
+        """Materialize a JointTeamPolicy from an already-validated checkpoint dict with ZERO CPU RNG mutation."""
         dev = torch.device(device)
         h = ckpt.get("hidden_dim")
         nh = ckpt.get("num_heads")
@@ -139,24 +140,30 @@ class JointTeamPolicy:
         if l_kind not in ("scripted", "learned"):
             raise ValueError(f"Invalid checkpoint leader_kind: {l_kind!r}")
         if "leader_style" not in ckpt:
-            raise ValueError(f"Checkpoint missing required metadata key 'leader_style': {path}")
+            raise ValueError(f"Checkpoint missing required metadata key 'leader_style': {source_label}")
         l_style = ckpt.get("leader_style")
         if l_style not in ("balanced", "aggressive", "defensive"):
             raise ValueError(f"Invalid checkpoint leader_style: {l_style!r}")
 
-        f_actor = FollowerHybridActor(hidden_dim=h, num_heads=nh).to(dev)
-        if not _module_weights_loadable(ckpt["follower"], f_actor):
-            raise ValueError(f"Checkpoint follower weights failed strict validation: {path}")
+        with torch.device("meta"):
+            tmp_f = FollowerHybridActor(hidden_dim=h, num_heads=nh, init_weights=False)
+        f_actor = tmp_f.to_empty(device="cpu")
+        if not _module_weights_loadable(ckpt.get("follower"), f_actor):
+            raise ValueError(f"Checkpoint follower weights failed strict validation: {source_label}")
         f_actor.load_state_dict(ckpt["follower"], strict=True)
+        f_actor = f_actor.to(dev)
         f_actor.eval()
 
         l_actor = None
         s_leader = None
         if l_kind == "learned":
-            l_actor = LeaderActor(hidden_dim=h).to(dev)
+            with torch.device("meta"):
+                tmp_l = LeaderActor(hidden_dim=h, init_weights=False)
+            l_actor = tmp_l.to_empty(device="cpu")
             if not _module_weights_loadable(ckpt.get("leader"), l_actor):
-                raise ValueError(f"Checkpoint leader weights failed strict validation: {path}")
+                raise ValueError(f"Checkpoint leader weights failed strict validation: {source_label}")
             l_actor.load_state_dict(ckpt["leader"], strict=True)
+            l_actor = l_actor.to(dev)
             l_actor.eval()
         else:
             s_leader = ScriptedLeaderPolicy(str(l_style), arena_half=arena_half)
@@ -169,6 +176,26 @@ class JointTeamPolicy:
             follower_actor=f_actor,
             scripted_leader=s_leader,
             ideal_broadcast=ideal_broadcast,
+        )
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        path: str,
+        *,
+        device: torch.device | str = DEFAULT_DEVICE,
+        ideal_broadcast: bool = False,
+        policy_id: Optional[str] = None,
+        arena_half: float = BattleConfig.arena_half,
+    ) -> "JointTeamPolicy":
+        ckpt = _read_team_checkpoint(path, map_location="cpu")
+        return cls.from_checkpoint_dict(
+            ckpt,
+            device=device,
+            ideal_broadcast=ideal_broadcast,
+            policy_id=policy_id,
+            arena_half=arena_half,
+            source_label=str(path),
         )
 
 
@@ -298,12 +325,18 @@ class PFSPOpponentPool:
         )
         _validate_actor_buffers(f_state, l_state, leader_kind=leader_kind)
         sha_str = str(sha256)
-        if sha_str:
-            for existing in self.entries:
-                if (not existing.is_anchor) and existing.sha256 == sha_str:
-                    existing.elo = float(initial_elo)
-                    existing.pinned = existing.pinned or bool(pinned)
-                    return
+        if not sha_str:
+            from .mappo import _weights_digest_sha256
+            sha_str = _weights_digest_sha256(f_state, l_state, leader_kind)
+
+        # 1) Deduplicate identical weights by SHA256
+        for existing in self.entries:
+            if (not existing.is_anchor) and existing.sha256 == sha_str:
+                existing.elo = float(initial_elo)
+                existing.role = str(role)
+                existing.generation = max(int(existing.generation), int(generation))
+                existing.pinned = existing.pinned or bool(pinned)
+                return
 
         entry = PFSPPoolEntry(
             policy_id=policy_id,
@@ -321,16 +354,78 @@ class PFSPOpponentPool:
             sha256=sha_str,
             pinned=bool(pinned),
         )
-        self.entries.append(entry)
-        # Role-aware eviction: NEVER evict anchors or pinned entries; prefer evicting oldest unpinned main_snapshot first
+        # 2) If same logical policy_id already exists with different weights, replace in place (mirror disk pool)
+        replaced_idx = None
+        for idx, existing in enumerate(self.entries):
+            if (not existing.is_anchor) and existing.policy_id == policy_id:
+                replaced_idx = idx
+                break
+        if replaced_idx is not None:
+            self.entries[replaced_idx] = entry
+        else:
+            self.entries.append(entry)
+
+        # 3) Strictly enforce max_snapshots cap (unpinned first, then oldest pinned non-anchor if still over cap)
+        self._enforce_capacity()
+
+    def _enforce_capacity(self):
         non_anchors = [e for e in self.entries if not e.is_anchor]
-        if len(non_anchors) > self.max_snapshots:
+        while len(non_anchors) > self.max_snapshots:
             evictable_mains = [e for e in non_anchors if (not e.pinned) and e.role == "main_snapshot"]
             evictable_exps = [e for e in non_anchors if (not e.pinned) and e.role == "exploiter"]
             if evictable_mains:
-                self.entries.remove(evictable_mains[0])
+                victim = evictable_mains[0]
             elif evictable_exps:
-                self.entries.remove(evictable_exps[0])
+                victim = evictable_exps[0]
+            else:
+                # Even if all entries are pinned, strictly honor max_snapshots by dropping oldest non-anchor
+                victim = sorted(non_anchors, key=lambda e: (int(e.generation), float(e.elo), e.policy_id))[0]
+            self.entries = [e for e in self.entries if e is not victim]
+            non_anchors = [e for e in self.entries if not e.is_anchor]
+
+    def curate_in_memory(self, *, max_entries: int = 6, max_exploiters: int = 2, keep_ids: Tuple[str, ...] = ()):
+        """Apply the same stratified curation policy to in-memory learned snapshots as the persistent disk pool."""
+        anchors = [e for e in self.entries if e.is_anchor]
+        learned = [e for e in self.entries if not e.is_anchor]
+        if not learned:
+            return
+        keep_id_set = set(keep_ids)
+        exploiters = sorted(
+            [e for e in learned if e.role == "exploiter"],
+            key=lambda e: (1 if e.policy_id in keep_id_set else 0, int(e.generation), float(e.elo), e.policy_id),
+            reverse=True,
+        )[: max(0, int(max_exploiters))]
+        main_cap = max(0, int(max_entries) - len(exploiters))
+        mains = [e for e in learned if e.role != "exploiter"]
+        mains_by_gen = sorted(mains, key=lambda e: (int(e.generation), e.policy_id))
+        kept_mains: List[PFSPPoolEntry] = []
+        seen_main_ids = set()
+        # Preserve explicitly requested keep_ids first
+        for e in mains:
+            if e.policy_id in keep_id_set and len(kept_mains) < main_cap:
+                kept_mains.append(e)
+                seen_main_ids.add(e.policy_id)
+        if mains_by_gen and len(kept_mains) < main_cap and mains_by_gen[-1].policy_id not in seen_main_ids:
+            kept_mains.append(mains_by_gen[-1])
+            seen_main_ids.add(mains_by_gen[-1].policy_id)
+        if len(mains_by_gen) >= 2 and len(kept_mains) < main_cap and mains_by_gen[0].policy_id not in seen_main_ids:
+            kept_mains.append(mains_by_gen[0])
+            seen_main_ids.add(mains_by_gen[0].policy_id)
+        rem = sorted(
+            [e for e in mains_by_gen if e.policy_id not in seen_main_ids],
+            key=lambda e: (float(e.elo), int(e.generation), e.policy_id),
+            reverse=True,
+        )
+        for e in rem:
+            if len(kept_mains) >= main_cap:
+                break
+            kept_mains.append(e)
+            seen_main_ids.add(e.policy_id)
+        # Unpin older entries after curation so future snapshots can rotate cleanly
+        final_learned = kept_mains + exploiters
+        for e in final_learned:
+            e.pinned = (e.policy_id in keep_id_set)
+        self.entries = anchors + final_learned
 
     def sample_entry_readonly(
         self,
@@ -338,22 +433,37 @@ class PFSPOpponentPool:
         rng: np.random.Generator,
         *,
         min_exploiter_prob: float = 0.0,
+        priority_entry_id: Optional[str] = None,
+        priority_prob: float = 0.0,
     ) -> PFSPPoolEntry:
         """Sample an opponent entry using PFSP probabilities without mutating pool RNG or stats.
 
-        When `min_exploiter_prob > 0` and exploiter entries exist in `entries_view`, guarantees at least
-        `min_exploiter_prob` sampling mass directly on exploiters so Main counter-training cannot dilute
-        fresh exploiters behind large historical Main pools.
+        Supports BOTH:
+        - `priority_entry_id` + `priority_prob`: guarantees direct exposure to the CURRENT-generation
+          newly admitted Exploiter regardless of how many historical Exploiters live in the pool.
+        - `min_exploiter_prob`: guarantees combined Exploiter sampling mass (including priority entry).
         """
         anchors = [e for e in entries_view if e.is_anchor]
         learned = [e for e in entries_view if not e.is_anchor]
         exploiters = [e for e in learned if e.role == "exploiter"]
+        priority_entry = None
+        if priority_entry_id:
+            for e in learned:
+                if e.policy_id == priority_entry_id:
+                    priority_entry = e
+                    break
 
         u = float(rng.random())
-        eff_exp_prob = max(0.0, min(1.0 - self.anchor_prob, float(min_exploiter_prob))) if exploiters else 0.0
+        non_anchor_budget = max(0.0, 1.0 - self.anchor_prob)
+        eff_prio_prob = max(0.0, min(non_anchor_budget, float(priority_prob))) if priority_entry is not None else 0.0
+        eff_exp_total = max(eff_prio_prob, min(non_anchor_budget, float(min_exploiter_prob))) if exploiters else eff_prio_prob
+        other_exp_prob = max(0.0, eff_exp_total - eff_prio_prob) if exploiters else 0.0
+
         if not learned or u < self.anchor_prob:
             candidates = anchors
-        elif u < self.anchor_prob + eff_exp_prob:
+        elif priority_entry is not None and u < self.anchor_prob + eff_prio_prob:
+            return priority_entry
+        elif exploiters and u < self.anchor_prob + eff_prio_prob + other_exp_prob:
             candidates = exploiters
         else:
             candidates = learned
@@ -372,8 +482,16 @@ class PFSPOpponentPool:
         ideal_broadcast: bool = False,
         *,
         min_exploiter_prob: float = 0.0,
+        priority_entry_id: Optional[str] = None,
+        priority_prob: float = 0.0,
     ) -> Tuple[PFSPPoolEntry, JointTeamPolicy]:
-        chosen = self.sample_entry_readonly(self.entries, self.rng, min_exploiter_prob=min_exploiter_prob)
+        chosen = self.sample_entry_readonly(
+            self.entries,
+            self.rng,
+            min_exploiter_prob=min_exploiter_prob,
+            priority_entry_id=priority_entry_id,
+            priority_prob=priority_prob,
+        )
         return chosen, self.materialize(chosen, device=device, ideal_broadcast=ideal_broadcast)
 
     def materialize(self, entry: PFSPPoolEntry, device: torch.device | str, ideal_broadcast: bool = False) -> JointTeamPolicy:
@@ -632,6 +750,21 @@ def compute_base_protocol_signature(
     return f"battle_v1:{digest}:N={'-'.join(map(str, scales))}:g={games_per_anchor}:s={seed}"
 
 
+SCORE_FORMULA_VERSION = "v4_disjoint_dual_axis_v2"
+
+
+def _policy_weight_digest_short(policy: JointTeamPolicy) -> str:
+    """Compute a deterministic 16-hex weight identity for a JointTeamPolicy (never relies solely on mutable policy_id)."""
+    if policy.follower_kind == "learned" and policy.follower_actor is not None:
+        from .mappo import _weights_digest_sha256
+        f_st = policy.follower_actor.state_dict()
+        l_st = policy.leader_actor.state_dict() if (policy.leader_kind == "learned" and policy.leader_actor is not None) else None
+        return _weights_digest_sha256(f_st, l_st, policy.leader_kind)[:16]
+    return hashlib.sha256(
+        f"scripted:{policy.leader_kind}:{policy.follower_kind}:{policy.policy_id}".encode("utf-8")
+    ).hexdigest()[:16]
+
+
 def compute_canonical_eval_signature(
     cfg: BattleConfig,
     scales: Tuple[int, ...] = (6, 10),
@@ -640,12 +773,18 @@ def compute_canonical_eval_signature(
     *,
     league_panel_ids: Optional[List[str]] = None,
     league_games_per_opp: int = 8,
+    anchor_floor: float = 0.70,
 ) -> str:
     base_sig = compute_base_protocol_signature(cfg, scales=scales, games_per_anchor=games_per_anchor, seed=seed)
+    meta_payload = {
+        "formula": SCORE_FORMULA_VERSION,
+        "anchor_floor": f"{float(anchor_floor):.6f}",
+        "panel": [str(x) for x in league_panel_ids] if league_panel_ids else [],
+        "league_games_per_opp": int(league_games_per_opp) if league_panel_ids else 0,
+    }
+    p_digest = hashlib.sha256(json.dumps(meta_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:12]
     if not league_panel_ids:
-        return base_sig
-    panel_payload = {"panel": [str(x) for x in league_panel_ids], "league_games_per_opp": int(league_games_per_opp)}
-    p_digest = hashlib.sha256(json.dumps(panel_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:12]
+        return f"{base_sig}:ev={p_digest}"
     return f"{base_sig}:panel={p_digest}:lg={int(league_games_per_opp)}"
 
 
@@ -664,8 +803,11 @@ def evaluate_canonical_team_score(
 ) -> Dict[str, object]:
     """Deterministic dual-axis benchmark (scripted non-forgetting floor + optional frozen League panel).
 
-    Qualification is strictly separated from ranking so a model failing `anchor_win_rate >= anchor_floor`
-    can NEVER outrank a qualified model regardless of tie/draw score rate or HP margin.
+    Qualification is strictly separated from ranking BOTH with AND without a league panel:
+    - Qualified (`anchor_win_rate >= anchor_floor`): score >= 1.05 (disjoint upper band)
+    - Disqualified (`anchor_win_rate < anchor_floor`): score <= 0.40 (disjoint lower band)
+    A model failing `anchor_win_rate >= anchor_floor` can NEVER outrank a qualified model regardless
+    of draw-heavy score_rate or HP margin.
     """
     c = cfg if cfg is not None else BattleConfig()
     anchors = ("balanced", "aggressive", "defensive")
@@ -701,6 +843,7 @@ def evaluate_canonical_team_score(
     mean_sr = float(np.mean(score_rates))
     mean_wr = float(np.mean(win_rates))
     mean_margin = float(np.mean(hp_margins))
+    clamped_anchor_margin = max(-1.0, min(1.0, mean_margin))
     qualified = bool(mean_wr >= float(anchor_floor))
     base_sig = compute_base_protocol_signature(c, scales=scales, games_per_anchor=games_per_anchor, seed=seed)
 
@@ -715,7 +858,9 @@ def evaluate_canonical_team_score(
     if league_opponents:
         l_wrs, l_srs, l_margins = [], [], []
         for o_idx, (opp_id, opp_hash, opp_pol) in enumerate(league_opponents):
-            league_panel_tokens.append(f"{opp_id}:{opp_hash}")
+            # Always bind panel token to actual weight digest (never solely a reusable policy_id)
+            weight_tok = _policy_weight_digest_short(opp_pol)
+            league_panel_tokens.append(f"{opp_id}:{weight_tok}")
             opp_s_wrs, opp_s_srs, opp_s_margins = [], [], []
             for s_idx, n in enumerate(scales):
                 res_l = evaluate_matchup(
@@ -735,7 +880,8 @@ def evaluate_canonical_team_score(
             osr = float(np.mean(opp_s_srs))
             omg = float(np.mean(opp_s_margins))
             per_league_opp[str(opp_id)] = {
-                "sha256": str(opp_hash),
+                "sha256": str(opp_hash or weight_tok),
+                "weight_digest": weight_tok,
                 "win_rate": owr,
                 "score_rate": osr,
                 "mean_hp_margin": omg,
@@ -748,19 +894,24 @@ def evaluate_canonical_team_score(
         league_score_rate = float(np.mean(l_srs))
         league_hp_margin = float(np.mean(l_margins))
         league_min_win_rate = float(min(l_wrs))
+        clamped_league_margin = max(-1.0, min(1.0, league_hp_margin))
 
-        # Strictly disjoint bands: qualified in [~0.95, ~2.15], disqualified in [~-0.15, ~0.45] -> zero inversion!
+        # Strictly disjoint bands: qualified in [1.05, 2.15], disqualified in [-0.05, 0.40] -> zero inversion!
         if qualified:
             canonical_score = (
-                1.0
+                1.10
                 + 0.35 * mean_sr
                 + 0.65 * league_score_rate
-                + 0.05 * (0.35 * mean_margin + 0.65 * league_hp_margin)
+                + 0.05 * (0.35 * clamped_anchor_margin + 0.65 * clamped_league_margin)
             )
         else:
-            canonical_score = 0.35 * mean_sr + 0.05 * mean_margin
+            canonical_score = 0.35 * mean_sr + 0.05 * clamped_anchor_margin
     else:
-        canonical_score = mean_sr + 0.05 * mean_margin
+        # Strictly disjoint bands EVEN WITHOUT a league panel (qualified >= 1.05 > disqualified <= 0.40)!
+        if qualified:
+            canonical_score = 1.10 + 0.85 * mean_sr + 0.05 * clamped_anchor_margin
+        else:
+            canonical_score = 0.35 * mean_sr + 0.05 * clamped_anchor_margin
 
     eval_sig = compute_canonical_eval_signature(
         c,
@@ -769,6 +920,7 @@ def evaluate_canonical_team_score(
         seed=seed,
         league_panel_ids=league_panel_tokens if league_panel_tokens else None,
         league_games_per_opp=league_games_per_opp,
+        anchor_floor=anchor_floor,
     )
     return {
         "score": float(canonical_score),

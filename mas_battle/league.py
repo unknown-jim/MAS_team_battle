@@ -1,12 +1,13 @@
 """Persistent, content-addressed, concurrency-safe cross-run League Opponent Pool.
 
 Design invariants:
-- Immutable content-addressed checkpoint filenames: `<entry_id>_<sha256[:12]>.pt`.
-- Single atomic commit point: `manifest.json` is atomically replaced ONLY AFTER the `.pt`
-  file is written and verified; previously owned unreferenced `.pt` files are unlinked
-  ONLY AFTER the new manifest is committed.
-- Both readers and writers hold the pool-level lock while accessing `manifest.json` and
-  loading `.pt` bytes, preventing concurrent pruning from racing readers.
+- Immutable content-addressed checkpoint filenames strictly bound to `(entry_id, sha256)`:
+  `<entry_id>_<sha256[:12]>.pt` (symlinks and 12-hex prefix collisions are refused, never overwritten).
+- Single atomic commit point: `manifest.json` is atomically replaced + parent-dir fsynced ONLY AFTER
+  the `.pt` file is strictly validated (full two-actor finite zero-RNG check), written, and fsynced;
+  previously owned unreferenced `.pt` files are unlinked ONLY AFTER verifying managed filename binding,
+  non-symlink status, and exact on-disk SHA256 match AFTER manifest commit.
+- Both readers and writers hold the cross-process pool lock while accessing `manifest.json` and `.pt` bytes.
 - Strict batch-atomic loading into `PFSPOpponentPool` with zero CPU RNG side-effects.
 """
 
@@ -24,31 +25,24 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 
-from .config import (
-    BattleConfig,
-    K_CTX_ALLIES,
-    K_CTX_ENEMIES,
-    K_SKILL_CANDS,
-    MAX_VANTAGE_POINTS,
-    OBS_LAYOUT,
-    OBS_VERSION,
-)
+from .config import OBS_LAYOUT, OBS_VERSION
 from .mappo import (
-    _atomic_save_payload,
     _canonical_file_lock,
     _checkpoint_schema,
-    _module_weights_loadable,
+    _fsync_dir,
     _read_file_bytes_exact,
-    _read_team_checkpoint,
+    _serialize_and_validate_checkpoint_payload,
     _to_builtin_primitive,
     _valid_arch_dims,
     _validate_actor_buffers,
+    _validate_checkpoint_payload_bytes,
 )
 from .networks import FollowerHybridActor, LeaderActor
-from .self_play import JointTeamPolicy, PFSPPoolEntry, PFSPOpponentPool
+from .self_play import PFSPPoolEntry, PFSPOpponentPool
 
 MANIFEST_VERSION = 1
 _ENTRY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _VALID_ROLES = ("main_snapshot", "exploiter")
 
 
@@ -60,6 +54,18 @@ def _validate_entry_id(entry_id: str) -> str:
     if ".." in entry_id:
         raise ValueError(f"Invalid league entry_id containing '..': {entry_id!r}")
     return entry_id
+
+
+def _validate_sha256_hex(sha256: str) -> str:
+    if not isinstance(sha256, str) or not _SHA256_RE.match(sha256):
+        raise ValueError(f"Invalid sha256 digest: {sha256!r}")
+    return sha256
+
+
+def _expected_managed_filename(entry_id: str, sha256: str) -> str:
+    eid = _validate_entry_id(entry_id)
+    sha = _validate_sha256_hex(sha256)
+    return f"{eid}_{sha[:12]}.pt"
 
 
 def _validate_single_segment_filename(filename: str) -> str:
@@ -95,6 +101,7 @@ def _atomic_write_json(path_str: str, data: dict):
             tmp_file.close()
         os.replace(tmp_file.name, path_str)
         replaced = True
+        _fsync_dir(parent)
     finally:
         if tmp_file is not None and not replaced:
             try:
@@ -118,6 +125,7 @@ def _atomic_write_bytes(path_str: str, raw_bytes: bytes):
             tmp_file.close()
         os.replace(tmp_file.name, path_str)
         replaced = True
+        _fsync_dir(parent)
     finally:
         if tmp_file is not None and not replaced:
             try:
@@ -126,12 +134,52 @@ def _atomic_write_bytes(path_str: str, raw_bytes: bytes):
                 pass
 
 
-def _serialize_payload_bytes(payload: dict) -> Tuple[bytes, str]:
-    buf = io.BytesIO()
-    torch.save(payload, buf)
-    raw = buf.getvalue()
-    digest = hashlib.sha256(raw).hexdigest()
-    return raw, digest
+def _validate_manifest_structure(manifest: object, pool_path: Path) -> List[dict]:
+    """Strictly validate manifest schema, version, and every entry's managed filename binding."""
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Corrupt league manifest (not a JSON object) at {pool_path}")
+    mv = manifest.get("manifest_version")
+    if isinstance(mv, bool) or mv != int(MANIFEST_VERSION):
+        raise ValueError(
+            f"Unsupported league manifest_version at {pool_path}: got {mv!r}, expected {MANIFEST_VERSION}"
+        )
+    if manifest.get("obs_version") != int(OBS_VERSION) or manifest.get("obs_layout") != str(OBS_LAYOUT):
+        raise ValueError(
+            f"Incompatible league manifest schema at {pool_path}: "
+            f"obs_version={manifest.get('obs_version')!r}, obs_layout={manifest.get('obs_layout')!r}"
+        )
+    raw_entries = manifest.get("entries")
+    if not isinstance(raw_entries, list):
+        raise ValueError(f"Corrupt league manifest entries list at {pool_path}")
+
+    seen_ids = set()
+    seen_shas = set()
+    seen_files = set()
+    validated: List[dict] = []
+    for rec in raw_entries:
+        if not isinstance(rec, dict):
+            raise ValueError(f"Invalid non-dict entry in league manifest at {pool_path}")
+        eid = _validate_entry_id(rec.get("entry_id"))
+        sha = _validate_sha256_hex(rec.get("sha256"))
+        fn = _validate_single_segment_filename(rec.get("filename"))
+        expected_fn = _expected_managed_filename(eid, sha)
+        if fn != expected_fn:
+            raise ValueError(
+                f"League manifest entry {eid!r} has unmanaged/mismatched filename {fn!r} (expected {expected_fn!r})"
+            )
+        role = rec.get("role")
+        if role not in _VALID_ROLES:
+            raise ValueError(f"Invalid role {role!r} in league manifest entry {eid!r}")
+        gen = rec.get("generation")
+        if isinstance(gen, bool) or not isinstance(gen, int):
+            raise ValueError(f"Invalid generation {gen!r} in league manifest entry {eid!r}")
+        if eid in seen_ids or sha in seen_shas or fn in seen_files:
+            raise ValueError(f"Duplicate entry_id/sha256/filename in league manifest: {eid!r}")
+        seen_ids.add(eid)
+        seen_shas.add(sha)
+        seen_files.add(fn)
+        validated.append(dict(rec))
+    return validated
 
 
 def _read_manifest_unlocked(pool_path: Path) -> dict:
@@ -143,32 +191,31 @@ def _read_manifest_unlocked(pool_path: Path) -> dict:
             "obs_layout": str(OBS_LAYOUT),
             "entries": [],
         }
+    if m_path.is_symlink():
+        raise ValueError(f"Refusing symlinked league manifest at {m_path}")
     raw = json.loads(m_path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
-        raise ValueError(f"Corrupt league manifest at {m_path}")
+    _validate_manifest_structure(raw, pool_path)
     return raw
 
 
-def _validate_ckpt_zero_rng(ckpt: dict) -> Tuple[int, int]:
-    h = ckpt.get("hidden_dim")
-    nh = ckpt.get("num_heads")
-    if not _valid_arch_dims(h, nh):
-        raise ValueError(f"Invalid checkpoint dims in league pool: hidden_dim={h!r}, num_heads={nh!r}")
-    l_kind = ckpt.get("leader_kind")
-    if l_kind not in ("scripted", "learned"):
-        raise ValueError(f"Invalid leader_kind in league pool: {l_kind!r}")
-    with torch.device("meta"):
-        tmp_f = FollowerHybridActor(hidden_dim=h, num_heads=nh, init_weights=False)
-    f_probe = tmp_f.to_empty(device="cpu")
-    if not _module_weights_loadable(ckpt.get("follower"), f_probe):
-        raise ValueError("League pool checkpoint follower weights failed validation")
-    if l_kind == "learned":
-        with torch.device("meta"):
-            tmp_l = LeaderActor(hidden_dim=h, init_weights=False)
-        l_probe = tmp_l.to_empty(device="cpu")
-        if not _module_weights_loadable(ckpt.get("leader"), l_probe):
-            raise ValueError("League pool checkpoint leader weights failed validation")
-    return int(h), int(nh)
+def _safe_unlink_managed_record(pool_path: Path, rec: dict):
+    """Unlink a retired pool snapshot ONLY IF it matches exact managed naming, is NOT a symlink, and matches sha256."""
+    try:
+        eid = _validate_entry_id(rec.get("entry_id"))
+        sha = _validate_sha256_hex(rec.get("sha256"))
+        fn = _validate_single_segment_filename(rec.get("filename"))
+        if fn != _expected_managed_filename(eid, sha):
+            return
+        target = pool_path / fn
+        if target.is_symlink() or not target.is_file():
+            return
+        actual_sha = hashlib.sha256(_read_file_bytes_exact(str(target))).hexdigest()
+        if actual_sha != sha:
+            return
+        target.unlink()
+        _fsync_dir(str(pool_path))
+    except (ValueError, OSError):
+        pass
 
 
 def save_league_pool_entry(
@@ -193,6 +240,8 @@ def save_league_pool_entry(
     eid = _validate_entry_id(entry_id)
     if role not in _VALID_ROLES:
         raise ValueError(f"role must be in {_VALID_ROLES}, got {role!r}")
+    if isinstance(generation, bool) or not isinstance(generation, int):
+        raise ValueError(f"generation must be an int, got {generation!r}")
     if leader_kind not in ("scripted", "learned"):
         raise ValueError(f"leader_kind must be 'scripted' or 'learned', got {leader_kind!r}")
     if leader_style not in ("balanced", "aggressive", "defensive"):
@@ -204,9 +253,9 @@ def save_league_pool_entry(
     if leader_kind == "learned" and int(leader_actor.hidden_dim) != int(follower_actor.hidden_dim):
         raise ValueError("leader_actor.hidden_dim must match follower_actor.hidden_dim")
 
-    f_state_cpu = {k: v.detach().cpu() for k, v in follower_actor.state_dict().items()}
+    f_state_cpu = {k: v.detach().cpu().clone() for k, v in follower_actor.state_dict().items()}
     l_state_cpu = (
-        {k: v.detach().cpu() for k, v in leader_actor.state_dict().items()}
+        {k: v.detach().cpu().clone() for k, v in leader_actor.state_dict().items()}
         if leader_kind == "learned" and leader_actor is not None
         else None
     )
@@ -228,14 +277,14 @@ def save_league_pool_entry(
         "eval_signature": str(eval_signature),
         "base_protocol_signature": str(base_protocol_signature),
         "canonical_metrics": clean_metrics,
+        "league_entry_id": eid,
         "league_role": str(role),
         "league_generation": int(generation),
     }
-    raw_bytes, sha256_hex = _serialize_payload_bytes(payload)
-    # Self-verify serialized bytes before touching disk
-    _read_team_checkpoint(io.BytesIO(raw_bytes), map_location="cpu")
+    # Strict full-payload two-actor finite validation on EXACT bytes BEFORE acquiring lock or touching disk!
+    raw_bytes, sha256_hex, _ = _serialize_and_validate_checkpoint_payload(payload)
 
-    filename = f"{eid}_{sha256_hex[:12]}.pt"
+    filename = _expected_managed_filename(eid, sha256_hex)
     pool_path = Path(pool_dir)
     pool_path.mkdir(parents=True, exist_ok=True)
     lock_target = str(pool_path / ".league_pool")
@@ -260,25 +309,29 @@ def save_league_pool_entry(
     }
 
     with _canonical_file_lock(lock_target):
+        # Strictly validate existing manifest FIRST (never touch disk if manifest is corrupt/unmanaged!)
         manifest = _read_manifest_unlocked(pool_path)
-        prev_entries = list(manifest.get("entries", []))
-        prev_owned_files = {
-            str(e["filename"]) for e in prev_entries if isinstance(e, dict) and isinstance(e.get("filename"), str)
-        }
+        prev_entries = _validate_manifest_structure(manifest, pool_path)
 
-        # 1) Write immutable content-addressed file FIRST (never clobbers an older filename!)
+        # 1) Write immutable content-addressed file FIRST; refuse symlinks and 12-hex collisions!
         ckpt_file = pool_path / filename
+        if ckpt_file.is_symlink():
+            raise ValueError(f"Refusing symlink at managed snapshot target {ckpt_file}")
         if ckpt_file.exists():
             existing_bytes = _read_file_bytes_exact(str(ckpt_file))
-            if hashlib.sha256(existing_bytes).hexdigest() != sha256_hex:
-                _atomic_write_bytes(str(ckpt_file), raw_bytes)
+            existing_sha = hashlib.sha256(existing_bytes).hexdigest()
+            if existing_sha != sha256_hex:
+                raise FileExistsError(
+                    f"Immutable snapshot filename collision at {ckpt_file}: "
+                    f"existing sha256={existing_sha} != new sha256={sha256_hex}"
+                )
         else:
             _atomic_write_bytes(str(ckpt_file), raw_bytes)
 
         # 2) Replace existing entry with same entry_id or same sha256 cleanly in new manifest
         kept = [
             e for e in prev_entries
-            if isinstance(e, dict) and e.get("entry_id") != eid and e.get("sha256") != sha256_hex
+            if e["entry_id"] != eid and e["sha256"] != sha256_hex
         ]
         kept.append(new_rec)
         new_manifest = {
@@ -287,19 +340,14 @@ def save_league_pool_entry(
             "obs_layout": str(OBS_LAYOUT),
             "entries": kept,
         }
-        # 3) Single atomic commit point: swap manifest.json
+        # 3) Single atomic commit point: swap manifest.json + fsync parent dir
         _atomic_write_json(str(pool_path / "manifest.json"), new_manifest)
 
-        # 4) ONLY AFTER manifest commits, reclaim old previously-owned files no longer referenced
-        new_owned_files = {str(e["filename"]) for e in kept}
-        for stale_fn in prev_owned_files - new_owned_files:
-            try:
-                _validate_single_segment_filename(stale_fn)
-                stale_path = pool_path / stale_fn
-                if stale_path.is_file():
-                    stale_path.unlink()
-            except (ValueError, OSError):
-                pass
+        # 4) ONLY AFTER manifest commits, safely reclaim retired previously-owned files
+        new_shas = {e["sha256"] for e in kept}
+        for old_rec in prev_entries:
+            if old_rec["sha256"] not in new_shas:
+                _safe_unlink_managed_record(pool_path, old_rec)
 
     return new_rec
 
@@ -307,7 +355,8 @@ def save_league_pool_entry(
 def read_league_pool_entries(pool_dir: str | Path) -> List[Tuple[dict, dict]]:
     """Atomically read and strictly validate all entries + checkpoints from `pool_dir` under lock.
 
-    Returns list of `(manifest_entry_dict, loaded_ckpt_dict)` with zero CPU RNG side-effects.
+    Verifies manifest_version, managed filename binding, non-symlink files, exact SHA256,
+    strict zero-RNG two-actor finite loadability, and record-vs-payload metadata parity.
     If `pool_dir` or `manifest.json` does not exist, returns an empty list.
     """
     pool_path = Path(pool_dir)
@@ -318,30 +367,14 @@ def read_league_pool_entries(pool_dir: str | Path) -> List[Tuple[dict, dict]]:
     staged: List[Tuple[dict, dict]] = []
     with _canonical_file_lock(lock_target):
         manifest = _read_manifest_unlocked(pool_path)
-        if manifest.get("obs_version") != int(OBS_VERSION) or manifest.get("obs_layout") != str(OBS_LAYOUT):
-            raise ValueError(
-                f"Incompatible league manifest schema at {pool_path}: "
-                f"obs_version={manifest.get('obs_version')!r}, obs_layout={manifest.get('obs_layout')!r}"
-            )
-        seen_ids = set()
-        seen_shas = set()
-        for rec in manifest.get("entries", []):
-            if not isinstance(rec, dict):
-                raise ValueError("Invalid non-dict entry in league manifest")
-            eid = _validate_entry_id(str(rec.get("entry_id", "")))
-            fn = _validate_single_segment_filename(str(rec.get("filename", "")))
-            role = str(rec.get("role", ""))
-            if role not in _VALID_ROLES:
-                raise ValueError(f"Invalid role {role!r} in league manifest entry {eid!r}")
-            expected_sha = str(rec.get("sha256", ""))
-            if len(expected_sha) != 64:
-                raise ValueError(f"Invalid sha256 for league manifest entry {eid!r}")
-            if eid in seen_ids or expected_sha in seen_shas:
-                raise ValueError(f"Duplicate entry_id or sha256 in league manifest: {eid!r}")
-            seen_ids.add(eid)
-            seen_shas.add(expected_sha)
-
+        entries = _validate_manifest_structure(manifest, pool_path)
+        for rec in entries:
+            eid = rec["entry_id"]
+            fn = rec["filename"]
+            expected_sha = rec["sha256"]
             f_path = pool_path / fn
+            if f_path.is_symlink():
+                raise ValueError(f"Refusing symlinked checkpoint referenced by league manifest: {f_path}")
             if not f_path.is_file():
                 raise ValueError(f"Missing checkpoint file referenced by league manifest: {f_path}")
             raw_bytes = _read_file_bytes_exact(str(f_path))
@@ -350,8 +383,30 @@ def read_league_pool_entries(pool_dir: str | Path) -> List[Tuple[dict, dict]]:
                 raise ValueError(
                     f"SHA256 mismatch for league checkpoint {f_path}: expected {expected_sha}, got {actual_sha}"
                 )
-            ckpt = _read_team_checkpoint(io.BytesIO(raw_bytes), map_location="cpu")
-            _validate_ckpt_zero_rng(ckpt)
+            ckpt = _validate_checkpoint_payload_bytes(raw_bytes)
+            # Verify manifest metadata matches payload metadata strictly
+            if ckpt.get("leader_kind") != rec.get("leader_kind"):
+                raise ValueError(f"League entry {eid!r} leader_kind mismatch between manifest and payload")
+            if ckpt.get("leader_style") != rec.get("leader_style"):
+                raise ValueError(f"League entry {eid!r} leader_style mismatch between manifest and payload")
+            if ckpt.get("hidden_dim") != rec.get("hidden_dim") or ckpt.get("num_heads") != rec.get("num_heads"):
+                raise ValueError(f"League entry {eid!r} architecture dims mismatch between manifest and payload")
+            if ckpt.get("league_role") != rec.get("role"):
+                raise ValueError(
+                    f"League entry {eid!r} role mismatch: manifest={rec.get('role')!r} vs payload={ckpt.get('league_role')!r}"
+                )
+            if ckpt.get("league_generation") != rec.get("generation"):
+                raise ValueError(
+                    f"League entry {eid!r} generation mismatch: manifest={rec.get('generation')!r} vs payload={ckpt.get('league_generation')!r}"
+                )
+            if "league_entry_id" in ckpt and ckpt.get("league_entry_id") != eid:
+                raise ValueError(
+                    f"League entry_id mismatch: manifest={eid!r} vs payload={ckpt.get('league_entry_id')!r}"
+                )
+            if str(ckpt.get("eval_signature", "")) != str(rec.get("eval_signature", "")):
+                raise ValueError(f"League entry {eid!r} eval_signature mismatch between manifest and payload")
+            if str(ckpt.get("base_protocol_signature", "")) != str(rec.get("base_protocol_signature", "")):
+                raise ValueError(f"League entry {eid!r} base_protocol_signature mismatch between manifest and payload")
             staged.append((dict(rec), ckpt))
 
     return staged
@@ -365,14 +420,13 @@ def load_league_pool_into_pfsp(
 ) -> List[dict]:
     """Batch-atomically validate and load all persisted v4 entries from `pool_dir` into `pfsp_pool`.
 
-    If ANY entry fails validation (wrong version, wrong dims, corrupt SHA256), raises `ValueError`
-    without mutating `pfsp_pool.entries` or global CPU RNG.
+    If ANY entry fails validation (wrong version, wrong dims, corrupt SHA256, metadata mismatch),
+    raises `ValueError` without mutating `pfsp_pool.entries` or global CPU RNG.
     """
     loaded_pairs = read_league_pool_entries(pool_dir)
     if not loaded_pairs:
         return []
 
-    # Pre-validate ALL entries against pfsp_pool dims BEFORE mutating pfsp_pool
     staged_entries: List[PFSPPoolEntry] = []
     loaded_meta: List[dict] = []
     for rec, ckpt in loaded_pairs:
@@ -402,24 +456,25 @@ def load_league_pool_into_pfsp(
                 schema=expected_schema,
                 eval_signature=str(rec.get("eval_signature", "")),
                 role=str(rec["role"]),
-                generation=int(rec.get("generation", 0)),
+                generation=int(rec["generation"]),
                 sha256=str(rec["sha256"]),
                 pinned=bool(pin_loaded),
             )
         )
         loaded_meta.append(rec)
 
-    # All entries passed: commit atomically into pfsp_pool, deduplicating by sha256
     existing_shas = {e.sha256 for e in pfsp_pool.entries if not e.is_anchor and e.sha256}
-    added = 0
+    existing_by_id = {e.policy_id: idx for idx, e in enumerate(pfsp_pool.entries) if not e.is_anchor}
     for entry in staged_entries:
         if entry.sha256 and entry.sha256 in existing_shas:
             continue
-        pfsp_pool.entries.append(entry)
+        if entry.policy_id in existing_by_id:
+            pfsp_pool.entries[existing_by_id[entry.policy_id]] = entry
+        else:
+            existing_by_id[entry.policy_id] = len(pfsp_pool.entries)
+            pfsp_pool.entries.append(entry)
         existing_shas.add(entry.sha256)
-        added += 1
 
-    # Ensure max_snapshots has headroom above pinned loaded entries so in-run snapshots don't evict them
     pinned_cnt = sum(1 for e in pfsp_pool.entries if (not e.is_anchor) and e.pinned)
     if pfsp_pool.max_snapshots < pinned_cnt + 6:
         pfsp_pool.max_snapshots = pinned_cnt + 6
@@ -433,11 +488,11 @@ def curate_league_pool(
     max_entries: int = 6,
     max_exploiters: int = 2,
 ) -> dict:
-    """Prune `pool_dir` to a compact, diverse curated set (default 4 Mains + 2 Exploiters) atomically.
+    """Prune `pool_dir` to a compact, diverse curated set (strictly honoring both `max_entries` & `max_exploiters`).
 
-    Stratifies Main snapshots across generations (preserving earliest milestone, latest champion,
-    and highest-Elo intermediates) and keeps top/most-recent Exploiters across distinct generations.
-    Only unlinks `.pt` files previously owned by pruned manifest entries AFTER manifest commit.
+    Always enforces `max_exploiters` even when total entries <= `max_entries`, and never backfills
+    extra Exploiters beyond `max_exploiters` when Main snapshots are fewer than `max_entries - len(kept_exp)`.
+    Only unlinks verified managed `.pt` files AFTER manifest commit.
     """
     if max_entries < 1 or max_exploiters < 0 or max_exploiters > max_entries:
         raise ValueError(f"Invalid curation caps: max_entries={max_entries}, max_exploiters={max_exploiters}")
@@ -449,75 +504,72 @@ def curate_league_pool(
     lock_target = str(pool_path / ".league_pool")
     with _canonical_file_lock(lock_target):
         manifest = _read_manifest_unlocked(pool_path)
-        entries = [dict(e) for e in manifest.get("entries", []) if isinstance(e, dict)]
-        if len(entries) <= max_entries:
+        entries = _validate_manifest_structure(manifest, pool_path)
+
+        exploiters = [e for e in entries if e["role"] == "exploiter"]
+        mains = [e for e in entries if e["role"] != "exploiter"]
+
+        if len(entries) <= max_entries and len(exploiters) <= max_exploiters:
             return {"kept": [e["entry_id"] for e in entries], "removed": []}
 
-        prev_owned_files = {str(e["filename"]) for e in entries if isinstance(e.get("filename"), str)}
-
-        exploiters = [e for e in entries if e.get("role") == "exploiter"]
-        mains = [e for e in entries if e.get("role") != "exploiter"]
-
-        # Select up to max_exploiters preferring highest generation then Elo
+        # 1) Strictly select at most max_exploiters preferring distinct highest generations then Elo
         exploiters_sorted = sorted(
             exploiters,
-            key=lambda e: (int(e.get("generation", 0)), float(e.get("elo", 1000.0)), str(e.get("created_at", ""))),
+            key=lambda e: (int(e["generation"]), float(e.get("elo", 1000.0)), str(e.get("created_at", "")), e["entry_id"]),
             reverse=True,
         )
         kept_exp: List[dict] = []
+        seen_exp_ids = set()
         seen_exp_gens = set()
         for e in exploiters_sorted:
             if len(kept_exp) >= max_exploiters:
                 break
-            g = int(e.get("generation", 0))
+            g = int(e["generation"])
             if g not in seen_exp_gens:
                 kept_exp.append(e)
+                seen_exp_ids.add(e["entry_id"])
                 seen_exp_gens.add(g)
         for e in exploiters_sorted:
             if len(kept_exp) >= max_exploiters:
                 break
-            if e not in kept_exp:
+            if e["entry_id"] not in seen_exp_ids:
                 kept_exp.append(e)
+                seen_exp_ids.add(e["entry_id"])
 
-        # Select remaining slots for Mains stratified across evolutionary lineage
+        # 2) Select remaining slots for Mains stratified across evolutionary lineage (NO exploiter overflow backfill!)
         main_cap = max_entries - len(kept_exp)
         mains_by_time = sorted(
             mains,
-            key=lambda e: (int(e.get("generation", 0)), str(e.get("created_at", "")), str(e.get("entry_id", ""))),
+            key=lambda e: (int(e["generation"]), str(e.get("created_at", "")), e["entry_id"]),
         )
         kept_mains: List[dict] = []
+        seen_main_ids = set()
         if mains_by_time and main_cap > 0:
-            # 1) Always preserve latest champion
             latest = mains_by_time[-1]
             kept_mains.append(latest)
-            # 2) Preserve earliest milestone (for anti-forgetting lineage anchor)
+            seen_main_ids.add(latest["entry_id"])
             if len(kept_mains) < main_cap and len(mains_by_time) >= 2:
                 earliest = mains_by_time[0]
-                if earliest not in kept_mains:
+                if earliest["entry_id"] not in seen_main_ids:
                     kept_mains.append(earliest)
-            # 3) Fill remaining with highest-score/Elo intermediates
-            remaining = [e for e in mains_by_time if e not in kept_mains]
+                    seen_main_ids.add(earliest["entry_id"])
+            remaining = [e for e in mains_by_time if e["entry_id"] not in seen_main_ids]
             remaining.sort(
-                key=lambda e: (float(e.get("elo", 1000.0)), float(e.get("canonical_score", 0.0)), int(e.get("generation", 0))),
+                key=lambda e: (float(e.get("elo", 1000.0)), float(e.get("canonical_score", 0.0)), int(e["generation"]), e["entry_id"]),
                 reverse=True,
             )
             for e in remaining:
                 if len(kept_mains) >= main_cap:
                     break
                 kept_mains.append(e)
+                seen_main_ids.add(e["entry_id"])
 
-        # If mains didn't fill main_cap, backfill from remaining exploiters
         kept_all = kept_mains + kept_exp
-        if len(kept_all) < max_entries:
-            for e in exploiters_sorted:
-                if len(kept_all) >= max_entries:
-                    break
-                if e not in kept_all:
-                    kept_all.append(e)
-
-        kept_all.sort(key=lambda e: (int(e.get("generation", 0)), str(e.get("role", "")), str(e.get("entry_id", ""))))
+        kept_all.sort(key=lambda e: (int(e["generation"]), str(e["role"]), str(e["entry_id"])))
         kept_ids = {e["entry_id"] for e in kept_all}
-        removed_ids = [e["entry_id"] for e in entries if e["entry_id"] not in kept_ids]
+        kept_shas = {e["sha256"] for e in kept_all}
+        removed_recs = [e for e in entries if e["entry_id"] not in kept_ids]
+        removed_ids = [e["entry_id"] for e in removed_recs]
 
         new_manifest = {
             "manifest_version": MANIFEST_VERSION,
@@ -528,15 +580,9 @@ def curate_league_pool(
         # Single atomic commit point
         _atomic_write_json(str(pool_path / "manifest.json"), new_manifest)
 
-        # ONLY AFTER manifest commit, unlink unreferenced previously owned files
-        kept_files = {str(e["filename"]) for e in kept_all}
-        for stale_fn in prev_owned_files - kept_files:
-            try:
-                _validate_single_segment_filename(stale_fn)
-                p_stale = pool_path / stale_fn
-                if p_stale.is_file():
-                    p_stale.unlink()
-            except (ValueError, OSError):
-                pass
+        # ONLY AFTER manifest commit, safely unlink verified retired managed files
+        for old_rec in removed_recs:
+            if old_rec["sha256"] not in kept_shas:
+                _safe_unlink_managed_record(pool_path, old_rec)
 
     return {"kept": [e["entry_id"] for e in kept_all], "removed": removed_ids}

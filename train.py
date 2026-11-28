@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+import copy
 import json
 import os
 from pathlib import Path
@@ -534,35 +535,66 @@ def _build_frozen_eval_panel(
     device: torch.device,
     ideal_broadcast: bool,
     max_panel: int = 6,
+    priority_ids: Tuple[str, ...] = (),
 ) -> List[Tuple[str, str, JointTeamPolicy]]:
-    """Freeze a deterministic, diverse in-memory evaluation panel from current learned pool entries."""
+    """Freeze a deterministic, diverse in-memory evaluation panel from current learned pool entries.
+
+    Deduplicates strictly by `(policy_id, sha256)` — NEVER compares dataclass instances holding tensors.
+    Guarantees seats for `priority_ids` (e.g., current-generation Exploiter & frozen Main reference).
+    """
     learned = [e for e in pool.entries if not e.is_anchor]
     if not learned:
         return []
+    by_id = {e.policy_id: e for e in learned}
     exploiters = sorted(
         [e for e in learned if e.role == "exploiter"],
-        key=lambda e: (e.generation, e.elo, e.policy_id),
+        key=lambda e: (int(e.generation), float(e.elo), e.policy_id),
         reverse=True,
     )
     mains = sorted(
         [e for e in learned if e.role != "exploiter"],
-        key=lambda e: (e.generation, e.elo, e.policy_id),
+        key=lambda e: (int(e.generation), float(e.elo), e.policy_id),
         reverse=True,
     )
+
     selected = []
-    # Always prioritize newest exploiters (up to 2) + latest & earliest & top mains
-    for e in exploiters[:2]:
-        selected.append(e)
+    seen_ids = set()
+    seen_shas = set()
+
+    def _try_add(entry) -> bool:
+        if len(selected) >= max_panel:
+            return False
+        if entry.policy_id in seen_ids:
+            return False
+        if entry.sha256 and entry.sha256 in seen_shas:
+            return False
+        selected.append(entry)
+        seen_ids.add(entry.policy_id)
+        if entry.sha256:
+            seen_shas.add(entry.sha256)
+        return True
+
+    # 1) Guaranteed seats for current-generation priority entries (e.g. newly admitted Exploiter & main_ref)
+    for pid in priority_ids:
+        if pid and pid in by_id:
+            _try_add(by_id[pid])
+    # 2) Up to 2 total exploiters (newest / highest Elo)
+    exp_count = sum(1 for s in selected if s.role == "exploiter")
+    for e in exploiters:
+        if exp_count >= 2 or len(selected) >= max_panel:
+            break
+        if _try_add(e):
+            exp_count += 1
+    # 3) Diverse mains (latest -> earliest -> highest Elo)
     for e in mains:
         if len(selected) >= max_panel:
             break
-        if e not in selected:
-            selected.append(e)
-    for e in exploiters[2:]:
+        _try_add(e)
+    # 4) Remaining exploiters only if panel still has room
+    for e in exploiters:
         if len(selected) >= max_panel:
             break
-        if e not in selected:
-            selected.append(e)
+        _try_add(e)
 
     panel: List[Tuple[str, str, JointTeamPolicy]] = []
     for e in selected:
@@ -570,6 +602,39 @@ def _build_frozen_eval_panel(
         tok = e.sha256[:12] if e.sha256 else e.policy_id
         panel.append((str(e.policy_id), str(tok), pol))
     return panel
+
+
+def _snapshot_full_trainer_state(trainer: TeamMAPPOTrainer) -> dict:
+    """Deep-copy actors, critic, and all three optimizers onto CPU for exact zero-leak rollback."""
+    return {
+        "follower_actor": {k: v.detach().cpu().clone() for k, v in trainer.follower_actor.state_dict().items()},
+        "leader_actor": {k: v.detach().cpu().clone() for k, v in trainer.leader_actor.state_dict().items()},
+        "value_net": {k: v.detach().cpu().clone() for k, v in trainer.value_net.state_dict().items()},
+        "follower_opt": copy.deepcopy(trainer.follower_opt.state_dict()),
+        "leader_opt": copy.deepcopy(trainer.leader_opt.state_dict()),
+        "value_opt": copy.deepcopy(trainer.value_opt.state_dict()),
+    }
+
+
+def _restore_full_trainer_state(trainer: TeamMAPPOTrainer, snap: dict):
+    """Restore actors, critic, and all three optimizers cleanly, moving optimizer tensors to trainer.device."""
+    trainer.follower_actor.load_state_dict(snap["follower_actor"], strict=True)
+    trainer.leader_actor.load_state_dict(snap["leader_actor"], strict=True)
+    trainer.value_net.load_state_dict(snap["value_net"], strict=True)
+
+    def _move_opt_state(opt):
+        for st in opt.state.values():
+            if isinstance(st, dict):
+                for sk, sv in st.items():
+                    if isinstance(sv, torch.Tensor):
+                        st[sk] = sv.to(trainer.device)
+
+    trainer.follower_opt.load_state_dict(copy.deepcopy(snap["follower_opt"]))
+    trainer.leader_opt.load_state_dict(copy.deepcopy(snap["leader_opt"]))
+    trainer.value_opt.load_state_dict(copy.deepcopy(snap["value_opt"]))
+    _move_opt_state(trainer.follower_opt)
+    _move_opt_state(trainer.leader_opt)
+    _move_opt_state(trainer.value_opt)
 
 
 def run_training(
@@ -616,6 +681,7 @@ def run_training(
     exploiter_min_anchor: float = 0.50,
     promote_via_h2h: bool = False,
     h2h_promotion_games: int = 16,
+    promote_min_anchor_floor: float = 0.75,
     allow_schema_upgrade: bool = False,
 ) -> Dict[str, object]:
     """Run Stage 1, 2, 3, and/or 4 (Main+Exploiter League) training with canonical checkpointing.
@@ -638,13 +704,21 @@ def run_training(
         league_generations = 1
     stage_iter_map = {1: int(stage1_iters), 2: int(stage2_iters), 3: int(stage3_iters), 4: int(league_main_iters)}
 
-    # Load existing persistent v4 league pool entries (if pool_dir provided and populated)
+    # Resolve default persistent pool_dir: Stage 4 defaults to canonical models/league_pool (pass "" to disable)
+    if pool_dir is None:
+        effective_pool_dir: Optional[str] = canonical_league_pool_dir() if (4 in stages_to_run) else None
+    elif str(pool_dir).strip() == "":
+        effective_pool_dir = None
+    else:
+        effective_pool_dir = str(pool_dir)
+
+    # Load existing persistent v4 league pool entries (if effective_pool_dir provided and populated)
     loaded_pool_entries: List[dict] = []
-    if pool_dir:
-        loaded_pool_entries = load_league_pool_into_pfsp(pool_dir, pool, pin_loaded=True)
+    if effective_pool_dir:
+        loaded_pool_entries = load_league_pool_into_pfsp(effective_pool_dir, pool, pin_loaded=True)
         if loaded_pool_entries:
             print(
-                f"[LeaguePool] Loaded {len(loaded_pool_entries)} persisted entries from {pool_dir}: "
+                f"[LeaguePool] Loaded {len(loaded_pool_entries)} persisted entries from {effective_pool_dir}: "
                 f"{[e['entry_id'] for e in loaded_pool_entries]}",
                 flush=True,
             )
@@ -751,6 +825,7 @@ def run_training(
     global_iter = 0
     best_snapshot_info: Dict[str, object] = {
         "score": -1e9,
+        "qualified": False,
         "stage": 0,
         "iter": 0,
         "leader_kind": "scripted",
@@ -762,17 +837,30 @@ def run_training(
     best_leader_style = active_scripted_style
 
     # Track Stage 3's own peak independently so stage3_best_model.pt and H2H are preserved even in --stage all
-    s3_best_info: Dict[str, object] = {"score": -1e9, "iter": 0, "stage_iter": 0}
+    s3_best_info: Dict[str, object] = {"score": -1e9, "qualified": False, "iter": 0, "stage_iter": 0}
     s3_best_follower_state = None
     s3_best_leader_state = None
+
+    def _is_better_eval(ev_dict: dict, prev_info: dict) -> bool:
+        sc = float(ev_dict["score"])
+        prev_sc = float(prev_info["score"])
+        if prev_sc <= -1e8:
+            return True
+        if "qualified" in ev_dict:
+            q_new = 1 if bool(ev_dict["qualified"]) else 0
+            q_prev = 1 if bool(prev_info.get("qualified", False)) else 0
+            return (q_new, sc) > (q_prev, prev_sc)
+        return sc > prev_sc
 
     def _record_best_if_improved(ev_dict: dict, st_id: int, it_id: int, st_it_id: int, l_kind: str, l_style: str):
         nonlocal best_snapshot_info, best_follower_state, best_leader_state, best_leader_kind, best_leader_style
         nonlocal s3_best_info, s3_best_follower_state, s3_best_leader_state
         sc = float(ev_dict["score"])
-        if sc > float(best_snapshot_info["score"]):
+        q_flag = bool(ev_dict.get("qualified", False))
+        if _is_better_eval(ev_dict, best_snapshot_info):
             best_snapshot_info = {
                 "score": sc,
+                "qualified": q_flag,
                 "stage": int(st_id),
                 "iter": int(it_id),
                 "leader_kind": str(l_kind),
@@ -787,9 +875,10 @@ def run_training(
             )
             best_leader_kind = str(l_kind)
             best_leader_style = str(l_style)
-        if st_id == 3 and l_kind == "learned" and sc > float(s3_best_info["score"]):
+        if st_id == 3 and l_kind == "learned" and _is_better_eval(ev_dict, s3_best_info):
             s3_best_info = {
                 "score": sc,
+                "qualified": q_flag,
                 "iter": int(it_id),
                 "stage_iter": int(st_it_id),
                 "eval": ev_dict,
@@ -1423,9 +1512,11 @@ def run_training(
 
     # === Stage 4: Multi-Generation Main + Exploiter League Self-Play ===
     if 4 in stages_to_run:
+        # Allocate collision-free cross-run generation numbers so consecutive runs on the same pool_dir never collide!
+        base_gen = max((int(e.generation) for e in pool.entries if not e.is_anchor), default=-1) + 1
         print(
             f"\n=== Stage 4 (Main + Exploiter League) | {league_generations} gens "
-            f"(exploiter={exploiter_iters}, main={league_main_iters}) ===",
+            f"(gen_start={base_gen}, exploiter={exploiter_iters}, main={league_main_iters}, pool={effective_pool_dir}) ===",
             flush=True,
         )
         # Ensure Stage 4 starts strictly from learned-leader Stage 3 peak (or learned init_checkpoint)
@@ -1433,10 +1524,11 @@ def run_training(
             trainer.follower_actor.load_state_dict(s3_best_follower_state, strict=True)
             trainer.leader_actor.load_state_dict(s3_best_leader_state, strict=True)
 
-        # Archive pre-Stage-4 learned Main (gen0_main) into pool and persistent pool_dir
+        # Archive pre-Stage-4 learned Main (gen{base_gen}_main) into pool and persistent effective_pool_dir
+        gen0_id = f"gen{base_gen}_main"
         ev_gen0 = evaluate_canonical_team_score(
             JointTeamPolicy(
-                "gen0_main", "learned", "learned",
+                gen0_id, "learned", "learned",
                 leader_actor=trainer.leader_actor, follower_actor=trainer.follower_actor,
                 ideal_broadcast=battle_cfg.ideal_broadcast,
             ),
@@ -1444,22 +1536,22 @@ def run_training(
             games_per_anchor=eval_games_per_anchor, seed=2000, device=dev,
         )
         gen0_sha = ""
-        if pool_dir:
+        if effective_pool_dir:
             g0_rec = save_league_pool_entry(
-                pool_dir, "gen0_main", trainer.follower_actor,
+                effective_pool_dir, gen0_id, trainer.follower_actor,
                 leader_actor=trainer.leader_actor, leader_kind="learned",
-                leader_style=active_scripted_style, role="main_snapshot", generation=0,
+                leader_style=active_scripted_style, role="main_snapshot", generation=base_gen,
                 elo=learner_elo, anchor_win_rate=float(ev_gen0["anchor_win_rate"]),
                 score=float(ev_gen0["score"]), eval_signature=str(ev_gen0["eval_signature"]),
                 base_protocol_signature=base_sig,
             )
             gen0_sha = str(g0_rec["sha256"])
         pool.add_snapshot(
-            "gen0_main", trainer.follower_actor,
+            gen0_id, trainer.follower_actor,
             leader_actor=trainer.leader_actor, leader_kind="learned",
             leader_style=active_scripted_style, initial_elo=learner_elo,
             eval_signature=str(ev_gen0["eval_signature"]),
-            role="main_snapshot", generation=0, sha256=gen0_sha, pinned=True,
+            role="main_snapshot", generation=base_gen, sha256=gen0_sha, pinned=True,
         )
 
         # Ensure Main uses stabilized Stage 3/4 learning rates (fresh leader Adam)
@@ -1471,12 +1563,15 @@ def run_training(
         s4_best_f = {k: v.detach().cpu().clone() for k, v in trainer.follower_actor.state_dict().items()}
         s4_best_l = {k: v.detach().cpu().clone() for k, v in trainer.leader_actor.state_dict().items()}
         s4_best_ev = ev_gen0
+        current_main_id = gen0_id
 
-        for gen_idx in range(1, int(league_generations) + 1):
-            print(f"\n--- League Generation {gen_idx}/{league_generations} ---", flush=True)
-            # Freeze current Main snapshot before Exploiter phase
-            main_ref_f = {k: v.detach().cpu().clone() for k, v in trainer.follower_actor.state_dict().items()}
-            main_ref_l = {k: v.detach().cpu().clone() for k, v in trainer.leader_actor.state_dict().items()}
+        for rel_gen in range(1, int(league_generations) + 1):
+            gen_num = base_gen + rel_gen
+            print(f"\n--- League Generation {rel_gen}/{league_generations} (global gen={gen_num}) ---", flush=True)
+            # Freeze full trainer snapshot (actors + critic + all 3 optimizers) before Exploiter & Main phases
+            main_ref_snap = _snapshot_full_trainer_state(trainer)
+            main_ref_f = main_ref_snap["follower_actor"]
+            main_ref_l = main_ref_snap["leader_actor"]
             with torch.device("meta"):
                 _mf = FollowerHybridActor(hidden_dim=battle_cfg.hidden_dim, num_heads=battle_cfg.num_heads, init_weights=False)
                 _ml = LeaderActor(hidden_dim=battle_cfg.hidden_dim, init_weights=False)
@@ -1487,13 +1582,13 @@ def run_training(
             ref_f_mod = ref_f_mod.to(dev).eval()
             ref_l_mod = ref_l_mod.to(dev).eval()
             main_ref_pol = JointTeamPolicy(
-                policy_id=f"main_gen{gen_idx - 1}_ref",
+                policy_id=f"main_gen{gen_num - 1}_ref",
                 leader_kind="learned", follower_kind="learned",
                 leader_actor=ref_l_mod, follower_actor=ref_f_mod,
                 ideal_broadcast=battle_cfg.ideal_broadcast,
             )
 
-            # Phase 4A: Train Exploiter g specifically targeting frozen main_ref_pol (exact 4:1 = 80/20 block mix)
+            # Phase 4A: Train Exploiter g targeting frozen main_ref_pol (per-scale 4:1 = 80/20 block mix + full stats)
             exp_trainer = TeamMAPPOTrainer(battle_cfg, device=dev)
             exp_trainer.follower_actor.load_state_dict(main_ref_f, strict=True)
             exp_trainer.leader_actor.load_state_dict(main_ref_l, strict=True)
@@ -1507,56 +1602,79 @@ def run_training(
                 cw_b, _ = collect_on_policy_rollout(
                     envs[n_cw], exp_trainer, main_ref_pol,
                     rollout_steps=rollout_steps, leader_kind="learned",
-                    scripted_leader=scripted_leader, seed=seed * 8000 + gen_idx * 100 + cw_i, reset_env=True,
+                    scripted_leader=scripted_leader, seed=seed * 8000 + gen_num * 100 + cw_i, reset_env=True,
                 )
                 exp_trainer.update_value_only(cw_b, clip_value=False)
 
             exp_anchors = [e for e in pool.entries if e.is_anchor]
-            exp_bound: Dict[int, Optional[Tuple[str, JointTeamPolicy, int]]] = {n: None for n in scale_list}
+            exp_bound: Dict[int, Optional[Tuple[str, JointTeamPolicy, int, bool]]] = {n: None for n in scale_list}
             exp_block_idx: Dict[int, int] = {n: -1 for n in scale_list}
-            exp_main_blocks = 0
-            exp_anchor_blocks = 0
-            exp_episodes = 0
-            exp_trunc_tail_steps = 0
+            exp_scale_stats: Dict[str, dict] = {
+                str(n): {
+                    "main_blocks": 0,
+                    "anchor_blocks": 0,
+                    "main_steps": 0,
+                    "anchor_steps": 0,
+                    "episodes": 0,
+                    "truncated_tail_steps": 0,
+                }
+                for n in scale_list
+            }
 
             for e_i in range(1, int(exploiter_iters) + 1):
                 n_cur = scale_list[((e_i - 1) // 2) % len(scale_list)]
+                st_cur = exp_scale_stats[str(n_cur)]
                 eb = exp_bound[n_cur]
                 if eb is None or eb[2] >= rollouts_per_opp_block:
                     if eb is not None:
-                        # Count truncated prefix steps in non-zero step_count envs when switching opponent block
-                        exp_trunc_tail_steps += int(envs[n_cur].step_count.sum().item())
+                        st_cur["truncated_tail_steps"] += int(envs[n_cur].step_count.sum().item())
                     exp_block_idx[n_cur] += 1
-                    total_b = exp_main_blocks + exp_anchor_blocks
-                    # Exact deterministic 80/20 by opponent block: 4 Main blocks, then 1 Anchor block
-                    if (total_b % 5) < 4:
+                    # Per-scale 5-block (4 Main : 1 Anchor = 80/20 over each full 5-block cycle)
+                    is_main_block = ((exp_block_idx[n_cur] % 5) < 4)
+                    if is_main_block:
                         opp_tag, opp_pol = "main_ref", main_ref_pol
-                        exp_main_blocks += 1
+                        st_cur["main_blocks"] += 1
                     else:
-                        a_entry = exp_anchors[exp_anchor_blocks % len(exp_anchors)]
+                        a_entry = exp_anchors[st_cur["anchor_blocks"] % len(exp_anchors)]
                         opp_tag = a_entry.policy_id
                         opp_pol = pool.materialize(a_entry, device=dev, ideal_broadcast=battle_cfg.ideal_broadcast)
-                        exp_anchor_blocks += 1
+                        st_cur["anchor_blocks"] += 1
                     e_reset, e_used = True, 1
                 else:
-                    opp_tag, opp_pol, prev_u = eb
+                    opp_tag, opp_pol, prev_u, is_main_block = eb
                     e_reset, e_used = False, prev_u + 1
-                exp_bound[n_cur] = (opp_tag, opp_pol, e_used)
+                exp_bound[n_cur] = (opp_tag, opp_pol, e_used, is_main_block)
 
                 e_batch, e_rstats = collect_on_policy_rollout(
                     envs[n_cur], exp_trainer, opp_pol,
                     rollout_steps=rollout_steps, leader_kind="learned",
-                    scripted_leader=scripted_leader, seed=seed * 9000 + gen_idx * 500 + e_i, reset_env=e_reset,
+                    scripted_leader=scripted_leader, seed=seed * 9000 + gen_num * 500 + e_i, reset_env=e_reset,
                 )
-                exp_episodes += int(e_rstats["episodes"])
+                step_count_delta = int(rollout_steps * num_envs)
+                if is_main_block:
+                    st_cur["main_steps"] += step_count_delta
+                else:
+                    st_cur["anchor_steps"] += step_count_delta
+                st_cur["episodes"] += int(e_rstats["episodes"])
                 if ((exp_block_idx[n_cur] + (e_used - 1)) % 2 == 0):
                     exp_trainer.update_leader(e_batch)
                 else:
                     exp_trainer.update_follower(e_batch)
 
+            # Settle unfinished prefix steps at end of Phase 4A across all scales
+            for n_end in scale_list:
+                if exp_bound[n_end] is not None:
+                    exp_scale_stats[str(n_end)]["truncated_tail_steps"] += int(envs[n_end].step_count.sum().item())
+
+            exp_main_blocks = sum(v["main_blocks"] for v in exp_scale_stats.values())
+            exp_anchor_blocks = sum(v["anchor_blocks"] for v in exp_scale_stats.values())
+            exp_episodes = sum(v["episodes"] for v in exp_scale_stats.values())
+            exp_trunc_tail_steps = sum(v["truncated_tail_steps"] for v in exp_scale_stats.values())
+
             # Evaluate Exploiter vs Main_ref (H2H) AND vs Scripted Anchors (strict admission gate!)
+            exp_entry_id = f"gen{gen_num}_exploiter"
             exp_pol = JointTeamPolicy(
-                policy_id=f"gen{gen_idx}_exploiter",
+                policy_id=exp_entry_id,
                 leader_kind="learned", follower_kind="learned",
                 leader_actor=exp_trainer.leader_actor, follower_actor=exp_trainer.follower_actor,
                 ideal_broadcast=battle_cfg.ideal_broadcast,
@@ -1570,7 +1688,7 @@ def run_training(
                 rh = evaluate_matchup(
                     exp_pol, main_ref_pol,
                     num_followers=n, num_games=max(2, league_eval_games),
-                    cfg=battle_cfg, device=dev, seed=3100 + gen_idx * 100 + 19 * s_idx,
+                    cfg=battle_cfg, device=dev, seed=3100 + gen_num * 100 + 19 * s_idx,
                     deterministic=True, swap_sides=True,
                 )
                 exp_h2h_srs.append(float(rh["score_rate"]))
@@ -1582,7 +1700,7 @@ def run_training(
             exp_awr = float(exp_anchor_ev["anchor_win_rate"])
             exp_admitted = (exp_h2h_sr >= float(exploiter_min_h2h)) and (exp_awr >= float(exploiter_min_anchor))
             print(
-                f"[S4 Gen {gen_idx} Exploiter] H2H_vs_Main={exp_h2h_sr*100:5.1f}% (WR={exp_h2h_wr*100:5.1f}%, "
+                f"[S4 Gen {gen_num} Exploiter] H2H_vs_Main={exp_h2h_sr*100:5.1f}% (WR={exp_h2h_wr*100:5.1f}%, "
                 f"Margin={exp_h2h_mg:+.3f}) | AnchorWR={exp_awr*100:5.1f}% | "
                 f"blocks={exp_main_blocks}M/{exp_anchor_blocks}A | ep={exp_episodes} | admitted={exp_admitted}",
                 flush=True,
@@ -1590,11 +1708,11 @@ def run_training(
 
             exp_sha = ""
             if exp_admitted:
-                if pool_dir:
+                if effective_pool_dir:
                     exp_rec = save_league_pool_entry(
-                        pool_dir, f"gen{gen_idx}_exploiter", exp_trainer.follower_actor,
+                        effective_pool_dir, exp_entry_id, exp_trainer.follower_actor,
                         leader_actor=exp_trainer.leader_actor, leader_kind="learned",
-                        leader_style=active_scripted_style, role="exploiter", generation=gen_idx,
+                        leader_style=active_scripted_style, role="exploiter", generation=gen_num,
                         elo=learner_elo + 50.0 * (exp_h2h_sr - 0.5),
                         anchor_win_rate=exp_awr, league_score_rate=exp_h2h_sr,
                         score=float(exp_anchor_ev["score"]),
@@ -1603,39 +1721,44 @@ def run_training(
                     )
                     exp_sha = str(exp_rec["sha256"])
                 pool.add_snapshot(
-                    f"gen{gen_idx}_exploiter", exp_trainer.follower_actor,
+                    exp_entry_id, exp_trainer.follower_actor,
                     leader_actor=exp_trainer.leader_actor, leader_kind="learned",
                     leader_style=active_scripted_style,
                     initial_elo=learner_elo + 50.0 * (exp_h2h_sr - 0.5),
                     eval_signature=str(exp_anchor_ev["eval_signature"]),
-                    role="exploiter", generation=gen_idx, sha256=exp_sha, pinned=True,
+                    role="exploiter", generation=gen_num, sha256=exp_sha, pinned=True,
                 )
 
-            # Phase 4B: Freeze immutable Eval Panel g and compute iter-0 rollback baseline for Main!
+            # Phase 4B: Freeze immutable Eval Panel g (guaranteeing current-gen Exploiter & current Main seats!)
+            prio_panel_ids = (exp_entry_id, current_main_id) if exp_admitted else (current_main_id,)
             eval_panel_g = _build_frozen_eval_panel(
-                pool, device=dev, ideal_broadcast=battle_cfg.ideal_broadcast, max_panel=6
+                pool, device=dev, ideal_broadcast=battle_cfg.ideal_broadcast,
+                max_panel=6, priority_ids=prio_panel_ids,
             )
             ev_gen_base = evaluate_canonical_team_score(
                 main_ref_pol, cfg=battle_cfg, scales=tuple(scale_list),
                 games_per_anchor=eval_games_per_anchor, seed=2000, device=dev,
                 league_opponents=eval_panel_g, league_games_per_opp=max(2, league_eval_games),
             )
-            gen_best_f = {k: v.clone() for k, v in main_ref_f.items()}
-            gen_best_l = {k: v.clone() for k, v in main_ref_l.items()}
+            gen_best_snap = main_ref_snap
             gen_best_ev = ev_gen_base
+            gen_best_iter = 0
             gen_improved = False
             print(
-                f"[S4 Gen {gen_idx} Main 0/{league_main_iters} | baseline] "
+                f"[S4 Gen {gen_num} Main 0/{league_main_iters} | baseline] "
                 f"AnchorWR={ev_gen_base['anchor_win_rate']*100:5.1f}% | "
                 f"LeagueSR={(ev_gen_base['league_score_rate'] or 0.0)*100:5.1f}% | "
                 f"Score={ev_gen_base['score']:.4f} | panel={len(eval_panel_g)}",
                 flush=True,
             )
 
-            # Counter-train Main against enriched PFSP pool (with guaranteed min_exploiter_prob!)
+            # Counter-train Main against enriched PFSP pool (guaranteed direct exposure to current-gen Exploiter!)
             for n in scale_list:
                 active_opp_per_scale[n] = None
                 block_idx_per_scale[n] = -1
+
+            prio_exp_id = exp_entry_id if exp_admitted else None
+            prio_exp_prob = min(0.25, float(league_min_exploiter_prob)) if exp_admitted else 0.0
 
             for m_i in range(1, int(league_main_iters) + 1):
                 global_iter += 1
@@ -1646,6 +1769,8 @@ def run_training(
                     opp_entry, opp_policy = pool.sample_opponent(
                         device=dev, ideal_broadcast=battle_cfg.ideal_broadcast,
                         min_exploiter_prob=float(league_min_exploiter_prob),
+                        priority_entry_id=prio_exp_id,
+                        priority_prob=prio_exp_prob,
                     )
                     reset_now, used_count = True, 1
                     block_idx_per_scale[n_cur] += 1
@@ -1657,7 +1782,7 @@ def run_training(
                 m_batch, m_rstats = collect_on_policy_rollout(
                     env, trainer, opp_policy,
                     rollout_steps=rollout_steps, leader_kind="learned",
-                    scripted_leader=scripted_leader, seed=seed * 12000 + gen_idx * 1000 + m_i,
+                    scripted_leader=scripted_leader, seed=seed * 12000 + gen_num * 1000 + m_i,
                     reset_env=reset_now,
                 )
                 if ((block_idx_per_scale[n_cur] + (used_count - 1)) % 2 == 0):
@@ -1673,7 +1798,7 @@ def run_training(
                 is_m_eval = (m_i == int(league_main_iters)) or (m_i % max(1, eval_interval) == 0)
                 if is_m_eval:
                     cur_m_pol = JointTeamPolicy(
-                        policy_id=f"s4_g{gen_idx}_i{m_i}",
+                        policy_id=f"s4_g{gen_num}_i{m_i}",
                         leader_kind="learned", follower_kind="learned",
                         leader_actor=trainer.leader_actor, follower_actor=trainer.follower_actor,
                         ideal_broadcast=battle_cfg.ideal_broadcast,
@@ -1685,10 +1810,10 @@ def run_training(
                     )
                     rec_m = {
                         "stage": 4,
-                        "generation": int(gen_idx),
+                        "generation": int(gen_num),
                         "stage_iter": int(m_i),
                         "iter": int(global_iter),
-                        "phase": f"league_g{gen_idx}",
+                        "phase": f"league_g{gen_num}",
                         "N": int(n_cur),
                         "leader_kind": "learned",
                         "elo": float(learner_elo),
@@ -1705,27 +1830,30 @@ def run_training(
                     }
                     history.append(rec_m)
                     print(
-                        f"[S4 Gen {gen_idx} {m_i:3d}/{league_main_iters} | N={n_cur:2d}] "
+                        f"[S4 Gen {gen_num} {m_i:3d}/{league_main_iters} | N={n_cur:2d}] "
                         f"AnchorWR={rec_m['anchor_win_rate']*100:5.1f}% | "
                         f"LeagueSR={(rec_m['league_score_rate'] or 0.0)*100:5.1f}% | "
                         f"Score={rec_m['canonical_score']:.4f} | Elo={rec_m['elo']:6.1f} | t={rec_m['elapsed_sec']:.1f}s",
                         flush=True,
                     )
-                    if float(ev_m["score"]) > float(gen_best_ev["score"]):
-                        gen_best_f = {k: v.detach().cpu().clone() for k, v in trainer.follower_actor.state_dict().items()}
-                        gen_best_l = {k: v.detach().cpu().clone() for k, v in trainer.leader_actor.state_dict().items()}
+                    if (1 if bool(ev_m["qualified"]) else 0, float(ev_m["score"])) > (
+                        1 if bool(gen_best_ev["qualified"]) else 0, float(gen_best_ev["score"])
+                    ):
+                        gen_best_snap = _snapshot_full_trainer_state(trainer)
                         gen_best_ev = ev_m
+                        gen_best_iter = int(m_i)
                         gen_improved = True
 
-            # Phase 4C: Restore generation best (or cleanly roll back to main_ref if all iters regressed!)
-            trainer.follower_actor.load_state_dict(gen_best_f, strict=True)
-            trainer.leader_actor.load_state_dict(gen_best_l, strict=True)
-            s4_best_f = {k: v.clone() for k, v in gen_best_f.items()}
-            s4_best_l = {k: v.clone() for k, v in gen_best_l.items()}
+            # Phase 4C: Restore FULL peak/baseline trainer state (actors + critic + all 3 optimizers!) on any regression
+            if gen_best_iter != int(league_main_iters):
+                _restore_full_trainer_state(trainer, gen_best_snap)
+            s4_best_f = {k: v.clone() for k, v in gen_best_snap["follower_actor"].items()}
+            s4_best_l = {k: v.clone() for k, v in gen_best_snap["leader_actor"].items()}
             s4_best_ev = gen_best_ev
 
+            new_main_id = f"gen{gen_num}_main"
             new_main_pol = JointTeamPolicy(
-                policy_id=f"gen{gen_idx}_main",
+                policy_id=new_main_id,
                 leader_kind="learned", follower_kind="learned",
                 leader_actor=trainer.leader_actor, follower_actor=trainer.follower_actor,
                 ideal_broadcast=battle_cfg.ideal_broadcast,
@@ -1736,7 +1864,7 @@ def run_training(
                 r_vp = evaluate_matchup(
                     new_main_pol, main_ref_pol,
                     num_followers=n, num_games=max(2, league_eval_games),
-                    cfg=battle_cfg, device=dev, seed=4100 + gen_idx * 100 + 19 * s_idx,
+                    cfg=battle_cfg, device=dev, seed=4100 + gen_num * 100 + 19 * s_idx,
                     deterministic=True, swap_sides=True,
                 )
                 vs_prev_h2h[str(n)] = {
@@ -1750,7 +1878,7 @@ def run_training(
                     r_ve = evaluate_matchup(
                         new_main_pol, exp_pol,
                         num_followers=n, num_games=max(2, league_eval_games),
-                        cfg=battle_cfg, device=dev, seed=4500 + gen_idx * 100 + 19 * s_idx,
+                        cfg=battle_cfg, device=dev, seed=4500 + gen_num * 100 + 19 * s_idx,
                         deterministic=True, swap_sides=True,
                     )
                     vs_exp_h2h[str(n)] = {
@@ -1761,11 +1889,11 @@ def run_training(
 
             if gen_improved:
                 m_sha = ""
-                if pool_dir:
+                if effective_pool_dir:
                     m_rec = save_league_pool_entry(
-                        pool_dir, f"gen{gen_idx}_main", trainer.follower_actor,
+                        effective_pool_dir, new_main_id, trainer.follower_actor,
                         leader_actor=trainer.leader_actor, leader_kind="learned",
-                        leader_style=active_scripted_style, role="main_snapshot", generation=gen_idx,
+                        leader_style=active_scripted_style, role="main_snapshot", generation=gen_num,
                         elo=learner_elo, anchor_win_rate=float(gen_best_ev["anchor_win_rate"]),
                         league_score_rate=gen_best_ev["league_score_rate"],
                         score=float(gen_best_ev["score"]),
@@ -1774,31 +1902,37 @@ def run_training(
                     )
                     m_sha = str(m_rec["sha256"])
                 pool.add_snapshot(
-                    f"gen{gen_idx}_main", trainer.follower_actor,
+                    new_main_id, trainer.follower_actor,
                     leader_actor=trainer.leader_actor, leader_kind="learned",
                     leader_style=active_scripted_style, initial_elo=learner_elo,
                     eval_signature=str(gen_best_ev["eval_signature"]),
-                    role="main_snapshot", generation=gen_idx, sha256=m_sha, pinned=True,
+                    role="main_snapshot", generation=gen_num, sha256=m_sha, pinned=True,
                 )
-            else:
-                # Rolled back to main_ref: reset stale optimizer moments cleanly for next generation
-                trainer.follower_opt = torch.optim.Adam(
-                    trainer.follower_actor.parameters(),
-                    lr=trainer.follower_opt.param_groups[0]["lr"], eps=1e-5,
-                )
-                trainer.leader_opt = torch.optim.Adam(
-                    trainer.leader_actor.parameters(),
-                    lr=trainer.leader_opt.param_groups[0]["lr"], eps=1e-5,
-                )
+                current_main_id = new_main_id
+
+            # Keep in-memory pool bounded & synced with curation quotas (unpins old generations cleanly!)
+            keep_mem_ids = tuple(x for x in (current_main_id, exp_entry_id if exp_admitted else "") if x)
+            pool.curate_in_memory(
+                max_entries=max(int(pool_max_entries), 6),
+                max_exploiters=int(pool_max_exploiters),
+                keep_ids=keep_mem_ids,
+            )
 
             gen_reports.append({
-                "generation": int(gen_idx),
+                "generation": int(gen_num),
                 "exploiter_admitted": bool(exp_admitted),
                 "exploiter_h2h_score_rate": exp_h2h_sr,
                 "exploiter_h2h_win_rate": exp_h2h_wr,
                 "exploiter_anchor_win_rate": exp_awr,
-                "exploiter_blocks": {"main": exp_main_blocks, "anchor": exp_anchor_blocks, "episodes": exp_episodes, "truncated_tail_steps": exp_trunc_tail_steps},
+                "exploiter_blocks": {
+                    "main": exp_main_blocks,
+                    "anchor": exp_anchor_blocks,
+                    "episodes": exp_episodes,
+                    "truncated_tail_steps": exp_trunc_tail_steps,
+                    "by_scale": exp_scale_stats,
+                },
                 "main_improved": bool(gen_improved),
+                "main_best_iter": int(gen_best_iter),
                 "main_baseline_score": float(ev_gen_base["score"]),
                 "main_best_score": float(gen_best_ev["score"]),
                 "main_anchor_win_rate": float(gen_best_ev["anchor_win_rate"]),
@@ -1807,7 +1941,7 @@ def run_training(
                 "main_vs_exploiter_h2h": vs_exp_h2h,
             })
 
-        # Save Stage 4 final model snapshot & curate persistent pool_dir
+        # Save Stage 4 final model snapshot & curate persistent effective_pool_dir
         save_stage_checkpoint(
             str(out_root / "stage4_model.pt"),
             trainer.follower_actor,
@@ -1819,13 +1953,14 @@ def run_training(
             metrics={"anchor_win_rate": float(s4_best_ev["anchor_win_rate"]), "league_score_rate": s4_best_ev.get("league_score_rate")},
         )
         curation_res = None
-        if pool_dir:
+        if effective_pool_dir:
             curation_res = curate_league_pool(
-                pool_dir, max_entries=int(pool_max_entries), max_exploiters=int(pool_max_exploiters)
+                effective_pool_dir, max_entries=int(pool_max_entries), max_exploiters=int(pool_max_exploiters)
             )
-            print(f"[LeaguePool] Curated {pool_dir}: {curation_res}", flush=True)
+            print(f"[LeaguePool] Curated {effective_pool_dir}: {curation_res}", flush=True)
 
         stage4_league_report = {
+            "pool_dir": effective_pool_dir,
             "generations": gen_reports,
             "curation": curation_res,
             "loaded_initial_entries": [e["entry_id"] for e in loaded_pool_entries],
@@ -1879,6 +2014,7 @@ def run_training(
                 eval_signature=str(ev_best["eval_signature"]),
                 base_protocol_signature=str(ev_best.get("base_protocol_signature", base_sig)),
                 metrics=canon_metrics,
+                min_anchor_floor=float(promote_min_anchor_floor),
                 allow_schema_upgrade=bool(allow_schema_upgrade),
             )
         else:
@@ -1956,6 +2092,7 @@ def main():
     p.add_argument("--league-eval-games", type=int, default=8)
     p.add_argument("--promote-via-h2h", action="store_true")
     p.add_argument("--h2h-promotion-games", type=int, default=16)
+    p.add_argument("--promote-min-anchor-floor", type=float, default=0.75)
     p.add_argument("--allow-schema-upgrade", action="store_true")
     args = p.parse_args()
 
@@ -1997,6 +2134,7 @@ def main():
         league_eval_games=args.league_eval_games,
         promote_via_h2h=args.promote_via_h2h,
         h2h_promotion_games=args.h2h_promotion_games,
+        promote_min_anchor_floor=args.promote_min_anchor_floor,
         allow_schema_upgrade=args.allow_schema_upgrade,
     )
 

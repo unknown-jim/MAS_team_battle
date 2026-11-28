@@ -68,8 +68,27 @@ _OOM_TYPES = tuple(
 )
 
 
+def _fsync_dir(dir_path: str):
+    """Best-effort fsync of parent directory entry after atomic rename/unlink."""
+    try:
+        dir_fd = os.open(dir_path or ".", os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 @contextmanager
 def _canonical_file_lock(path_str: str):
+    if fcntl is None:
+        raise RuntimeError(
+            "Cross-process fcntl file locking is unavailable on this platform; "
+            "cannot safely perform concurrent canonical/league-pool operations."
+        )
     abs_path = os.path.abspath(path_str)
     parent = os.path.dirname(abs_path) or "."
     os.makedirs(parent, exist_ok=True)
@@ -77,9 +96,6 @@ def _canonical_file_lock(path_str: str):
     with _CANONICAL_LOCKS_GUARD:
         tlock = _CANONICAL_THREAD_LOCKS.setdefault(abs_path, Lock())
     with tlock:
-        if fcntl is None:
-            yield
-            return
         with open(lock_path, "a+") as lf:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
             try:
@@ -188,7 +204,7 @@ def _module_weights_loadable(weights: object, template_module: nn.Module) -> boo
     return True
 
 
-def _atomic_save_payload(path_str: str, payload: dict):
+def _atomic_save_bytes(path_str: str, raw_bytes: bytes):
     parent = os.path.dirname(path_str) or "."
     os.makedirs(parent, exist_ok=True)
     tmp_file = None
@@ -196,12 +212,14 @@ def _atomic_save_payload(path_str: str, payload: dict):
     try:
         tmp_file = tempfile.NamedTemporaryFile(prefix=".tmp_ckpt_", suffix=".pt", dir=parent, delete=False)
         try:
-            torch.save(payload, tmp_file)
+            tmp_file.write(raw_bytes)
             tmp_file.flush()
+            os.fsync(tmp_file.fileno())
         finally:
             tmp_file.close()
         os.replace(tmp_file.name, path_str)
         replaced = True
+        _fsync_dir(parent)
     finally:
         if tmp_file is not None:
             try:
@@ -217,6 +235,77 @@ def _atomic_save_payload(path_str: str, payload: dict):
                         os.remove(tmp_file.name)
                     except OSError:
                         pass
+
+
+def _serialize_and_validate_checkpoint_payload(payload: dict) -> Tuple[bytes, str, dict]:
+    """Serialize payload to exact bytes and strictly validate BOTH actors (finite + zero-RNG) BEFORE disk write."""
+    buf = io.BytesIO()
+    torch.save(payload, buf)
+    raw_bytes = buf.getvalue()
+    sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+    ckpt = _validate_checkpoint_payload_bytes(raw_bytes)
+    return raw_bytes, sha256_hex, ckpt
+
+
+def _validate_actor_state_dicts_zero_rng(
+    f_state: dict,
+    l_state: Optional[dict],
+    *,
+    hidden_dim: int,
+    num_heads: int,
+    leader_kind: str,
+):
+    """Strictly validate in-memory actor state_dicts (buffers, shapes, finiteness) with ZERO CPU RNG or torch.load."""
+    if not _valid_arch_dims(hidden_dim, num_heads):
+        raise ValueError(f"Invalid checkpoint architecture dims: hidden_dim={hidden_dim!r}, num_heads={num_heads!r}")
+    _validate_actor_buffers(f_state, l_state, leader_kind=leader_kind)
+    with torch.device("meta"):
+        tmp_f = FollowerHybridActor(hidden_dim=hidden_dim, num_heads=num_heads, init_weights=False)
+    f_probe = tmp_f.to_empty(device="cpu")
+    if not _module_weights_loadable(f_state, f_probe):
+        raise ValueError("Checkpoint follower weights failed strict validation (missing/shape/non-finite)")
+    if leader_kind == "learned":
+        with torch.device("meta"):
+            tmp_l = LeaderActor(hidden_dim=hidden_dim, init_weights=False)
+        l_probe = tmp_l.to_empty(device="cpu")
+        if not _module_weights_loadable(l_state, l_probe):
+            raise ValueError("Checkpoint leader weights failed strict validation (missing/shape/non-finite)")
+
+
+def _validate_checkpoint_payload_bytes(raw_bytes: bytes) -> dict:
+    """Strictly validate exact serialized checkpoint bytes with zero CPU RNG side-effects.
+
+    Verifies schema, buffers, architecture dimensions, strict state_dict loadability,
+    and finiteness of ALL floating/complex parameters in both follower and (if learned) leader.
+    """
+    ckpt = _read_team_checkpoint(io.BytesIO(raw_bytes), map_location="cpu")
+    _validate_actor_state_dicts_zero_rng(
+        ckpt.get("follower"),
+        ckpt.get("leader"),
+        hidden_dim=ckpt.get("hidden_dim"),
+        num_heads=ckpt.get("num_heads"),
+        leader_kind=str(ckpt["leader_kind"]),
+    )
+    return ckpt
+
+
+def _weights_digest_sha256(follower_state: dict, leader_state: Optional[dict], leader_kind: str) -> str:
+    """Deterministic SHA256 digest strictly over actor weights & leader_kind (independent of metrics/timestamps)."""
+    h = hashlib.sha256()
+    h.update(f"leader_kind={leader_kind}\n".encode("utf-8"))
+    for prefix, st_dict in (("f", follower_state), ("l", leader_state if leader_kind == "learned" else None)):
+        if st_dict is None:
+            continue
+        for k in sorted(st_dict.keys()):
+            t = st_dict[k].detach().cpu().contiguous()
+            h.update(f"{prefix}:{k}:{t.dtype}:{tuple(t.shape)}\n".encode("utf-8"))
+            h.update(t.numpy().tobytes())
+    return h.hexdigest()
+
+
+def _atomic_save_payload(path_str: str, payload: dict):
+    raw_bytes, _, _ = _serialize_and_validate_checkpoint_payload(payload)
+    _atomic_save_bytes(path_str, raw_bytes)
 
 
 def _checkpoint_schema(follower_actor: FollowerHybridActor, leader_kind: str) -> dict:
@@ -333,9 +422,9 @@ def save_canonical_team_checkpoint(
         raise ValueError(
             f"Invalid follower_actor dims: hidden_dim={follower_actor.hidden_dim}, num_heads={follower_actor.num_heads}"
         )
-    f_state_cpu = {k: v.detach().cpu() for k, v in follower_actor.state_dict().items()}
+    f_state_cpu = {k: v.detach().cpu().clone() for k, v in follower_actor.state_dict().items()}
     l_state_cpu = (
-        {k: v.detach().cpu() for k, v in leader_actor.state_dict().items()}
+        {k: v.detach().cpu().clone() for k, v in leader_actor.state_dict().items()}
         if leader_kind == "learned" and leader_actor is not None
         else None
     )
@@ -347,6 +436,31 @@ def save_canonical_team_checkpoint(
     cur_sig = "" if eval_signature is None else str(eval_signature)
     path_str = str(path)
     expected_schema = _checkpoint_schema(follower_actor, leader_kind)
+    clean_metrics = {}
+    if isinstance(metrics, dict):
+        for k, v in metrics.items():
+            coerced = _to_builtin_primitive(v)
+            if coerced is not None or v is None:
+                clean_metrics[str(k)] = coerced
+
+    payload = {
+        **expected_schema,
+        "leader_style": str(leader_style),
+        "follower": f_state_cpu,
+        "leader": l_state_cpu,
+        "canonical_score": score_val,
+        "eval_signature": cur_sig,
+        "base_protocol_signature": str(base_protocol_signature),
+        "canonical_metrics": clean_metrics,
+    }
+    # Strictly validate candidate weights in-memory (finite params + zero-RNG two-actor load) BEFORE acquiring lock!
+    _validate_actor_state_dicts_zero_rng(
+        f_state_cpu,
+        l_state_cpu,
+        hidden_dim=int(follower_actor.hidden_dim),
+        num_heads=int(follower_actor.num_heads),
+        leader_kind=leader_kind,
+    )
     previous_score = None
     reason = "created"
 
@@ -460,30 +574,15 @@ def save_canonical_team_checkpoint(
                 else:
                     reason = "schema_changed_or_unreadable"
 
-        clean_metrics = {}
-        if isinstance(metrics, dict):
-            for k, v in metrics.items():
-                coerced = _to_builtin_primitive(v)
-                if coerced is not None or v is None:
-                    clean_metrics[str(k)] = coerced
-
-        payload = {
-            **expected_schema,
-            "leader_style": str(leader_style),
-            "follower": f_state_cpu,
-            "leader": l_state_cpu,
-            "canonical_score": score_val,
-            "eval_signature": cur_sig,
-            "base_protocol_signature": str(base_protocol_signature),
-            "canonical_metrics": clean_metrics,
-        }
-        _atomic_save_payload(path_str, payload)
+        cand_bytes, cand_sha256, _ = _serialize_and_validate_checkpoint_payload(payload)
+        _atomic_save_bytes(path_str, cand_bytes)
         return {
             "updated": True,
             "reason": reason,
             "path": path_str,
             "new_score": score_val,
             "previous_score": previous_score,
+            "published_sha256": cand_sha256,
         }
 
 
@@ -624,19 +723,27 @@ def promote_canonical_via_h2h(
     min_anchor_floor: float = 0.75,
     max_anchor_drop: float = 0.05,
     allow_schema_upgrade: bool = False,
+    allow_protocol_migration: bool = False,
     max_cas_retries: int = 3,
 ) -> dict:
-    """Atomically promote a candidate to canonical `path` via Compare-And-Swap (CAS) paired H2H.
+    """Atomically promote a frozen candidate to canonical `path` via Compare-And-Swap (CAS) paired H2H.
 
     Prevents:
+    - Evaluated-vs-published weight drift (freezes & strictly validates immutable candidate payload FIRST;
+      all anchor checks, H2H games, CAS retries, and final disk writes use ONLY that frozen payload).
     - TOCTOU concurrent overwrite (re-verifies incumbent file SHA256 under lock before commit; retries if changed).
     - Non-reentrant lock deadlock (never nests `_canonical_file_lock`).
-    - Cross-schema overwrite (protects valid v2/v3 baselines unless `allow_schema_upgrade=True`).
-    - Catastrophic forgetting (enforces strict AND: `cand_anchor >= min_anchor_floor` AND
-      `cand_anchor >= inc_anchor - max_anchor_drop`).
+    - Cross-schema / base-protocol overwrite (recomputes base_protocol_signature from actual `cfg/scales/seed`,
+      protects v2/v3 baselines unless `allow_schema_upgrade=True`, and rejects base-protocol drift unless
+      `allow_protocol_migration=True`).
+    - Catastrophic forgetting (enforces `cand_anchor >= min_anchor_floor` on EVERY publish path including
+      created/upgraded/recovered, and strict AND `cand_anchor >= inc_anchor - max_anchor_drop` on H2H).
     """
-    from .scripted import ScriptedLeaderPolicy
-    from .self_play import JointTeamPolicy, evaluate_canonical_team_score, evaluate_matchup
+    from .self_play import (
+        compute_base_protocol_signature,
+        evaluate_canonical_team_score,
+        evaluate_matchup,
+    )
 
     if leader_kind not in ("scripted", "learned"):
         raise ValueError(f"leader_kind must be 'scripted' or 'learned', got {leader_kind!r}")
@@ -653,6 +760,16 @@ def promote_canonical_via_h2h(
     if isinstance(score, (bool, np.bool_)) or not isinstance(score, (int, float, np.number)) or not math.isfinite(float(score)):
         raise ValueError(f"score must be finite, got {score!r}")
 
+    expected_base_sig = compute_base_protocol_signature(
+        cfg, scales=tuple(scales), games_per_anchor=int(games_per_anchor), seed=int(seed)
+    )
+    if base_protocol_signature and str(base_protocol_signature) != expected_base_sig:
+        raise ValueError(
+            f"Candidate base_protocol_signature ({base_protocol_signature!r}) does not match "
+            f"recomputed protocol signature ({expected_base_sig!r})"
+        )
+
+    # 1) Freeze immutable candidate weights & validate full serialized payload (finite params + zero-RNG!) BEFORE ANY eval or I/O
     f_state_cpu = {k: v.detach().cpu().clone() for k, v in follower_actor.state_dict().items()}
     l_state_cpu = (
         {k: v.detach().cpu().clone() for k, v in leader_actor.state_dict().items()}
@@ -660,6 +777,7 @@ def promote_canonical_via_h2h(
         else None
     )
     _validate_actor_buffers(f_state_cpu, l_state_cpu, leader_kind=leader_kind)
+    cand_weights_sha = _weights_digest_sha256(f_state_cpu, l_state_cpu, leader_kind)
 
     dev = torch.device(device)
     path_str = str(path)
@@ -670,35 +788,59 @@ def promote_canonical_via_h2h(
             coerced = _to_builtin_primitive(v)
             if coerced is not None or v is None:
                 clean_metrics[str(k)] = coerced
+    clean_metrics["candidate_weights_sha256"] = cand_weights_sha
 
-    def _build_payload(extra_metrics: Optional[dict] = None) -> dict:
+    def _build_validated_bytes(extra_metrics: Optional[dict] = None) -> Tuple[bytes, str, dict]:
         merged = dict(clean_metrics)
         if extra_metrics:
             for ek, ev in extra_metrics.items():
                 coerced = _to_builtin_primitive(ev)
                 if coerced is not None or ev is None:
                     merged[str(ek)] = coerced
-        return {
+        payload = {
             **expected_schema,
             "leader_style": str(leader_style),
             "follower": f_state_cpu,
             "leader": l_state_cpu,
             "canonical_score": float(score),
             "eval_signature": str(eval_signature),
-            "base_protocol_signature": str(base_protocol_signature),
+            "base_protocol_signature": expected_base_sig,
             "canonical_metrics": merged,
         }
+        return _serialize_and_validate_checkpoint_payload(payload)
 
-    cand_policy = JointTeamPolicy(
-        policy_id="h2h_candidate",
-        leader_kind=leader_kind,
-        follower_kind="learned",
-        leader_actor=leader_actor if leader_kind == "learned" else None,
-        follower_actor=follower_actor,
-        scripted_leader=ScriptedLeaderPolicy(leader_style, arena_half=cfg.arena_half) if leader_kind == "scripted" else None,
+    # Validate candidate payload immediately (rejects NaN/Inf/corrupt BEFORE any eval or disk write!)
+    _, _, frozen_cand_ckpt = _build_validated_bytes({"promotion_mode": "staged"})
+
+    # Materialize candidate policy strictly from the FROZEN validated checkpoint dict (zero RNG, immune to caller mutation!)
+    cand_policy = _materialize_ckpt_policy_zero_rng(
+        frozen_cand_ckpt,
+        device=dev,
         ideal_broadcast=cfg.ideal_broadcast,
+        arena_half=cfg.arena_half,
+        policy_id=f"h2h_candidate_{cand_weights_sha[:8]}",
     )
-    cand_anchor_ev = None
+
+    # Evaluate frozen candidate against scripted anchors ONCE upfront (enforced on ALL publish paths!)
+    cand_anchor_ev = evaluate_canonical_team_score(
+        cand_policy,
+        cfg=cfg,
+        scales=scales,
+        games_per_anchor=games_per_anchor,
+        seed=seed,
+        device=dev,
+        anchor_floor=float(min_anchor_floor),
+    )
+    cand_awr = float(cand_anchor_ev["anchor_win_rate"])
+    if cand_awr < float(min_anchor_floor):
+        return {
+            "updated": False,
+            "reason": "anchor_floor_failed",
+            "path": path_str,
+            "candidate_weights_sha256": cand_weights_sha,
+            "cand_anchor_win_rate": cand_awr,
+            "min_anchor_floor": float(min_anchor_floor),
+        }
 
     for _attempt in range(max(1, int(max_cas_retries))):
         # Phase 1: Inspect & snapshot current incumbent under lock
@@ -712,13 +854,34 @@ def promote_canonical_via_h2h(
                 file_exists = False
 
             if not file_exists:
-                _atomic_save_payload(path_str, _build_payload({"promotion_mode": "created"}))
-                return {"updated": True, "reason": "created", "path": path_str, "new_score": float(score)}
+                pub_bytes, pub_sha, _ = _build_validated_bytes(
+                    {"promotion_mode": "created", "cand_anchor_win_rate": cand_awr}
+                )
+                _atomic_save_bytes(path_str, pub_bytes)
+                return {
+                    "updated": True,
+                    "reason": "created",
+                    "path": path_str,
+                    "new_score": float(score),
+                    "candidate_weights_sha256": cand_weights_sha,
+                    "published_sha256": pub_sha,
+                    "cand_anchor_win_rate": cand_awr,
+                }
 
             raw_bytes = _read_file_bytes_exact(path_str)
             incumbent_sha = hashlib.sha256(raw_bytes).hexdigest()
             try:
-                inc_ckpt = _read_team_checkpoint(io.BytesIO(raw_bytes), map_location="cpu")
+                inc_ckpt = _validate_checkpoint_payload_bytes(raw_bytes)
+                inc_base_sig = str(inc_ckpt.get("base_protocol_signature") or "")
+                if inc_base_sig != expected_base_sig and not allow_protocol_migration:
+                    return {
+                        "updated": False,
+                        "reason": "base_protocol_mismatch",
+                        "path": path_str,
+                        "candidate_weights_sha256": cand_weights_sha,
+                        "expected_base_protocol_signature": expected_base_sig,
+                        "incumbent_base_protocol_signature": inc_base_sig,
+                    }
                 incumbent_policy = _materialize_ckpt_policy_zero_rng(
                     inc_ckpt,
                     device=dev,
@@ -735,24 +898,48 @@ def promote_canonical_via_h2h(
                         "reason": "schema_version_mismatch",
                         "path": path_str,
                         "new_score": float(score),
+                        "candidate_weights_sha256": cand_weights_sha,
                     }
-                _atomic_save_payload(path_str, _build_payload({"promotion_mode": "schema_upgraded"}))
-                return {"updated": True, "reason": "schema_upgraded", "path": path_str, "new_score": float(score)}
+                pub_bytes, pub_sha, _ = _build_validated_bytes(
+                    {"promotion_mode": "schema_upgraded", "cand_anchor_win_rate": cand_awr}
+                )
+                _atomic_save_bytes(path_str, pub_bytes)
+                return {
+                    "updated": True,
+                    "reason": "schema_upgraded",
+                    "path": path_str,
+                    "new_score": float(score),
+                    "candidate_weights_sha256": cand_weights_sha,
+                    "published_sha256": pub_sha,
+                    "cand_anchor_win_rate": cand_awr,
+                }
             except Exception as exc:
                 if not _is_corruption_error(exc):
                     raise
-                _atomic_save_payload(path_str, _build_payload({"promotion_mode": "recovered_corrupt"}))
-                return {"updated": True, "reason": "schema_changed_or_unreadable", "path": path_str, "new_score": float(score)}
+                pub_bytes, pub_sha, _ = _build_validated_bytes(
+                    {"promotion_mode": "recovered_corrupt", "cand_anchor_win_rate": cand_awr}
+                )
+                _atomic_save_bytes(path_str, pub_bytes)
+                return {
+                    "updated": True,
+                    "reason": "schema_changed_or_unreadable",
+                    "path": path_str,
+                    "new_score": float(score),
+                    "candidate_weights_sha256": cand_weights_sha,
+                    "published_sha256": pub_sha,
+                    "cand_anchor_win_rate": cand_awr,
+                }
 
-        # Phase 2: Evaluate anchor floor for BOTH sides & paired H2H outside lock
-        if cand_anchor_ev is None:
-            cand_anchor_ev = evaluate_canonical_team_score(
-                cand_policy, cfg=cfg, scales=scales, games_per_anchor=games_per_anchor, seed=seed, device=dev
-            )
+        # Phase 2: Evaluate incumbent anchor & paired H2H outside lock (using ONLY frozen cand_policy!)
         inc_anchor_ev = evaluate_canonical_team_score(
-            incumbent_policy, cfg=cfg, scales=scales, games_per_anchor=games_per_anchor, seed=seed, device=dev
+            incumbent_policy,
+            cfg=cfg,
+            scales=scales,
+            games_per_anchor=games_per_anchor,
+            seed=seed,
+            device=dev,
+            anchor_floor=float(min_anchor_floor),
         )
-        cand_awr = float(cand_anchor_ev["anchor_win_rate"])
         inc_awr = float(inc_anchor_ev["anchor_win_rate"])
 
         h2h_srs, h2h_wrs, h2h_margins = [], [], []
@@ -792,6 +979,7 @@ def promote_canonical_via_h2h(
                 "updated": False,
                 "reason": "anchor_floor_failed",
                 "path": path_str,
+                "candidate_weights_sha256": cand_weights_sha,
                 "cand_anchor_win_rate": cand_awr,
                 "incumbent_anchor_win_rate": inc_awr,
                 "h2h_score_rate": mean_h2h_sr,
@@ -804,6 +992,7 @@ def promote_canonical_via_h2h(
                 "updated": False,
                 "reason": "h2h_not_improved",
                 "path": path_str,
+                "candidate_weights_sha256": cand_weights_sha,
                 "cand_anchor_win_rate": cand_awr,
                 "incumbent_anchor_win_rate": inc_awr,
                 "h2h_score_rate": mean_h2h_sr,
@@ -813,6 +1002,15 @@ def promote_canonical_via_h2h(
             }
 
         # Phase 3: CAS commit under lock — verify incumbent bytes did NOT change while we evaluated!
+        pub_bytes, pub_sha, _ = _build_validated_bytes({
+            "promotion_mode": "h2h_promoted",
+            "replaced_incumbent_sha256": incumbent_sha,
+            "h2h_score_rate": mean_h2h_sr,
+            "h2h_win_rate": mean_h2h_wr,
+            "h2h_hp_margin": mean_h2h_margin,
+            "cand_anchor_win_rate": cand_awr,
+            "incumbent_anchor_win_rate": inc_awr,
+        })
         with _canonical_file_lock(path_str):
             try:
                 cur_bytes = _read_file_bytes_exact(path_str)
@@ -822,22 +1020,13 @@ def promote_canonical_via_h2h(
             if cur_sha != incumbent_sha:
                 # Incumbent changed concurrently -> retry H2H against the NEW incumbent!
                 continue
-            _atomic_save_payload(
-                path_str,
-                _build_payload({
-                    "promotion_mode": "h2h_promoted",
-                    "replaced_incumbent_sha256": incumbent_sha,
-                    "h2h_score_rate": mean_h2h_sr,
-                    "h2h_win_rate": mean_h2h_wr,
-                    "h2h_hp_margin": mean_h2h_margin,
-                    "cand_anchor_win_rate": cand_awr,
-                    "incumbent_anchor_win_rate": inc_awr,
-                }),
-            )
+            _atomic_save_bytes(path_str, pub_bytes)
             return {
                 "updated": True,
                 "reason": "h2h_promoted",
                 "path": path_str,
+                "candidate_weights_sha256": cand_weights_sha,
+                "published_sha256": pub_sha,
                 "replaced_incumbent_sha256": incumbent_sha,
                 "cand_anchor_win_rate": cand_awr,
                 "incumbent_anchor_win_rate": inc_awr,
@@ -852,6 +1041,7 @@ def promote_canonical_via_h2h(
         "reason": "concurrent_incumbent_changed",
         "path": path_str,
         "new_score": float(score),
+        "candidate_weights_sha256": cand_weights_sha,
     }
 
 

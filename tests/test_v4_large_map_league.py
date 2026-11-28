@@ -251,29 +251,52 @@ class V4LargeMapLeagueTests(unittest.TestCase):
             r_h2h_prot = promote_canonical_via_h2h(
                 str(p_v3), f32, leader_actor=l32, leader_kind="learned", cfg=cfg,
                 scales=(6,), games_per_anchor=2, h2h_games_per_scale=2, device="cpu",
-                score=1.5, eval_signature="sig_v4", allow_schema_upgrade=False,
+                score=1.5, eval_signature="sig_v4", min_anchor_floor=0.0, allow_schema_upgrade=False,
             )
             self.assertFalse(r_h2h_prot["updated"])
             self.assertEqual(r_h2h_prot["reason"], "schema_version_mismatch")
             self.assertEqual(p_v3.read_bytes(), v3_bytes)
 
-            # 2) P0 CAS concurrency test: incumbent changes while H2H runs -> refuses stale overwrite!
+            # 2) P0 CAS concurrency + base_protocol_signature gate + frozen candidate vs live mutation!
+            from mas_battle import self_play as sp_mod
+            base_sig_6 = sp_mod.compute_base_protocol_signature(cfg, scales=(6,), games_per_anchor=2, seed=2000)
+
             p_cas = Path(tmp) / "cas_canon.pt"
             f_inc = FollowerHybridActor(hidden_dim=32, num_heads=4)
             f_b = FollowerHybridActor(hidden_dim=32, num_heads=4)
             with torch.no_grad():
                 f_b.noop_head.bias.add_(2.5)
-            save_canonical_team_checkpoint(str(p_cas), f_inc, leader_actor=l32, leader_kind="learned", score=1.0, eval_signature="s1")
+            save_canonical_team_checkpoint(
+                str(p_cas), f_inc, leader_actor=l32, leader_kind="learned",
+                score=1.0, eval_signature="s1", base_protocol_signature="different_base_sig",
+            )
+            # Base protocol drift MUST be refused cleanly before H2H!
+            with patch.object(
+                sp_mod, "evaluate_matchup",
+                return_value={"win_rate": 0.9, "score_rate": 0.9, "ko_win_rate": 0.8, "mean_hp_margin": 0.5,
+                              "mean_comm_attempt_rate": 0.2, "mean_cmd_coverage": 0.9, "replay_frames": []},
+            ):
+                r_drift = promote_canonical_via_h2h(
+                    str(p_cas), f32, leader_actor=l32, leader_kind="learned", cfg=cfg,
+                    scales=(6,), games_per_anchor=2, h2h_games_per_scale=2, device="cpu",
+                    score=1.8, eval_signature="s3", base_protocol_signature=base_sig_6,
+                )
+            self.assertFalse(r_drift["updated"])
+            self.assertEqual(r_drift["reason"], "base_protocol_mismatch")
 
-            # Simulate concurrent writer B replacing p_cas during evaluate_matchup
-            real_eval = mappo_mod.promote_canonical_via_h2h
+            # Now write matching base_protocol_signature and verify CAS concurrency rejection
+            r_setup = save_canonical_team_checkpoint(
+                str(p_cas), f_inc, leader_actor=l32, leader_kind="learned",
+                score=1.1, eval_signature="s1_match", base_protocol_signature=base_sig_6,
+                allow_eval_signature_replace=True,
+            )
+            self.assertTrue(r_setup["updated"])
             switched = {"n": 0}
-            from mas_battle import self_play as sp_mod
 
             def _mock_matchup(*args, **kwargs):
-                if switched["n"] == 0:
-                    switched["n"] += 1
+                if switched["n"] == 3:  # trigger AFTER cand anchor (3 calls), during inc/H2H!
                     save_stage_checkpoint(str(p_cas), f_b, leader_actor=l32, leader_kind="learned", score=2.0, eval_signature="s2")
+                switched["n"] += 1
                 return {
                     "win_rate": 0.9, "score_rate": 0.9, "ko_win_rate": 0.8, "mean_hp_margin": 0.5,
                     "mean_comm_attempt_rate": 0.2, "mean_cmd_coverage": 0.9, "replay_frames": [],
@@ -283,13 +306,56 @@ class V4LargeMapLeagueTests(unittest.TestCase):
                 res_cas = promote_canonical_via_h2h(
                     str(p_cas), f32, leader_actor=l32, leader_kind="learned", cfg=cfg,
                     scales=(6,), games_per_anchor=2, h2h_games_per_scale=2, device="cpu",
-                    score=1.8, eval_signature="s3", max_cas_retries=1,
+                    score=1.8, eval_signature="s3", base_protocol_signature=base_sig_6, max_cas_retries=1,
                 )
             self.assertFalse(res_cas["updated"])
             self.assertEqual(res_cas["reason"], "concurrent_incumbent_changed")
 
-            # 3) P1-1 Zero ranking inversion (astra counterexample: 33W 15D disqualified vs 34W 14L qualified league=0)
-            def _eval_with_rates(a_wr: float, a_sr: float, l_sr: float):
+            # P0-1 regression: mutating live caller actor mid-evaluation MUST NOT affect evaluated OR published weights!
+            p_mut = Path(tmp) / "mut_canon.pt"
+            f_live = FollowerHybridActor(hidden_dim=32, num_heads=4)
+            with torch.no_grad():
+                f_live.noop_head.bias.fill_(1.25)
+            seen_eval_vals = []
+
+            def _mutating_matchup(pol_a, pol_b, *args, **kwargs):
+                if pol_a.follower_actor is not None:
+                    seen_eval_vals.append(float(pol_a.follower_actor.noop_head.bias[0].item()))
+                # Caller mutates live actor in-place mid-evaluation!
+                with torch.no_grad():
+                    f_live.noop_head.bias.fill_(-9.0)
+                return {
+                    "win_rate": 0.9, "score_rate": 0.9, "ko_win_rate": 0.8, "mean_hp_margin": 0.5,
+                    "mean_comm_attempt_rate": 0.2, "mean_cmd_coverage": 0.9, "replay_frames": [],
+                }
+
+            with patch.object(sp_mod, "evaluate_matchup", side_effect=_mutating_matchup):
+                r_mut = promote_canonical_via_h2h(
+                    str(p_mut), f_live, leader_actor=l32, leader_kind="learned", cfg=cfg,
+                    scales=(6,), games_per_anchor=2, h2h_games_per_scale=2, device="cpu",
+                    score=1.9, eval_signature="s_mut", base_protocol_signature=base_sig_6,
+                )
+            self.assertTrue(r_mut["updated"])
+            self.assertTrue(all(abs(v - 1.25) < 1e-6 for v in seen_eval_vals))
+            saved_mut = _read_team_checkpoint(str(p_mut))
+            self.assertAlmostEqual(float(saved_mut["follower"]["noop_head.bias"][0].item()), 1.25, places=6)
+
+            # P0-3 regression: NaN parameter rejected on BOTH canonical H2H creation AND league pool save!
+            f_nan = FollowerHybridActor(hidden_dim=32, num_heads=4)
+            with torch.no_grad():
+                f_nan.noop_head.bias.fill_(float("nan"))
+            with self.assertRaises(ValueError):
+                promote_canonical_via_h2h(
+                    str(Path(tmp) / "nan_canon.pt"), f_nan, leader_actor=l32, leader_kind="learned",
+                    cfg=cfg, scales=(6,), games_per_anchor=2, h2h_games_per_scale=2, device="cpu",
+                    score=1.5, eval_signature="s_nan", min_anchor_floor=0.0,
+                )
+            self.assertFalse((Path(tmp) / "nan_canon.pt").exists())
+            with self.assertRaises(ValueError):
+                save_league_pool_entry(Path(tmp) / "nan_pool", "bad_nan", f_nan, leader_actor=l32, leader_kind="learned")
+
+            # 3) P1-1 Zero ranking inversion BOTH WITH AND WITHOUT league panel + anchor_floor in eval_signature!
+            def _eval_with_rates(a_wr: float, a_sr: float, l_sr: float, *, with_panel: bool = True, floor: float = 0.70):
                 calls = {"i": 0}
 
                 def _fake_m(*args, **kwargs):
@@ -308,39 +374,50 @@ class V4LargeMapLeagueTests(unittest.TestCase):
                 with patch.object(sp_mod, "evaluate_matchup", side_effect=_fake_m):
                     return evaluate_canonical_team_score(
                         pol, cfg=cfg, scales=(6,), games_per_anchor=2, device="cpu",
-                        league_opponents=[("opp0", "hash0", pol)], league_games_per_opp=2, anchor_floor=0.70,
+                        league_opponents=[("opp0", "hash0", pol)] if with_panel else None,
+                        league_games_per_opp=2, anchor_floor=floor,
                     )
 
-            ev_a = _eval_with_rates(33.0 / 48.0, (33.0 + 7.5) / 48.0, 1.0)
-            ev_b = _eval_with_rates(34.0 / 48.0, 34.0 / 48.0, 0.0)
-            self.assertFalse(ev_a["qualified"])
-            self.assertTrue(ev_b["qualified"])
-            self.assertGreater(ev_b["score"], ev_a["score"])
-            self.assertNotEqual(ev_a["base_protocol_signature"], ev_a["eval_signature"])
+            for with_p in (True, False):
+                ev_a = _eval_with_rates(33.0 / 48.0, (33.0 + 7.5) / 48.0, 1.0, with_panel=with_p, floor=0.70)
+                ev_b = _eval_with_rates(34.0 / 48.0, 34.0 / 48.0, 0.0, with_panel=with_p, floor=0.70)
+                self.assertFalse(ev_a["qualified"])
+                self.assertTrue(ev_b["qualified"])
+                self.assertGreater(ev_b["score"], ev_a["score"])
+                self.assertNotEqual(ev_a["base_protocol_signature"], ev_a["eval_signature"])
+            ev_f65 = _eval_with_rates(34.0 / 48.0, 34.0 / 48.0, 0.5, with_panel=True, floor=0.65)
+            ev_f75 = _eval_with_rates(34.0 / 48.0, 34.0 / 48.0, 0.5, with_panel=True, floor=0.75)
+            self.assertNotEqual(ev_f65["eval_signature"], ev_f75["eval_signature"])
 
-        # 4) Role-aware PFSP pool retention + guaranteed min_exploiter_prob exposure
+        # 4) Role-aware PFSP pool retention + priority current-gen exploiter exposure + strict max_snapshots bound
         pool = PFSPOpponentPool(32, 4, max_snapshots=4, anchor_prob=0.20, seed=11, arena_half=cfg.arena_half)
         for i in range(6):
             fi = FollowerHybridActor(hidden_dim=32, num_heads=4)
             pool.add_snapshot(f"m{i}", fi, leader_actor=l32, leader_kind="learned", role="main_snapshot", generation=i, pinned=(i == 0))
-        fe = FollowerHybridActor(hidden_dim=32, num_heads=4)
-        pool.add_snapshot("exp1", fe, leader_actor=l32, leader_kind="learned", role="exploiter", generation=1, pinned=True)
+        fe1 = FollowerHybridActor(hidden_dim=32, num_heads=4)
+        fe2 = FollowerHybridActor(hidden_dim=32, num_heads=4)
+        pool.add_snapshot("exp1", fe1, leader_actor=l32, leader_kind="learned", role="exploiter", generation=1, pinned=True)
+        pool.add_snapshot("exp2", fe2, leader_actor=l32, leader_kind="learned", role="exploiter", generation=2, pinned=True)
+        # Strict max_snapshots bound holds even with pinned entries
+        self.assertLessEqual(len([e for e in pool.entries if not e.is_anchor]), 4)
         ids = {e.policy_id for e in pool.entries}
-        self.assertIn("m0", ids)    # pinned earliest main never evicted
-        self.assertIn("exp1", ids)  # pinned exploiter never evicted
+        self.assertIn("exp2", ids)
 
         rng = np.random.default_rng(99)
-        exp_draws = sum(
+        exp2_draws = sum(
             1 for _ in range(400)
-            if pool.sample_entry_readonly(pool.entries, rng, min_exploiter_prob=0.35).role == "exploiter"
+            if pool.sample_entry_readonly(
+                pool.entries, rng, min_exploiter_prob=0.35, priority_entry_id="exp2", priority_prob=0.25
+            ).policy_id == "exp2"
         )
-        self.assertGreater(exp_draws / 400.0, 0.30)
+        self.assertGreater(exp2_draws / 400.0, 0.22)
 
-    def test_stage4_end_to_end_smoke_and_scripted_init_rejected(self):
+    def test_stage4_end_to_end_smoke_consecutive_runs_and_evaluate_pool_dir_zero_rng(self):
+        from evaluate import evaluate_checkpoint_suite
         cfg = BattleConfig(max_steps=40, hidden_dim=32, num_heads=4)
         with TemporaryDirectory() as tmp:
             tp = Path(tmp)
-            # Stage 4 rejects scripted-leader init_checkpoint cleanly
+            # 1) Stage 4 rejects scripted-leader init_checkpoint cleanly
             p_scr = tp / "scr.pt"
             save_stage_checkpoint(str(p_scr), FollowerHybridActor(32, 4), leader_kind="scripted", score=0.5, eval_signature="s")
             with self.assertRaises(ValueError):
@@ -348,13 +425,14 @@ class V4LargeMapLeagueTests(unittest.TestCase):
                     stage="4", scales=(6,), num_envs=2, rollout_steps=8,
                     init_checkpoint=str(p_scr), device="cpu", cfg=cfg,
                     out_dir=str(tp / "bad_s4"), canonical_path=str(tp / "bad_c.pt"),
+                    pool_dir=str(tp / "bad_pool"),
                 )
 
-            # Full 4-stage smoke run (Stage 1->2->3->4, 1 league generation + pool_dir + H2H promotion)
+            # 2) Full 4-stage smoke run (Run 1: Stage 1->2->3->4)
             pool_dir = tp / "league_pool"
             canon_path = tp / "models" / "best_team_mappo.pt"
-            out_dir = tp / "run"
-            summary = run_training(
+            out_dir = tp / "run1"
+            summary1 = run_training(
                 stage="all",
                 scales=(6,),
                 num_envs=2,
@@ -374,6 +452,7 @@ class V4LargeMapLeagueTests(unittest.TestCase):
                 league_main_iters=2,
                 league_eval_games=2,
                 h2h_promotion_games=2,
+                promote_min_anchor_floor=0.0,
                 eval_interval=2,
                 eval_games_per_anchor=2,
                 pool_dir=str(pool_dir),
@@ -383,11 +462,89 @@ class V4LargeMapLeagueTests(unittest.TestCase):
                 canonical_path=str(canon_path),
                 cfg=cfg,
             )
-            self.assertIsNotNone(summary["stage4_league"])
-            self.assertEqual(len(summary["stage4_league"]["generations"]), 1)
+            self.assertIsNotNone(summary1["stage4_league"])
+            self.assertEqual(len(summary1["stage4_league"]["generations"]), 1)
+            self.assertIn("by_scale", summary1["stage4_league"]["generations"][0]["exploiter_blocks"])
             self.assertTrue((out_dir / "stage4_model.pt").is_file())
             self.assertTrue(canon_path.is_file())
             self.assertGreaterEqual(len(read_league_pool_entries(pool_dir)), 1)
+
+            # 3) Run 2 consecutively against the SAME persistent pool_dir (verifies zero ID/tensor-eq collision!)
+            summary2 = run_training(
+                stage="4",
+                scales=(6,),
+                num_envs=2,
+                rollout_steps=8,
+                init_checkpoint=str(out_dir / "stage4_model.pt"),
+                league_generations=1,
+                exploiter_iters=2,
+                exploiter_critic_warmup_iters=1,
+                league_main_iters=2,
+                league_eval_games=2,
+                h2h_promotion_games=2,
+                promote_min_anchor_floor=0.0,
+                eval_interval=2,
+                eval_games_per_anchor=2,
+                pool_dir=str(pool_dir),
+                seed=23,
+                device="cpu",
+                out_dir=str(tp / "run2"),
+                canonical_path=str(canon_path),
+                cfg=cfg,
+            )
+            self.assertGreaterEqual(len(summary2["stage4_league"]["loaded_initial_entries"]), 1)
+            self.assertGreater(
+                summary2["stage4_league"]["generations"][0]["generation"],
+                summary1["stage4_league"]["generations"][0]["generation"],
+            )
+
+            # 4) End-to-end evaluate_checkpoint_suite(--pool-dir) + explicit error on missing dir + ZERO CPU RNG mutation!
+            with self.assertRaises(FileNotFoundError):
+                evaluate_checkpoint_suite(
+                    str(canon_path), scales=(6,), games_per_anchor=2, ablation_scale=6, ablation_games=2,
+                    device="cpu", cfg=cfg, pool_dir=str(tp / "does_not_exist"), pool_games=2,
+                )
+            torch.manual_seed(777)
+            rng_before = torch.get_rng_state().clone()
+            ev_rep = evaluate_checkpoint_suite(
+                str(canon_path), scales=(6,), games_per_anchor=2, ablation_scale=6, ablation_games=2,
+                device="cpu", cfg=cfg, pool_dir=str(pool_dir), pool_games=2,
+            )
+            self.assertTrue(torch.equal(rng_before, torch.get_rng_state()))
+            self.assertIsNotNone(ev_rep["league_h2h"])
+            self.assertGreaterEqual(ev_rep["league_h2h"]["num_opponents"], 1)
+
+            # 5) P0-2 & P2-2 & P2-3 regressions: unmanaged filename/symlink protection, strict max_exploiters, K=4 square
+            from mas_battle.config import deterministic_vantage_fallback_points, _vantage_layout_feasible
+            cfg_k4 = BattleConfig(arena_half=5.0, vantage_radius=2.2, vantage_min_count=4, vantage_max_count=4)
+            pts_k4 = deterministic_vantage_fallback_points(4, 5.0, 2.2)
+            self.assertEqual(len(pts_k4), 4)
+            self.assertTrue(_vantage_layout_feasible(pts_k4, 5.0, 2.2))
+
+            # Curation strictly enforces max_exploiters=2 EVEN WHEN total <= 6 and does NOT backfill!
+            exp_only_pool = tp / "exp_only_pool"
+            l32 = LeaderActor(hidden_dim=32)
+            for idx in range(4):
+                fe = FollowerHybridActor(hidden_dim=32, num_heads=4)
+                save_league_pool_entry(
+                    exp_only_pool, f"e{idx}", fe, leader_actor=l32, leader_kind="learned",
+                    role="exploiter", generation=idx, elo=1000.0 + idx * 10.0,
+                )
+            c_exp = curate_league_pool(exp_only_pool, max_entries=6, max_exploiters=2)
+            self.assertEqual(len(c_exp["kept"]), 2)
+            self.assertEqual(len(read_league_pool_entries(exp_only_pool)), 2)
+
+            # Tampered manifest pointing to unmanaged.pt MUST be rejected without unlinking unmanaged.pt!
+            unmanaged = exp_only_pool / "unmanaged.pt"
+            unmanaged.write_bytes(b"foreign_weights")
+            m_path = exp_only_pool / "manifest.json"
+            m_data = json.loads(m_path.read_text(encoding="utf-8"))
+            m_data["entries"][0]["filename"] = "unmanaged.pt"
+            m_path.write_text(json.dumps(m_data), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                curate_league_pool(exp_only_pool, max_entries=1, max_exploiters=1)
+            self.assertTrue(unmanaged.is_file())
+            self.assertEqual(unmanaged.read_bytes(), b"foreign_weights")
 
 
 if __name__ == "__main__":
