@@ -604,37 +604,69 @@ def _build_frozen_eval_panel(
     return panel
 
 
+def _snapshot_opt_state_with_devices(opt: torch.optim.Optimizer) -> Tuple[dict, Dict[Tuple[int, str], str]]:
+    """Deep-copy optimizer state_dict onto CPU while recording each tensor's exact original device (e.g. CPU `step`)."""
+    raw = opt.state_dict()
+    dev_map: Dict[Tuple[int, str], str] = {}
+    cpu_state: Dict[int, dict] = {}
+    for pid, p_st in raw.get("state", {}).items():
+        if isinstance(p_st, dict):
+            c_st = {}
+            for sk, sv in p_st.items():
+                if isinstance(sv, torch.Tensor):
+                    dev_map[(pid, sk)] = str(sv.device)
+                    c_st[sk] = sv.detach().cpu().clone()
+                else:
+                    c_st[sk] = copy.deepcopy(sv)
+            cpu_state[pid] = c_st
+        else:
+            cpu_state[pid] = copy.deepcopy(p_st)
+    return {"state": cpu_state, "param_groups": copy.deepcopy(raw.get("param_groups", []))}, dev_map
+
+
+def _restore_opt_state_with_devices(opt: torch.optim.Optimizer, saved: Tuple[dict, Dict[Tuple[int, str], str]]):
+    """Restore optimizer state_dict placing every tensor back onto its exact original device."""
+    state_dict_cpu, dev_map = saved
+    opt.load_state_dict(copy.deepcopy(state_dict_cpu))
+    # Map param objects back to their numeric index in param_groups to restore original device placement (e.g. Adam CPU `step`)
+    id_to_idx: Dict[int, int] = {}
+    idx = 0
+    for pg in opt.param_groups:
+        for p in pg["params"]:
+            if id(p) not in id_to_idx:
+                id_to_idx[id(p)] = idx
+                idx += 1
+    for p, p_st in opt.state.items():
+        pid = id_to_idx.get(id(p))
+        if pid is None or not isinstance(p_st, dict):
+            continue
+        for sk, sv in p_st.items():
+            if isinstance(sv, torch.Tensor):
+                orig_dev = dev_map.get((pid, sk))
+                if orig_dev is not None and str(sv.device) != orig_dev:
+                    p_st[sk] = sv.to(torch.device(orig_dev))
+
+
 def _snapshot_full_trainer_state(trainer: TeamMAPPOTrainer) -> dict:
-    """Deep-copy actors, critic, and all three optimizers onto CPU for exact zero-leak rollback."""
+    """Deep-copy actors, critic, and all three optimizers onto CPU preserving exact tensor devices."""
     return {
         "follower_actor": {k: v.detach().cpu().clone() for k, v in trainer.follower_actor.state_dict().items()},
         "leader_actor": {k: v.detach().cpu().clone() for k, v in trainer.leader_actor.state_dict().items()},
         "value_net": {k: v.detach().cpu().clone() for k, v in trainer.value_net.state_dict().items()},
-        "follower_opt": copy.deepcopy(trainer.follower_opt.state_dict()),
-        "leader_opt": copy.deepcopy(trainer.leader_opt.state_dict()),
-        "value_opt": copy.deepcopy(trainer.value_opt.state_dict()),
+        "follower_opt": _snapshot_opt_state_with_devices(trainer.follower_opt),
+        "leader_opt": _snapshot_opt_state_with_devices(trainer.leader_opt),
+        "value_opt": _snapshot_opt_state_with_devices(trainer.value_opt),
     }
 
 
 def _restore_full_trainer_state(trainer: TeamMAPPOTrainer, snap: dict):
-    """Restore actors, critic, and all three optimizers cleanly, moving optimizer tensors to trainer.device."""
+    """Restore actors, critic, and all three optimizers cleanly with exact original tensor device placement."""
     trainer.follower_actor.load_state_dict(snap["follower_actor"], strict=True)
     trainer.leader_actor.load_state_dict(snap["leader_actor"], strict=True)
     trainer.value_net.load_state_dict(snap["value_net"], strict=True)
-
-    def _move_opt_state(opt):
-        for st in opt.state.values():
-            if isinstance(st, dict):
-                for sk, sv in st.items():
-                    if isinstance(sv, torch.Tensor):
-                        st[sk] = sv.to(trainer.device)
-
-    trainer.follower_opt.load_state_dict(copy.deepcopy(snap["follower_opt"]))
-    trainer.leader_opt.load_state_dict(copy.deepcopy(snap["leader_opt"]))
-    trainer.value_opt.load_state_dict(copy.deepcopy(snap["value_opt"]))
-    _move_opt_state(trainer.follower_opt)
-    _move_opt_state(trainer.leader_opt)
-    _move_opt_state(trainer.value_opt)
+    _restore_opt_state_with_devices(trainer.follower_opt, snap["follower_opt"])
+    _restore_opt_state_with_devices(trainer.leader_opt, snap["leader_opt"])
+    _restore_opt_state_with_devices(trainer.value_opt, snap["value_opt"])
 
 
 def run_training(
@@ -1615,7 +1647,11 @@ def run_training(
                     "anchor_blocks": 0,
                     "main_steps": 0,
                     "anchor_steps": 0,
+                    "main_episodes": 0,
+                    "anchor_episodes": 0,
                     "episodes": 0,
+                    "main_truncated_tail_steps": 0,
+                    "anchor_truncated_tail_steps": 0,
                     "truncated_tail_steps": 0,
                 }
                 for n in scale_list
@@ -1627,10 +1663,16 @@ def run_training(
                 eb = exp_bound[n_cur]
                 if eb is None or eb[2] >= rollouts_per_opp_block:
                     if eb is not None:
-                        st_cur["truncated_tail_steps"] += int(envs[n_cur].step_count.sum().item())
+                        tail_delta = int(envs[n_cur].step_count.sum().item())
+                        st_cur["truncated_tail_steps"] += tail_delta
+                        if eb[3]:
+                            st_cur["main_truncated_tail_steps"] += tail_delta
+                        else:
+                            st_cur["anchor_truncated_tail_steps"] += tail_delta
                     exp_block_idx[n_cur] += 1
-                    # Per-scale 5-block (4 Main : 1 Anchor = 80/20 over each full 5-block cycle)
-                    is_main_block = ((exp_block_idx[n_cur] % 5) < 4)
+                    # Per-scale 5-block 80/20 cycle: blocks 0,1,3,4=Main, block 2=Anchor
+                    # (guarantees exact 4:1 over full 5-block cycles AND non-zero Anchor exposure on default 20-iter runs!)
+                    is_main_block = ((exp_block_idx[n_cur] % 5) != 2)
                     if is_main_block:
                         opp_tag, opp_pol = "main_ref", main_ref_pol
                         st_cur["main_blocks"] += 1
@@ -1651,20 +1693,29 @@ def run_training(
                     scripted_leader=scripted_leader, seed=seed * 9000 + gen_num * 500 + e_i, reset_env=e_reset,
                 )
                 step_count_delta = int(rollout_steps * num_envs)
+                ep_delta = int(e_rstats["episodes"])
+                st_cur["episodes"] += ep_delta
                 if is_main_block:
                     st_cur["main_steps"] += step_count_delta
+                    st_cur["main_episodes"] += ep_delta
                 else:
                     st_cur["anchor_steps"] += step_count_delta
-                st_cur["episodes"] += int(e_rstats["episodes"])
+                    st_cur["anchor_episodes"] += ep_delta
                 if ((exp_block_idx[n_cur] + (e_used - 1)) % 2 == 0):
                     exp_trainer.update_leader(e_batch)
                 else:
                     exp_trainer.update_follower(e_batch)
 
-            # Settle unfinished prefix steps at end of Phase 4A across all scales
+            # Settle unfinished prefix steps at end of Phase 4A across all scales (attributed to Main vs Anchor)
             for n_end in scale_list:
-                if exp_bound[n_end] is not None:
-                    exp_scale_stats[str(n_end)]["truncated_tail_steps"] += int(envs[n_end].step_count.sum().item())
+                eb_end = exp_bound[n_end]
+                if eb_end is not None:
+                    tail_end = int(envs[n_end].step_count.sum().item())
+                    exp_scale_stats[str(n_end)]["truncated_tail_steps"] += tail_end
+                    if eb_end[3]:
+                        exp_scale_stats[str(n_end)]["main_truncated_tail_steps"] += tail_end
+                    else:
+                        exp_scale_stats[str(n_end)]["anchor_truncated_tail_steps"] += tail_end
 
             exp_main_blocks = sum(v["main_blocks"] for v in exp_scale_stats.values())
             exp_anchor_blocks = sum(v["anchor_blocks"] for v in exp_scale_stats.values())
@@ -1910,10 +1961,10 @@ def run_training(
                 )
                 current_main_id = new_main_id
 
-            # Keep in-memory pool bounded & synced with curation quotas (unpins old generations cleanly!)
+            # Keep in-memory pool bounded & synced with exact disk curation quotas (unpins old generations cleanly!)
             keep_mem_ids = tuple(x for x in (current_main_id, exp_entry_id if exp_admitted else "") if x)
             pool.curate_in_memory(
-                max_entries=max(int(pool_max_entries), 6),
+                max_entries=int(pool_max_entries),
                 max_exploiters=int(pool_max_exploiters),
                 keep_ids=keep_mem_ids,
             )
@@ -2028,6 +2079,8 @@ def run_training(
                 eval_signature=str(ev_best["eval_signature"]),
                 base_protocol_signature=str(ev_best.get("base_protocol_signature", base_sig)),
                 metrics=canon_metrics,
+                anchor_win_rate=float(ev_best["anchor_win_rate"]),
+                min_anchor_floor=float(promote_min_anchor_floor),
                 allow_schema_upgrade=bool(allow_schema_upgrade),
             )
         print(f"Canonical checkpoint result: {canon_res}", flush=True)

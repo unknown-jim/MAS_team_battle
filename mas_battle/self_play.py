@@ -329,14 +329,14 @@ class PFSPOpponentPool:
             from .mappo import _weights_digest_sha256
             sha_str = _weights_digest_sha256(f_state, l_state, leader_kind)
 
-        # 1) Deduplicate identical weights by SHA256
+        # 1) Deduplicate identical (sha256, role) so distinct roles (e.g. main_snapshot vs exploiter)
+        #    NEVER clobber each other's role or break priority_entry_id lookup when weights happen to match.
         for existing in self.entries:
-            if (not existing.is_anchor) and existing.sha256 == sha_str:
+            if (not existing.is_anchor) and existing.sha256 == sha_str and existing.role == str(role):
                 existing.elo = float(initial_elo)
-                existing.role = str(role)
                 existing.generation = max(int(existing.generation), int(generation))
                 existing.pinned = existing.pinned or bool(pinned)
-                return
+                return existing.policy_id
 
         entry = PFSPPoolEntry(
             policy_id=policy_id,
@@ -367,6 +367,7 @@ class PFSPOpponentPool:
 
         # 3) Strictly enforce max_snapshots cap (unpinned first, then oldest pinned non-anchor if still over cap)
         self._enforce_capacity()
+        return entry.policy_id
 
     def _enforce_capacity(self):
         non_anchors = [e for e in self.entries if not e.is_anchor]
@@ -754,14 +755,21 @@ SCORE_FORMULA_VERSION = "v4_disjoint_dual_axis_v2"
 
 
 def _policy_weight_digest_short(policy: JointTeamPolicy) -> str:
-    """Compute a deterministic 16-hex weight identity for a JointTeamPolicy (never relies solely on mutable policy_id)."""
+    """Compute a deterministic 16-hex identity over BOTH actors / scripted styles (never solely mutable policy_id)."""
     if policy.follower_kind == "learned" and policy.follower_actor is not None:
         from .mappo import _weights_digest_sha256
         f_st = policy.follower_actor.state_dict()
         l_st = policy.leader_actor.state_dict() if (policy.leader_kind == "learned" and policy.leader_actor is not None) else None
-        return _weights_digest_sha256(f_st, l_st, policy.leader_kind)[:16]
+        base_hex = _weights_digest_sha256(f_st, l_st, policy.leader_kind)
+        if policy.leader_kind == "scripted":
+            s_style = policy.scripted_leader.style if policy.scripted_leader is not None else "none"
+            s_ah = repr(float(policy.scripted_leader.arena_half)) if policy.scripted_leader is not None else "none"
+            return hashlib.sha256(f"{base_hex}:sl={s_style}:ah={s_ah}".encode("utf-8")).hexdigest()[:16]
+        return base_hex[:16]
+    s_l_style = policy.scripted_leader.style if policy.scripted_leader is not None else "none"
+    s_f_style = policy.scripted_follower.style if policy.scripted_follower is not None else "none"
     return hashlib.sha256(
-        f"scripted:{policy.leader_kind}:{policy.follower_kind}:{policy.policy_id}".encode("utf-8")
+        f"scripted:{policy.leader_kind}:{s_l_style}:{policy.follower_kind}:{s_f_style}:{policy.policy_id}".encode("utf-8")
     ).hexdigest()[:16]
 
 
@@ -775,10 +783,12 @@ def compute_canonical_eval_signature(
     league_games_per_opp: int = 8,
     anchor_floor: float = 0.70,
 ) -> str:
+    if isinstance(anchor_floor, (bool, np.bool_)) or not isinstance(anchor_floor, (int, float, np.number)) or not math.isfinite(float(anchor_floor)) or not (0.0 <= float(anchor_floor) <= 1.0):
+        raise ValueError(f"anchor_floor must be finite in [0, 1], got {anchor_floor!r}")
     base_sig = compute_base_protocol_signature(cfg, scales=scales, games_per_anchor=games_per_anchor, seed=seed)
     meta_payload = {
         "formula": SCORE_FORMULA_VERSION,
-        "anchor_floor": f"{float(anchor_floor):.6f}",
+        "anchor_floor": repr(float(anchor_floor)),
         "panel": [str(x) for x in league_panel_ids] if league_panel_ids else [],
         "league_games_per_opp": int(league_games_per_opp) if league_panel_ids else 0,
     }
@@ -809,6 +819,12 @@ def evaluate_canonical_team_score(
     A model failing `anchor_win_rate >= anchor_floor` can NEVER outrank a qualified model regardless
     of draw-heavy score_rate or HP margin.
     """
+    if not scales or any(isinstance(s, (bool, np.bool_)) or not isinstance(s, (int, np.integer)) or int(s) < 1 for s in scales):
+        raise ValueError(f"scales must be a non-empty sequence of positive integers, got {scales!r}")
+    if isinstance(games_per_anchor, (bool, np.bool_)) or int(games_per_anchor) < 2 or (int(games_per_anchor) % 2 != 0):
+        raise ValueError(f"games_per_anchor must be an even integer >= 2, got {games_per_anchor!r}")
+    if isinstance(anchor_floor, (bool, np.bool_)) or not isinstance(anchor_floor, (int, float, np.number)) or not math.isfinite(float(anchor_floor)) or not (0.0 <= float(anchor_floor) <= 1.0):
+        raise ValueError(f"anchor_floor must be finite in [0, 1], got {anchor_floor!r}")
     c = cfg if cfg is not None else BattleConfig()
     anchors = ("balanced", "aggressive", "defensive")
     score_rates = []

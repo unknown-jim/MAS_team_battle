@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import copy
 from contextlib import contextmanager
+import errno
 import hashlib
 import io
 import math
@@ -68,16 +69,20 @@ _OOM_TYPES = tuple(
 )
 
 
+_UNSUPPORTED_DIR_FSYNC_ERRNOS = frozenset(
+    e for e in (errno.EINVAL, errno.EBADF, errno.EROFS, errno.ENOSYS, getattr(errno, "EOPNOTSUPP", errno.EINVAL))
+)
+
+
 def _fsync_dir(dir_path: str):
-    """Best-effort fsync of parent directory entry after atomic rename/unlink."""
+    """Fsync parent directory entry after atomic rename/unlink; propagate real I/O errors like EIO."""
+    dir_fd = os.open(dir_path or ".", os.O_RDONLY)
     try:
-        dir_fd = os.open(dir_path or ".", os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
+        try:
+            os.fsync(dir_fd)
+        except OSError as exc:
+            if exc.errno not in _UNSUPPORTED_DIR_FSYNC_ERRNOS:
+                raise
     finally:
         os.close(dir_fd)
 
@@ -392,6 +397,15 @@ def _read_team_checkpoint(path_or_buf, *, map_location="cpu") -> dict:
     return ckpt
 
 
+def _valid_rate_01(val: object) -> bool:
+    return (
+        not isinstance(val, (bool, np.bool_))
+        and isinstance(val, (int, float, np.number))
+        and math.isfinite(float(val))
+        and 0.0 <= float(val) <= 1.0
+    )
+
+
 def save_canonical_team_checkpoint(
     path: str,
     follower_actor: FollowerHybridActor,
@@ -403,6 +417,8 @@ def save_canonical_team_checkpoint(
     eval_signature: str,
     base_protocol_signature: str = "",
     metrics: Optional[dict] = None,
+    anchor_win_rate: Optional[float] = None,
+    min_anchor_floor: Optional[float] = None,
     allow_eval_signature_replace: bool = False,
     allow_schema_upgrade: bool = False,
 ) -> dict:
@@ -435,6 +451,31 @@ def save_canonical_team_checkpoint(
     score_val = float(score)
     cur_sig = "" if eval_signature is None else str(eval_signature)
     path_str = str(path)
+
+    # Strictly validate candidate weights in-memory (finite params + zero-RNG two-actor load) BEFORE qualification/lock!
+    _validate_actor_state_dicts_zero_rng(
+        f_state_cpu,
+        l_state_cpu,
+        hidden_dim=int(follower_actor.hidden_dim),
+        num_heads=int(follower_actor.num_heads),
+        leader_kind=leader_kind,
+    )
+
+    # Unified qualification gate when min_anchor_floor is specified (rejects NaN / out-of-range / below-floor with ZERO writes!)
+    if min_anchor_floor is not None:
+        if not _valid_rate_01(min_anchor_floor):
+            raise ValueError(f"min_anchor_floor must be finite in [0, 1], got {min_anchor_floor!r}")
+        if not (_valid_rate_01(anchor_win_rate) and float(anchor_win_rate) >= float(min_anchor_floor)):
+            return {
+                "updated": False,
+                "reason": "anchor_floor_failed",
+                "path": path_str,
+                "new_score": score_val,
+                "previous_score": None,
+                "cand_anchor_win_rate": None if anchor_win_rate is None else float(anchor_win_rate),
+                "min_anchor_floor": float(min_anchor_floor),
+            }
+
     expected_schema = _checkpoint_schema(follower_actor, leader_kind)
     clean_metrics = {}
     if isinstance(metrics, dict):
@@ -453,14 +494,6 @@ def save_canonical_team_checkpoint(
         "base_protocol_signature": str(base_protocol_signature),
         "canonical_metrics": clean_metrics,
     }
-    # Strictly validate candidate weights in-memory (finite params + zero-RNG two-actor load) BEFORE acquiring lock!
-    _validate_actor_state_dicts_zero_rng(
-        f_state_cpu,
-        l_state_cpu,
-        hidden_dim=int(follower_actor.hidden_dim),
-        num_heads=int(follower_actor.num_heads),
-        leader_kind=leader_kind,
-    )
     previous_score = None
     reason = "created"
 
@@ -755,8 +788,16 @@ def promote_canonical_via_h2h(
         raise ValueError("Invalid follower_actor dimensions")
     if leader_kind == "learned" and int(leader_actor.hidden_dim) != int(follower_actor.hidden_dim):
         raise ValueError("leader_actor.hidden_dim must match follower_actor.hidden_dim")
+    if not scales or any(isinstance(s, (bool, np.bool_)) or not isinstance(s, (int, np.integer)) or int(s) < 1 for s in scales):
+        raise ValueError(f"scales must be a non-empty sequence of positive integers, got {scales!r}")
+    if isinstance(games_per_anchor, (bool, np.bool_)) or int(games_per_anchor) < 2 or (int(games_per_anchor) % 2 != 0):
+        raise ValueError(f"games_per_anchor must be an even integer >= 2, got {games_per_anchor!r}")
     if h2h_games_per_scale < 2 or (h2h_games_per_scale % 2 != 0):
         raise ValueError(f"h2h_games_per_scale must be an even integer >= 2, got {h2h_games_per_scale}")
+    if not _valid_rate_01(min_anchor_floor):
+        raise ValueError(f"min_anchor_floor must be finite in [0, 1], got {min_anchor_floor!r}")
+    if isinstance(max_anchor_drop, (bool, np.bool_)) or not isinstance(max_anchor_drop, (int, float, np.number)) or not math.isfinite(float(max_anchor_drop)) or float(max_anchor_drop) < 0.0:
+        raise ValueError(f"max_anchor_drop must be finite and >= 0, got {max_anchor_drop!r}")
     if isinstance(score, (bool, np.bool_)) or not isinstance(score, (int, float, np.number)) or not math.isfinite(float(score)):
         raise ValueError(f"score must be finite, got {score!r}")
 
@@ -832,7 +873,7 @@ def promote_canonical_via_h2h(
         anchor_floor=float(min_anchor_floor),
     )
     cand_awr = float(cand_anchor_ev["anchor_win_rate"])
-    if cand_awr < float(min_anchor_floor):
+    if not (_valid_rate_01(cand_awr) and cand_awr >= float(min_anchor_floor)):
         return {
             "updated": False,
             "reason": "anchor_floor_failed",
@@ -969,10 +1010,20 @@ def promote_canonical_via_h2h(
         mean_h2h_wr = float(np.mean(h2h_wrs))
         mean_h2h_margin = float(np.mean(h2h_margins))
 
-        # Strict AND non-forgetting qualification
-        anchor_ok = (cand_awr >= float(min_anchor_floor)) and (cand_awr >= inc_awr - float(max_anchor_drop))
-        h2h_beats = (mean_h2h_sr > 0.50) or (
-            abs(mean_h2h_sr - 0.50) <= 1e-9 and mean_h2h_margin > 0.05 and cand_awr >= inc_awr
+        # Strict AND non-forgetting qualification (positive finite checks so NaN can NEVER pass!)
+        anchor_ok = (
+            _valid_rate_01(cand_awr)
+            and _valid_rate_01(inc_awr)
+            and (cand_awr >= float(min_anchor_floor))
+            and (cand_awr >= inc_awr - float(max_anchor_drop))
+        )
+        h2h_beats = (
+            _valid_rate_01(mean_h2h_sr)
+            and math.isfinite(mean_h2h_margin)
+            and (
+                (mean_h2h_sr > 0.50)
+                or (abs(mean_h2h_sr - 0.50) <= 1e-9 and mean_h2h_margin > 0.05 and cand_awr >= inc_awr)
+            )
         )
         if not anchor_ok:
             return {

@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -184,6 +185,8 @@ def _validate_manifest_structure(manifest: object, pool_path: Path) -> List[dict
 
 def _read_manifest_unlocked(pool_path: Path) -> dict:
     m_path = pool_path / "manifest.json"
+    if m_path.is_symlink():
+        raise ValueError(f"Refusing symlinked league manifest at {m_path}")
     if not m_path.exists():
         return {
             "manifest_version": MANIFEST_VERSION,
@@ -191,11 +194,70 @@ def _read_manifest_unlocked(pool_path: Path) -> dict:
             "obs_layout": str(OBS_LAYOUT),
             "entries": [],
         }
-    if m_path.is_symlink():
-        raise ValueError(f"Refusing symlinked league manifest at {m_path}")
     raw = json.loads(m_path.read_text(encoding="utf-8"))
     _validate_manifest_structure(raw, pool_path)
     return raw
+
+
+def _verify_existing_pool_entries_locked(pool_path: Path) -> List[Tuple[dict, dict]]:
+    """Verify manifest structure AND every referenced snapshot's bytes/SHA256/actors/metadata under lock."""
+    manifest = _read_manifest_unlocked(pool_path)
+    entries = _validate_manifest_structure(manifest, pool_path)
+    staged: List[Tuple[dict, dict]] = []
+    for rec in entries:
+        eid = rec["entry_id"]
+        fn = rec["filename"]
+        expected_sha = rec["sha256"]
+        f_path = pool_path / fn
+        if f_path.is_symlink():
+            raise ValueError(f"Refusing symlinked checkpoint referenced by league manifest: {f_path}")
+        if not f_path.is_file():
+            raise ValueError(f"Missing checkpoint file referenced by league manifest: {f_path}")
+        raw_bytes = _read_file_bytes_exact(str(f_path))
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"SHA256 mismatch for league checkpoint {f_path}: expected {expected_sha}, got {actual_sha}"
+            )
+        ckpt = _validate_checkpoint_payload_bytes(raw_bytes)
+        if ckpt.get("leader_kind") != rec.get("leader_kind"):
+            raise ValueError(f"League entry {eid!r} leader_kind mismatch between manifest and payload")
+        if ckpt.get("leader_style") != rec.get("leader_style"):
+            raise ValueError(f"League entry {eid!r} leader_style mismatch between manifest and payload")
+        if ckpt.get("hidden_dim") != rec.get("hidden_dim") or ckpt.get("num_heads") != rec.get("num_heads"):
+            raise ValueError(f"League entry {eid!r} architecture dims mismatch between manifest and payload")
+        if ckpt.get("league_role") != rec.get("role"):
+            raise ValueError(
+                f"League entry {eid!r} role mismatch: manifest={rec.get('role')!r} vs payload={ckpt.get('league_role')!r}"
+            )
+        if ckpt.get("league_generation") != rec.get("generation"):
+            raise ValueError(
+                f"League entry {eid!r} generation mismatch: manifest={rec.get('generation')!r} vs payload={ckpt.get('league_generation')!r}"
+            )
+        if "league_entry_id" in ckpt and ckpt.get("league_entry_id") != eid:
+            raise ValueError(
+                f"League entry_id mismatch: manifest={eid!r} vs payload={ckpt.get('league_entry_id')!r}"
+            )
+        if str(ckpt.get("eval_signature", "")) != str(rec.get("eval_signature", "")):
+            raise ValueError(f"League entry {eid!r} eval_signature mismatch between manifest and payload")
+        if str(ckpt.get("base_protocol_signature", "")) != str(rec.get("base_protocol_signature", "")):
+            raise ValueError(f"League entry {eid!r} base_protocol_signature mismatch between manifest and payload")
+        rec_sc = rec.get("canonical_score")
+        ckpt_sc = ckpt.get("canonical_score")
+        if (
+            isinstance(rec_sc, bool)
+            or not isinstance(rec_sc, (int, float))
+            or not math.isfinite(float(rec_sc))
+            or isinstance(ckpt_sc, bool)
+            or not isinstance(ckpt_sc, (int, float))
+            or not math.isfinite(float(ckpt_sc))
+            or abs(float(rec_sc) - float(ckpt_sc)) > 1e-12
+        ):
+            raise ValueError(
+                f"League entry {eid!r} canonical_score mismatch: manifest={rec_sc!r} vs payload={ckpt_sc!r}"
+            )
+        staged.append((dict(rec), ckpt))
+    return staged
 
 
 def _safe_unlink_managed_record(pool_path: Path, rec: dict):
@@ -309,9 +371,9 @@ def save_league_pool_entry(
     }
 
     with _canonical_file_lock(lock_target):
-        # Strictly validate existing manifest FIRST (never touch disk if manifest is corrupt/unmanaged!)
-        manifest = _read_manifest_unlocked(pool_path)
-        prev_entries = _validate_manifest_structure(manifest, pool_path)
+        # Strictly verify existing manifest AND every existing referenced snapshot BEFORE any write or unlink!
+        prev_pairs = _verify_existing_pool_entries_locked(pool_path)
+        prev_entries = [rec for rec, _ in prev_pairs]
 
         # 1) Write immutable content-addressed file FIRST; refuse symlinks and 12-hex collisions!
         ckpt_file = pool_path / filename
@@ -355,61 +417,20 @@ def save_league_pool_entry(
 def read_league_pool_entries(pool_dir: str | Path) -> List[Tuple[dict, dict]]:
     """Atomically read and strictly validate all entries + checkpoints from `pool_dir` under lock.
 
-    Verifies manifest_version, managed filename binding, non-symlink files, exact SHA256,
-    strict zero-RNG two-actor finite loadability, and record-vs-payload metadata parity.
-    If `pool_dir` or `manifest.json` does not exist, returns an empty list.
+    Verifies manifest_version, managed filename binding, non-symlink files (including dangling manifest symlink),
+    exact SHA256, strict zero-RNG two-actor finite loadability, and record-vs-payload metadata parity.
+    If `pool_dir` or `manifest.json` does not exist (and is not a symlink), returns an empty list.
     """
     pool_path = Path(pool_dir)
-    if not pool_path.exists() or not (pool_path / "manifest.json").exists():
+    m_path = pool_path / "manifest.json"
+    if m_path.is_symlink():
+        raise ValueError(f"Refusing symlinked league manifest at {m_path}")
+    if not pool_path.exists() or not m_path.exists():
         return []
 
     lock_target = str(pool_path / ".league_pool")
-    staged: List[Tuple[dict, dict]] = []
     with _canonical_file_lock(lock_target):
-        manifest = _read_manifest_unlocked(pool_path)
-        entries = _validate_manifest_structure(manifest, pool_path)
-        for rec in entries:
-            eid = rec["entry_id"]
-            fn = rec["filename"]
-            expected_sha = rec["sha256"]
-            f_path = pool_path / fn
-            if f_path.is_symlink():
-                raise ValueError(f"Refusing symlinked checkpoint referenced by league manifest: {f_path}")
-            if not f_path.is_file():
-                raise ValueError(f"Missing checkpoint file referenced by league manifest: {f_path}")
-            raw_bytes = _read_file_bytes_exact(str(f_path))
-            actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-            if actual_sha != expected_sha:
-                raise ValueError(
-                    f"SHA256 mismatch for league checkpoint {f_path}: expected {expected_sha}, got {actual_sha}"
-                )
-            ckpt = _validate_checkpoint_payload_bytes(raw_bytes)
-            # Verify manifest metadata matches payload metadata strictly
-            if ckpt.get("leader_kind") != rec.get("leader_kind"):
-                raise ValueError(f"League entry {eid!r} leader_kind mismatch between manifest and payload")
-            if ckpt.get("leader_style") != rec.get("leader_style"):
-                raise ValueError(f"League entry {eid!r} leader_style mismatch between manifest and payload")
-            if ckpt.get("hidden_dim") != rec.get("hidden_dim") or ckpt.get("num_heads") != rec.get("num_heads"):
-                raise ValueError(f"League entry {eid!r} architecture dims mismatch between manifest and payload")
-            if ckpt.get("league_role") != rec.get("role"):
-                raise ValueError(
-                    f"League entry {eid!r} role mismatch: manifest={rec.get('role')!r} vs payload={ckpt.get('league_role')!r}"
-                )
-            if ckpt.get("league_generation") != rec.get("generation"):
-                raise ValueError(
-                    f"League entry {eid!r} generation mismatch: manifest={rec.get('generation')!r} vs payload={ckpt.get('league_generation')!r}"
-                )
-            if "league_entry_id" in ckpt and ckpt.get("league_entry_id") != eid:
-                raise ValueError(
-                    f"League entry_id mismatch: manifest={eid!r} vs payload={ckpt.get('league_entry_id')!r}"
-                )
-            if str(ckpt.get("eval_signature", "")) != str(rec.get("eval_signature", "")):
-                raise ValueError(f"League entry {eid!r} eval_signature mismatch between manifest and payload")
-            if str(ckpt.get("base_protocol_signature", "")) != str(rec.get("base_protocol_signature", "")):
-                raise ValueError(f"League entry {eid!r} base_protocol_signature mismatch between manifest and payload")
-            staged.append((dict(rec), ckpt))
-
-    return staged
+        return _verify_existing_pool_entries_locked(pool_path)
 
 
 def load_league_pool_into_pfsp(
@@ -498,13 +519,17 @@ def curate_league_pool(
         raise ValueError(f"Invalid curation caps: max_entries={max_entries}, max_exploiters={max_exploiters}")
 
     pool_path = Path(pool_dir)
-    if not pool_path.exists() or not (pool_path / "manifest.json").exists():
+    m_path = pool_path / "manifest.json"
+    if m_path.is_symlink():
+        raise ValueError(f"Refusing symlinked league manifest at {m_path}")
+    if not pool_path.exists() or not m_path.exists():
         return {"kept": [], "removed": []}
 
     lock_target = str(pool_path / ".league_pool")
     with _canonical_file_lock(lock_target):
-        manifest = _read_manifest_unlocked(pool_path)
-        entries = _validate_manifest_structure(manifest, pool_path)
+        # Verify ALL existing snapshots are intact BEFORE pruning (corrupt pool must NEVER delete healthy entries!)
+        verified_pairs = _verify_existing_pool_entries_locked(pool_path)
+        entries = [rec for rec, _ in verified_pairs]
 
         exploiters = [e for e in entries if e["role"] == "exploiter"]
         mains = [e for e in entries if e["role"] != "exploiter"]

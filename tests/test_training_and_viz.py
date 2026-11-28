@@ -34,6 +34,7 @@ class TrainingAndVisualizationTests(unittest.TestCase):
                 stage3_critic_warmup_iters=1,
                 eval_interval=2,
                 eval_games_per_anchor=2,
+                promote_min_anchor_floor=0.0,
                 seed=19,
                 device="cpu",
                 out_dir=str(out_dir),

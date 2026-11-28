@@ -546,6 +546,109 @@ class V4LargeMapLeagueTests(unittest.TestCase):
             self.assertTrue(unmanaged.is_file())
             self.assertEqual(unmanaged.read_bytes(), b"foreign_weights")
 
+    def test_r2_audit_regressions_corrupt_pool_zero_delete_nan_gate_sig_parity_roles_and_fsync_eio(self):
+        import errno
+        from mas_battle import mappo as m_mod, self_play as sp_mod
+        from mas_battle.self_play import compute_canonical_eval_signature, _policy_weight_digest_short
+        from mas_battle.scripted import ScriptedLeaderPolicy
+
+        cfg = BattleConfig(max_steps=40, hidden_dim=32, num_heads=4)
+        f0 = FollowerHybridActor(hidden_dim=32, num_heads=4)
+        f1 = FollowerHybridActor(hidden_dim=32, num_heads=4)
+        with torch.no_grad():
+            f1.noop_head.bias.add_(1.0)
+        l0 = LeaderActor(hidden_dim=32)
+
+        with TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            # 1) P0-2: Corrupt newer m1 -> curate(max_entries=1) MUST fail WITHOUT deleting healthy m0!
+            p_dir = tp / "corrupt_curate"
+            r0 = save_league_pool_entry(p_dir, "m0", f0, leader_actor=l0, leader_kind="learned", role="main_snapshot", generation=0, score=1.0)
+            r1 = save_league_pool_entry(p_dir, "m1", f1, leader_actor=l0, leader_kind="learned", role="main_snapshot", generation=1, score=1.5)
+            m_before = (p_dir / "manifest.json").read_bytes()
+            # Corrupt m1 bytes on disk
+            (p_dir / r1["filename"]).write_bytes(b"corrupted_m1_bytes")
+            with self.assertRaises(ValueError):
+                curate_league_pool(p_dir, max_entries=1, max_exploiters=0)
+            self.assertEqual((p_dir / "manifest.json").read_bytes(), m_before)
+            self.assertTrue((p_dir / r0["filename"]).is_file())
+
+            # Dangling manifest.json symlink MUST be rejected (not treated as empty pool)
+            d_dir = tp / "dangling_sym"
+            d_dir.mkdir()
+            (d_dir / "manifest.json").symlink_to(tp / "nonexistent_manifest.json")
+            with self.assertRaises(ValueError):
+                read_league_pool_entries(d_dir)
+            with self.assertRaises(ValueError):
+                curate_league_pool(d_dir, max_entries=2, max_exploiters=1)
+
+            # P1-4: Tampering manifest canonical_score=999 MUST be rejected by read_league_pool_entries
+            p_sc = tp / "score_parity"
+            save_league_pool_entry(p_sc, "m0", f0, leader_actor=l0, leader_kind="learned", role="main_snapshot", generation=0, score=1.0)
+            mp = p_sc / "manifest.json"
+            md = json.loads(mp.read_text(encoding="utf-8"))
+            md["entries"][0]["canonical_score"] = 999.0
+            mp.write_text(json.dumps(md), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                read_league_pool_entries(p_sc)
+
+            # 2) P0-3: Empty scales, NaN floor, injected NaN anchor WR, and Stage 1-3 floor=0.75 reject with ZERO writes!
+            p_nan_out = tp / "should_not_exist.pt"
+            with self.assertRaises(ValueError):
+                promote_canonical_via_h2h(
+                    str(p_nan_out), f0, leader_actor=l0, leader_kind="learned", cfg=cfg,
+                    scales=(), games_per_anchor=2, h2h_games_per_scale=2, device="cpu",
+                    score=1.5, eval_signature="s",
+                )
+            with self.assertRaises(ValueError):
+                promote_canonical_via_h2h(
+                    str(p_nan_out), f0, leader_actor=l0, leader_kind="learned", cfg=cfg,
+                    scales=(6,), games_per_anchor=2, h2h_games_per_scale=2, device="cpu",
+                    score=1.5, eval_signature="s", min_anchor_floor=float("nan"),
+                )
+            with patch.object(
+                sp_mod, "evaluate_canonical_team_score",
+                return_value={"anchor_win_rate": float("nan"), "score": 1.5, "qualified": False},
+            ):
+                r_nan_wr = promote_canonical_via_h2h(
+                    str(p_nan_out), f0, leader_actor=l0, leader_kind="learned", cfg=cfg,
+                    scales=(6,), games_per_anchor=2, h2h_games_per_scale=2, device="cpu",
+                    score=1.5, eval_signature="s", min_anchor_floor=0.75,
+                )
+            self.assertFalse(r_nan_wr["updated"])
+            self.assertEqual(r_nan_wr["reason"], "anchor_floor_failed")
+            self.assertFalse(p_nan_out.exists())
+
+            r_s13_fail = save_canonical_team_checkpoint(
+                str(p_nan_out), f0, leader_actor=l0, leader_kind="learned",
+                score=0.2, eval_signature="s", anchor_win_rate=0.0, min_anchor_floor=0.75,
+            )
+            self.assertFalse(r_s13_fail["updated"])
+            self.assertEqual(r_s13_fail["reason"], "anchor_floor_failed")
+            self.assertFalse(p_nan_out.exists())
+
+            # 3) P1-4: Exact anchor_floor precision & distinct scripted-leader style panel tokens
+            sig_a = compute_canonical_eval_signature(cfg, scales=(6,), games_per_anchor=2, seed=2000, anchor_floor=0.5)
+            sig_b = compute_canonical_eval_signature(cfg, scales=(6,), games_per_anchor=2, seed=2000, anchor_floor=0.5000001)
+            self.assertNotEqual(sig_a, sig_b)
+            pol_agg = JointTeamPolicy("same_id", "scripted", "learned", follower_actor=f0, scripted_leader=ScriptedLeaderPolicy("aggressive"))
+            pol_def = JointTeamPolicy("same_id", "scripted", "learned", follower_actor=f0, scripted_leader=ScriptedLeaderPolicy("defensive"))
+            self.assertNotEqual(_policy_weight_digest_short(pol_agg), _policy_weight_digest_short(pol_def))
+
+            # 4) P1-7: Identical weights with different roles preserve both IDs & roles for priority lookup
+            pool = PFSPOpponentPool(32, 4, max_snapshots=6, arena_half=cfg.arena_half)
+            pool.add_snapshot("gen0_main", f0, leader_actor=l0, leader_kind="learned", role="main_snapshot", generation=0, pinned=True)
+            pool.add_snapshot("gen1_exploiter", f0, leader_actor=l0, leader_kind="learned", role="exploiter", generation=1, pinned=True)
+            id_role = {(e.policy_id, e.role) for e in pool.entries if not e.is_anchor}
+            self.assertIn(("gen0_main", "main_snapshot"), id_role)
+            self.assertIn(("gen1_exploiter", "exploiter"), id_role)
+
+            # 5) P2-5: _fsync_dir propagates real EIO error
+            with patch.object(m_mod.os, "fsync", side_effect=OSError(errno.EIO, "I/O error")):
+                with self.assertRaises(OSError) as ctx_eio:
+                    m_mod._fsync_dir(str(tp))
+                self.assertEqual(ctx_eio.exception.errno, errno.EIO)
+
 
 if __name__ == "__main__":
     unittest.main()
