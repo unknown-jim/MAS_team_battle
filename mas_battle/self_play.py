@@ -12,7 +12,16 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 
-from .config import BattleConfig, DEFAULT_DEVICE, OBS_LAYOUT, OBS_VERSION
+from .config import (
+    BattleConfig,
+    DEFAULT_DEVICE,
+    K_CTX_ALLIES,
+    K_CTX_ENEMIES,
+    K_SKILL_CANDS,
+    MAX_VANTAGE_POINTS,
+    OBS_LAYOUT,
+    OBS_VERSION,
+)
 from .env import BatchedTeamBattleEnv
 from .mappo import _module_weights_loadable, _read_team_checkpoint, _valid_arch_dims, _validate_actor_buffers
 from .networks import FollowerHybridActor, LeaderActor
@@ -219,6 +228,26 @@ class PFSPOpponentPool:
                 )
             )
 
+    def _expected_snapshot_schema(self, leader_kind: str) -> dict:
+        return {
+            "algorithm": "TEAM_MAPPO",
+            "obs_version": int(OBS_VERSION),
+            "obs_layout": str(OBS_LAYOUT),
+            "hidden_dim": int(self.hidden_dim),
+            "num_heads": int(self.num_heads),
+            "k_ctx_allies": int(K_CTX_ALLIES),
+            "k_ctx_enemies": int(K_CTX_ENEMIES),
+            "k_skill_cands": int(K_SKILL_CANDS),
+            "max_vantage_points": int(MAX_VANTAGE_POINTS),
+            "leader_kind": str(leader_kind),
+        }
+
+    @staticmethod
+    def _schema_exact_match(actual: object, expected: dict) -> bool:
+        if not isinstance(actual, dict) or actual.keys() != expected.keys():
+            return False
+        return all(type(actual[k]) is type(v) and actual[k] == v for k, v in expected.items())
+
     def add_snapshot(
         self,
         policy_id: str,
@@ -231,8 +260,6 @@ class PFSPOpponentPool:
         schema: Optional[dict] = None,
         eval_signature: str = "",
     ):
-        from .mappo import _checkpoint_schema
-
         if leader_kind not in ("scripted", "learned"):
             raise ValueError(f"Invalid snapshot leader_kind: {leader_kind!r}")
         if leader_style not in ("balanced", "aggressive", "defensive"):
@@ -244,11 +271,11 @@ class PFSPOpponentPool:
         if leader_kind == "learned" and int(leader_actor.hidden_dim) != self.hidden_dim:
             raise ValueError("leader_actor hidden_dim does not match PFSP pool")
 
-        expected_schema = _checkpoint_schema(follower_actor, leader_kind)
+        expected_schema = self._expected_snapshot_schema(leader_kind)
         if schema is not None:
-            if not isinstance(schema, dict) or any(schema.get(k) != v for k, v in expected_schema.items()):
+            if not self._schema_exact_match(schema, expected_schema):
                 raise ValueError(
-                    f"Incompatible PFSP snapshot schema: got {schema!r}, expected keys matching {expected_schema!r}"
+                    f"Incompatible PFSP snapshot schema: got {schema!r}, expected exact match to {expected_schema!r}"
                 )
 
         f_state = {k: v.detach().cpu().clone() for k, v in follower_actor.state_dict().items()}
@@ -304,41 +331,50 @@ class PFSPOpponentPool:
         return chosen, self.materialize(chosen, device=device, ideal_broadcast=ideal_broadcast)
 
     def materialize(self, entry: PFSPPoolEntry, device: torch.device | str, ideal_broadcast: bool = False) -> JointTeamPolicy:
-        from .mappo import _checkpoint_schema
-
         dev = torch.device(device)
         if entry.leader_kind not in ("scripted", "learned"):
             raise ValueError(f"Invalid PFSP entry leader_kind: {entry.leader_kind!r}")
         if entry.leader_style not in ("balanced", "aggressive", "defensive"):
             raise ValueError(f"Invalid PFSP entry leader_style: {entry.leader_style!r}")
         if entry.follower_kind == "scripted":
+            if entry.schema is not None:
+                raise ValueError(f"Scripted PFSP anchor {entry.policy_id!r} must not carry a learned schema: {entry.schema!r}")
             if entry.follower_style not in ("balanced", "aggressive", "defensive"):
                 raise ValueError(f"Invalid PFSP entry follower_style: {entry.follower_style!r}")
             return JointTeamPolicy.scripted(entry.follower_style, policy_id=entry.policy_id, arena_half=self.arena_half)
+        if entry.follower_kind != "learned":
+            raise ValueError(f"Invalid PFSP entry follower_kind: {entry.follower_kind!r}")
 
-        f_actor = FollowerHybridActor(hidden_dim=self.hidden_dim, num_heads=self.num_heads).to(dev)
-        expected_schema = _checkpoint_schema(f_actor, entry.leader_kind)
-        if entry.schema is not None:
-            if not isinstance(entry.schema, dict) or any(entry.schema.get(k) != v for k, v in expected_schema.items()):
-                raise ValueError(
-                    f"Cannot materialize incompatible PFSP entry {entry.policy_id!r}: "
-                    f"schema={entry.schema!r} does not match {expected_schema!r}"
-                )
+        # Validate schema and actor buffers strictly BEFORE instantiating any Actor (zero RNG side-effect on reject!)
+        expected_schema = self._expected_snapshot_schema(entry.leader_kind)
+        if not self._schema_exact_match(entry.schema, expected_schema):
+            raise ValueError(
+                f"Cannot materialize incompatible PFSP entry {entry.policy_id!r}: "
+                f"schema={entry.schema!r} does not match {expected_schema!r}"
+            )
         _validate_actor_buffers(entry.follower_state, entry.leader_state, leader_kind=entry.leader_kind)
+
+        with torch.device("meta"):
+            tmp_f = FollowerHybridActor(hidden_dim=self.hidden_dim, num_heads=self.num_heads, init_weights=False)
+        f_actor = tmp_f.to_empty(device="cpu")
         assert entry.follower_state is not None
         if not _module_weights_loadable(entry.follower_state, f_actor):
             raise ValueError(f"PFSP entry {entry.policy_id!r} follower weights failed validation")
         f_actor.load_state_dict(entry.follower_state, strict=True)
+        f_actor = f_actor.to(dev)
         f_actor.eval()
 
         l_actor = None
         s_leader = None
         if entry.leader_kind == "learned":
-            l_actor = LeaderActor(hidden_dim=self.hidden_dim).to(dev)
+            with torch.device("meta"):
+                tmp_l = LeaderActor(hidden_dim=self.hidden_dim, init_weights=False)
+            l_actor = tmp_l.to_empty(device="cpu")
             assert entry.leader_state is not None
             if not _module_weights_loadable(entry.leader_state, l_actor):
                 raise ValueError(f"PFSP entry {entry.policy_id!r} leader weights failed validation")
             l_actor.load_state_dict(entry.leader_state, strict=True)
+            l_actor = l_actor.to(dev)
             l_actor.eval()
         else:
             s_leader = ScriptedLeaderPolicy(entry.leader_style, arena_half=self.arena_half)

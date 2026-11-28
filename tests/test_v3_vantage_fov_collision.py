@@ -652,6 +652,20 @@ class V3VantageFOVCollisionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pool.materialize(pool.entries[-1], device="cpu")
             pool.entries[-1].leader_style = "balanced"
+            # Schema=None on learned snapshot rejected WITHOUT touching global CPU RNG!
+            saved_schema = pool.entries[-1].schema
+            pool.entries[-1].schema = None
+            torch.manual_seed(1234)
+            rng_before = torch.get_rng_state().clone()
+            with self.assertRaises(ValueError):
+                pool.materialize(pool.entries[-1], device="cpu")
+            self.assertTrue(torch.equal(rng_before, torch.get_rng_state()))
+            pool.entries[-1].schema = saved_schema
+            # Scripted anchor carrying a schema rejected
+            pool.entries[0].schema = {"hidden_dim": 33}
+            with self.assertRaises(ValueError):
+                pool.materialize(pool.entries[0], device="cpu")
+            pool.entries[0].schema = None
             # P1-4: Non-default arena_half=20.0 propagates to pool anchors and scripted checkpoint loader
             mat_anchor = pool.materialize(pool.entries[0], device="cpu")
             self.assertEqual(mat_anchor.scripted_leader.arena_half, 20.0)
