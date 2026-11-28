@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields
 import math
+import numbers
 import os
 from pathlib import Path
 from typing import Tuple
@@ -184,8 +185,9 @@ class BattleConfig:
     def __post_init__(self):
         for f in fields(self):
             val = getattr(self, f.name)
-            if isinstance(val, float) and not math.isfinite(val):
-                raise ValueError(f"BattleConfig.{f.name} must be finite, got {val!r}")
+            if not isinstance(val, bool) and isinstance(val, numbers.Real):
+                if not math.isfinite(float(val)):
+                    raise ValueError(f"BattleConfig.{f.name} must be finite, got {val!r}")
         if isinstance(self.hidden_dim, bool) or not isinstance(self.hidden_dim, int) or self.hidden_dim <= 0 or (self.hidden_dim % 2 != 0):
             raise ValueError(f"hidden_dim must be a positive even integer, got {self.hidden_dim!r}")
         if isinstance(self.num_heads, bool) or not isinstance(self.num_heads, int) or self.num_heads <= 0 or (self.hidden_dim % self.num_heads != 0):

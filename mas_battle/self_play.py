@@ -246,10 +246,9 @@ class PFSPOpponentPool:
 
         expected_schema = _checkpoint_schema(follower_actor, leader_kind)
         if schema is not None:
-            if schema.get("obs_version") != int(OBS_VERSION) or schema.get("obs_layout") != str(OBS_LAYOUT):
+            if not isinstance(schema, dict) or any(schema.get(k) != v for k, v in expected_schema.items()):
                 raise ValueError(
-                    f"Incompatible PFSP snapshot schema: obs_version={schema.get('obs_version')!r}, "
-                    f"obs_layout={schema.get('obs_layout')!r}"
+                    f"Incompatible PFSP snapshot schema: got {schema!r}, expected keys matching {expected_schema!r}"
                 )
 
         f_state = {k: v.detach().cpu().clone() for k, v in follower_actor.state_dict().items()}
@@ -305,19 +304,27 @@ class PFSPOpponentPool:
         return chosen, self.materialize(chosen, device=device, ideal_broadcast=ideal_broadcast)
 
     def materialize(self, entry: PFSPPoolEntry, device: torch.device | str, ideal_broadcast: bool = False) -> JointTeamPolicy:
+        from .mappo import _checkpoint_schema
+
         dev = torch.device(device)
+        if entry.leader_kind not in ("scripted", "learned"):
+            raise ValueError(f"Invalid PFSP entry leader_kind: {entry.leader_kind!r}")
+        if entry.leader_style not in ("balanced", "aggressive", "defensive"):
+            raise ValueError(f"Invalid PFSP entry leader_style: {entry.leader_style!r}")
         if entry.follower_kind == "scripted":
+            if entry.follower_style not in ("balanced", "aggressive", "defensive"):
+                raise ValueError(f"Invalid PFSP entry follower_style: {entry.follower_style!r}")
             return JointTeamPolicy.scripted(entry.follower_style, policy_id=entry.policy_id, arena_half=self.arena_half)
 
+        f_actor = FollowerHybridActor(hidden_dim=self.hidden_dim, num_heads=self.num_heads).to(dev)
+        expected_schema = _checkpoint_schema(f_actor, entry.leader_kind)
         if entry.schema is not None:
-            if entry.schema.get("obs_version") != int(OBS_VERSION) or entry.schema.get("obs_layout") != str(OBS_LAYOUT):
+            if not isinstance(entry.schema, dict) or any(entry.schema.get(k) != v for k, v in expected_schema.items()):
                 raise ValueError(
                     f"Cannot materialize incompatible PFSP entry {entry.policy_id!r}: "
-                    f"obs_version={entry.schema.get('obs_version')!r}"
+                    f"schema={entry.schema!r} does not match {expected_schema!r}"
                 )
         _validate_actor_buffers(entry.follower_state, entry.leader_state, leader_kind=entry.leader_kind)
-
-        f_actor = FollowerHybridActor(hidden_dim=self.hidden_dim, num_heads=self.num_heads).to(dev)
         assert entry.follower_state is not None
         if not _module_weights_loadable(entry.follower_state, f_actor):
             raise ValueError(f"PFSP entry {entry.policy_id!r} follower weights failed validation")
@@ -377,12 +384,12 @@ def evaluate_matchup(
     dev = torch.device(device)
     if num_games <= 0:
         raise ValueError(f"num_games must be positive, got {num_games}")
-    if swap_sides and num_games >= 2 and (num_games % 2 != 0):
+    if swap_sides and (num_games % 2 != 0):
         raise ValueError(
             f"swap_sides=True requires an even num_games >= 2 for exact paired side-swapping, got {num_games}"
         )
-    half_games = num_games // 2 if swap_sides and num_games >= 2 else num_games
-    rem_games = num_games - half_games if swap_sides and num_games >= 2 else 0
+    half_games = num_games // 2 if swap_sides else num_games
+    rem_games = num_games - half_games if swap_sides else 0
 
     sides_plan = [(blue_policy, red_policy, half_games, False)]
     if rem_games > 0:

@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+import numpy as np
 import torch
 
 from mas_battle.config import (
@@ -567,8 +568,14 @@ class V3VantageFOVCollisionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 BatchedTeamBattleEnv(num_followers=20, num_envs=1, config=bad_cfg, device="cpu", auto_reset=False)
 
-        # P1-1: NaN config fields rejected; NaN move triggers collision_fallback on affected env only
-        for kw in ({"arena_half": float("nan")}, {"vantage_radius": float("nan")}, {"follower_radius": float("nan")}, {"collision_tol": float("nan")}):
+        # P1-1: NaN config fields rejected (both Python float and NumPy float32); NaN move triggers collision_fallback on affected env only
+        for kw in (
+            {"arena_half": float("nan")},
+            {"vantage_radius": float("nan")},
+            {"follower_radius": float("nan")},
+            {"collision_tol": float("nan")},
+            {"collision_tol": np.float32("nan")},
+        ):
             with self.assertRaises(ValueError):
                 BattleConfig(**kw)
         cfg = BattleConfig(hidden_dim=32, num_heads=4)
@@ -611,20 +618,40 @@ class V3VantageFOVCollisionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 save_canonical_team_checkpoint(str(Path(tmp) / "bad.pt"), f_bad, score=0.1, eval_signature="sig_v3")
 
-            # Eval loader rejects missing leader_style (consistent with training loader)
+            # Eval loader rejects missing leader_style AND canonical save recovers instead of letting broken file block
             p_nostyle = Path(tmp) / "nostyle.pt"
             raw = torch.load(p_v2, map_location="cpu", weights_only=True)
             del raw["leader_style"]
+            raw["canonical_score"] = 999.0
             torch.save(raw, p_nostyle)
             with self.assertRaises(ValueError):
                 JointTeamPolicy.from_checkpoint(str(p_nostyle), device="cpu")
+            r_rec_ns = save_canonical_team_checkpoint(
+                str(p_nostyle), f32, leader_actor=l32, leader_kind="learned", score=0.1, eval_signature="sig_v3"
+            )
+            self.assertTrue(r_rec_ns["updated"])
+            self.assertEqual(r_rec_ns["reason"], "schema_changed_or_unreadable")
 
-            # PFSP pool rejects v2 schema or tampered buffer in add_snapshot & materialize
+            # PFSP pool rejects v2 schema, tampered buffer, bad max_vantage_points/hidden_dim schema, or bad leader_style on materialize
             pool = PFSPOpponentPool(32, 4, arena_half=20.0)
             with self.assertRaises(ValueError):
                 pool.add_snapshot("bad_v2", f_bad, leader_kind="scripted")
             with self.assertRaises(ValueError):
                 pool.add_snapshot("bad_schema", f32, leader_kind="scripted", schema={"obs_version": 2, "obs_layout": "v2"})
+            from mas_battle.mappo import _checkpoint_schema
+            s_bad_vp = _checkpoint_schema(f32, "scripted")
+            s_bad_vp["max_vantage_points"] = 999
+            with self.assertRaises(ValueError):
+                pool.add_snapshot("bad_vp", f32, leader_kind="scripted", schema=s_bad_vp)
+            s_bad_hd = _checkpoint_schema(f32, "scripted")
+            s_bad_hd["hidden_dim"] = 33
+            with self.assertRaises(ValueError):
+                pool.add_snapshot("bad_hd", f32, leader_kind="scripted", schema=s_bad_hd)
+            pool.add_snapshot("good_l", f32, leader_actor=l32, leader_kind="learned")
+            pool.entries[-1].leader_style = "invalid_style"
+            with self.assertRaises(ValueError):
+                pool.materialize(pool.entries[-1], device="cpu")
+            pool.entries[-1].leader_style = "balanced"
             # P1-4: Non-default arena_half=20.0 propagates to pool anchors and scripted checkpoint loader
             mat_anchor = pool.materialize(pool.entries[0], device="cpu")
             self.assertEqual(mat_anchor.scripted_leader.arena_half, 20.0)
@@ -644,12 +671,13 @@ class V3VantageFOVCollisionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             TeamSetValue(hidden_dim=33)
 
-        # P1-6: Odd num_games with swap_sides=True rejected cleanly
-        with self.assertRaises(ValueError):
-            evaluate_matchup(
-                JointTeamPolicy.scripted("balanced"), JointTeamPolicy.scripted("balanced"),
-                num_followers=6, num_games=5, cfg=cfg, device="cpu", swap_sides=True,
-            )
+        # P1-6: Odd num_games (including 1 and 5) with swap_sides=True rejected cleanly
+        for odd_g in (1, 5):
+            with self.assertRaises(ValueError):
+                evaluate_matchup(
+                    JointTeamPolicy.scripted("balanced"), JointTeamPolicy.scripted("balanced"),
+                    num_followers=6, num_games=odd_g, cfg=cfg, device="cpu", swap_sides=True,
+                )
 
         # P2-1: Per-env convergence isolation (crowded env 1 must NOT perturb converged env 0)
         e_solo = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg, device="cpu", auto_reset=False)

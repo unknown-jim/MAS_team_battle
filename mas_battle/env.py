@@ -538,7 +538,11 @@ class BatchedTeamBattleEnv:
         spawn_pos = torch.stack([blue_pos, red_pos], dim=1)  # (k, 2, A, 2)
         spawn_alive = torch.ones((k, 2, A), dtype=torch.bool, device=self.device)
         spawn_pos, spawn_pen, _ = self._resolve_collisions(spawn_pos, spawn_alive, fallback_pos=None, max_iters=64)
-        if bool((~torch.isfinite(spawn_pen)).any().item()) or bool((spawn_pen > self.cfg.collision_tol).any().item()):
+        if (
+            not math.isfinite(float(self.cfg.collision_tol))
+            or not bool(torch.isfinite(spawn_pen).all().item())
+            or not bool((spawn_pen <= float(self.cfg.collision_tol)).all().item())
+        ):
             raise ValueError(
                 f"Infeasible non-overlapping spawn layout for N={self.num_followers}, "
                 f"arena_half={self.cfg.arena_half}, leader_radius={self.cfg.leader_radius}, "

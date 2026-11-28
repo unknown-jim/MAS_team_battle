@@ -292,6 +292,12 @@ def _read_team_checkpoint(path_or_buf, *, map_location="cpu") -> dict:
     ):
         if ckpt.get(k) != int(expected):
             raise CheckpointSchemaMismatchError(f"Incompatible checkpoint {k}: got {ckpt.get(k)!r}, expected {expected}")
+    if ckpt.get("leader_kind") not in ("scripted", "learned"):
+        raise ValueError(f"Invalid checkpoint leader_kind: {ckpt.get('leader_kind')!r}")
+    if "leader_style" not in ckpt:
+        raise ValueError(f"Checkpoint missing required metadata key 'leader_style': {path_or_buf}")
+    if ckpt.get("leader_style") not in ("balanced", "aggressive", "defensive"):
+        raise ValueError(f"Invalid checkpoint leader_style: {ckpt.get('leader_style')!r}")
     _validate_actor_buffers(ckpt.get("follower"), ckpt.get("leader"), leader_kind=str(ckpt.get("leader_kind")))
     return ckpt
 
