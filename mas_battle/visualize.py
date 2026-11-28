@@ -10,6 +10,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
+from matplotlib.patches import Circle
 import numpy as np
 from PIL import Image
 
@@ -24,11 +25,21 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
     roles = frame["roles"]        # (A,)
     squads = frame["squads"]      # (A,)
     wps = frame["waypoints"]      # (2, 2, 2)
-    comm_adj = frame["comm_adj"]  # (2, A, A)
+    comm_adj = frame["comm_adj"]  # (2, A, A) directed: adj[rx, tx]
     step = int(frame["step"])
+    arena_half = float(frame.get("arena_half", 10.0))
+    ideal_bcast = bool(frame.get("ideal_broadcast", False))
+    r_leader = float(frame.get("leader_radius", 0.55))
+    r_follower = float(frame.get("follower_radius", 0.45))
+    vp_pos = frame.get("vantage_pos", None)
+    vp_mask = frame.get("vantage_mask", None)
+    vp_radius = float(frame.get("vantage_radius", 1.6))
+    l_on_vp = frame.get("leader_on_vantage", np.zeros(2, dtype=bool))
+    l_eff_comm = frame.get("leader_eff_comm_radius", [6.5, 6.5])
 
-    ax.set_xlim(-10.6, 10.6)
-    ax.set_ylim(-10.6, 10.6)
+    pad = 0.6
+    ax.set_xlim(-arena_half - pad, arena_half + pad)
+    ax.set_ylim(-arena_half - pad, arena_half + pad)
     ax.set_aspect("equal")
     ax.set_facecolor("#f8fafc")
     ax.grid(True, alpha=0.25, linestyle="--")
@@ -36,23 +47,69 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
     team_colors = ("#2563eb", "#dc2626")
     team_light = ("#93c5fd", "#fca5a5")
 
-    # 1. Dynamic communication links (faint lines between alive connected teammates)
-    for t_id in (0, 1):
-        A = pos.shape[1]
-        adj = comm_adj[t_id]
-        for i in range(A):
-            if not alive[t_id, i]:
+    # 0. Strategic Vantage Points (data-coordinate circles)
+    if vp_pos is not None and vp_mask is not None:
+        for k_i in range(len(vp_mask)):
+            if not bool(vp_mask[k_i]):
                 continue
-            for j in range(i + 1, A):
-                if alive[t_id, j] and (adj[i, j] or adj[j, i]):
-                    ax.plot(
-                        [pos[t_id, i, 0], pos[t_id, j, 0]],
-                        [pos[t_id, i, 1], pos[t_id, j, 1]],
-                        color=team_light[t_id],
-                        alpha=0.35,
-                        lw=0.8,
-                        zorder=1,
-                    )
+            vx, vy = float(vp_pos[k_i, 0]), float(vp_pos[k_i, 1])
+            circ = Circle(
+                (vx, vy), vp_radius,
+                facecolor="#fef3c7", edgecolor="#d97706",
+                linewidth=1.4, linestyle="--", alpha=0.45, zorder=1,
+            )
+            ax.add_patch(circ)
+            ax.text(
+                vx, vy - vp_radius - 0.35, f"VP{k_i}",
+                fontsize=7.0, fontweight="bold", color="#b45309",
+                ha="center", va="top", zorder=2,
+            )
+
+    # 0b. Boosted direct Leader comm ring when on vantage (only in local gossip mode, NOT ideal_broadcast)
+    if not ideal_bcast:
+        for t_id in (0, 1):
+            if alive[t_id, 0] and bool(l_on_vp[t_id]):
+                lx, ly = float(pos[t_id, 0, 0]), float(pos[t_id, 0, 1])
+                ring = Circle(
+                    (lx, ly), float(l_eff_comm[t_id]),
+                    facecolor="none", edgecolor=team_colors[t_id],
+                    linewidth=0.9, linestyle="-.", alpha=0.25, zorder=1,
+                )
+                ax.add_patch(ring)
+
+    # 1. Dynamic directed communication reachability links (skip range graph in ideal_broadcast mode)
+    if not ideal_bcast:
+        for t_id in (0, 1):
+            A = pos.shape[1]
+            adj = comm_adj[t_id]  # adj[rx, tx]
+            # 1a. Directed Leader -> Follower direct broadcast edges (tx == 0)
+            if alive[t_id, 0]:
+                l_boost = bool(l_on_vp[t_id])
+                for rx in range(1, A):
+                    if alive[t_id, rx] and bool(adj[rx, 0]):
+                        ax.plot(
+                            [pos[t_id, 0, 0], pos[t_id, rx, 0]],
+                            [pos[t_id, 0, 1], pos[t_id, rx, 1]],
+                            color="#f59e0b" if l_boost else team_light[t_id],
+                            alpha=0.40 if l_boost else 0.35,
+                            lw=1.0 if l_boost else 0.8,
+                            ls="--" if l_boost else "-",
+                            zorder=2,
+                        )
+            # 1b. Follower <-> Follower symmetric local relay edges (i >= 1, j > i)
+            for i in range(1, A):
+                if not alive[t_id, i]:
+                    continue
+                for j in range(i + 1, A):
+                    if alive[t_id, j] and bool(adj[i, j]) and bool(adj[j, i]):
+                        ax.plot(
+                            [pos[t_id, i, 0], pos[t_id, j, 0]],
+                            [pos[t_id, i, 1], pos[t_id, j, 1]],
+                            color=team_light[t_id],
+                            alpha=0.30,
+                            lw=0.7,
+                            zorder=1,
+                        )
 
     # 2. Leader waypoints (A/B tactical anchors)
     for t_id in (0, 1):
@@ -61,68 +118,81 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
                 wx, wy = wps[t_id, sq]
                 ax.scatter(
                     [wx], [wy],
-                    marker="D", s=68, facecolors="none",
-                    edgecolors=team_colors[t_id], linewidths=1.8, zorder=3,
+                    marker="D", s=62, facecolors="none",
+                    edgecolors=team_colors[t_id], linewidths=1.7, zorder=4,
                 )
                 ax.text(
                     wx + 0.32, wy + 0.28, f"{'B' if t_id == 0 else 'R'}{sq}",
-                    fontsize=7.5, fontweight="bold", color=team_colors[t_id], zorder=4,
+                    fontsize=7.5, fontweight="bold", color=team_colors[t_id], zorder=5,
                 )
                 if alive[t_id, 0]:
                     ax.plot(
                         [pos[t_id, 0, 0], wx], [pos[t_id, 0, 1], wy],
-                        color=team_colors[t_id], ls=":", lw=1.0, alpha=0.45, zorder=2,
+                        color=team_colors[t_id], ls=":", lw=1.0, alpha=0.45, zorder=3,
                     )
 
-    # 3. Units + HP bars
+    # 3. Units with true data-coordinate physical collision circles + role icon + HP bar
     for t_id in (0, 1):
         c = team_colors[t_id]
         A = pos.shape[1]
         for i in range(A):
-            x, y = pos[t_id, i]
+            x, y = float(pos[t_id, i, 0]), float(pos[t_id, i, 1])
             r = int(roles[i])
             if not alive[t_id, i]:
                 ax.scatter([x], [y], marker="x", s=34, color="#94a3b8", alpha=0.65, lw=1.2, zorder=2)
                 continue
 
+            phys_r = r_leader if r == ROLE_LEADER else r_follower
+            body = Circle(
+                (x, y), phys_r,
+                facecolor=c,
+                edgecolor="#f59e0b" if r == ROLE_LEADER else ("#10b981" if r == ROLE_HEALER else "white"),
+                linewidth=1.5 if r == ROLE_LEADER else 0.9,
+                alpha=0.88,
+                zorder=5 if r != ROLE_LEADER else 6,
+            )
+            ax.add_patch(body)
+
             if r == ROLE_LEADER:
-                ax.scatter([x], [y], marker="*", s=240, color=c, edgecolors="#f59e0b", linewidths=1.6, zorder=6)
+                ax.scatter([x], [y], marker="*", s=85, color="#fef08a", edgecolors="none", zorder=7)
             elif r == ROLE_ATTACKER:
                 mk = "^" if int(squads[i]) == 0 else "v"
-                ax.scatter([x], [y], marker=mk, s=75, color=c, edgecolors="white", linewidths=0.8, zorder=5)
+                ax.scatter([x], [y], marker=mk, s=18, color="white", edgecolors="none", zorder=6)
             else:
-                ax.scatter([x], [y], marker="P", s=85, color=c, edgecolors="#10b981", linewidths=1.1, zorder=5)
+                ax.scatter([x], [y], marker="P", s=22, color="#d1fae5", edgecolors="none", zorder=6)
 
-            # Mini HP bar
             frac = float(np.clip(hp[t_id, i] / max(1e-6, float(max_hp[i])), 0.0, 1.0))
             bw = 1.25 if r == ROLE_LEADER else 0.9
-            by = y + (0.62 if r == ROLE_LEADER else 0.48)
-            ax.plot([x - bw / 2, x + bw / 2], [by, by], color="#cbd5e1", lw=2.4, solid_capstyle="butt", zorder=7)
+            by = y + phys_r + 0.16
+            ax.plot([x - bw / 2, x + bw / 2], [by, by], color="#cbd5e1", lw=2.2, solid_capstyle="butt", zorder=7)
             hp_col = "#16a34a" if frac > 0.5 else ("#f59e0b" if frac > 0.25 else "#ef4444")
-            ax.plot([x - bw / 2, x - bw / 2 + bw * frac], [by, by], color=hp_col, lw=2.4, solid_capstyle="butt", zorder=8)
+            ax.plot([x - bw / 2, x - bw / 2 + bw * frac], [by, by], color=hp_col, lw=2.2, solid_capstyle="butt", zorder=8)
 
     b_alive = int(alive[0, 1:].sum())
     r_alive = int(alive[1, 1:].sum())
     b_lhp = int(round(float(hp[0, 0])))
     r_lhp = int(round(float(hp[1, 0])))
+    b_vp_tag = "[VP]" if bool(l_on_vp[0]) else ""
+    r_vp_tag = "[VP]" if bool(l_on_vp[1]) else ""
     hdr = title or f"Step {step} ({step * 0.1:.1f}s)"
     ax.set_title(
-        f"{hdr}\nBlue L:{b_lhp} ({b_alive}f)  vs  Red L:{r_lhp} ({r_alive}f)",
-        fontsize=9.5,
+        f"{hdr}\nBlue L:{b_lhp}{b_vp_tag} ({b_alive}f)  vs  Red L:{r_lhp}{r_vp_tag} ({r_alive}f)",
+        fontsize=9.2,
         fontweight="bold",
         pad=6,
     )
 
     if show_legend:
         handles = [
-            Line2D([0], [0], marker="*", color="w", markerfacecolor="#2563eb", markeredgecolor="#f59e0b", markersize=11, label="Blue Leader"),
-            Line2D([0], [0], marker="^", color="w", markerfacecolor="#2563eb", markersize=8, label="Attacker (Sq0/Sq1)"),
-            Line2D([0], [0], marker="P", color="w", markerfacecolor="#2563eb", markeredgecolor="#10b981", markersize=8, label="Healer"),
+            Line2D([0], [0], marker="o", color="w", markerfacecolor="#2563eb", markeredgecolor="#f59e0b", markersize=9, label="Blue Leader"),
+            Line2D([0], [0], marker="o", color="w", markerfacecolor="#2563eb", markeredgecolor="white", markersize=7, label="Attacker"),
+            Line2D([0], [0], marker="o", color="w", markerfacecolor="#2563eb", markeredgecolor="#10b981", markersize=7, label="Healer"),
+            Line2D([0], [0], marker="o", color="w", markerfacecolor="#fef3c7", markeredgecolor="#d97706", markersize=9, label="Vantage Point"),
             Line2D([0], [0], marker="D", color="w", markerfacecolor="none", markeredgecolor="#2563eb", markersize=7, label="Squad Waypoint"),
-            Line2D([0], [0], marker="*", color="w", markerfacecolor="#dc2626", markeredgecolor="#f59e0b", markersize=11, label="Red Leader"),
+            Line2D([0], [0], marker="o", color="w", markerfacecolor="#dc2626", markeredgecolor="#f59e0b", markersize=9, label="Red Leader"),
             Line2D([0], [0], marker="x", color="#94a3b8", linestyle="none", markersize=7, label="Fallen"),
         ]
-        ax.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.5, -0.22), ncol=3, fontsize=8.0, frameon=True)
+        ax.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.5, -0.24), ncol=4, fontsize=7.6, frameon=True)
 
 
 def render_battle_gif(

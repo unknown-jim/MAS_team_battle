@@ -47,6 +47,7 @@ from .config import (
     K_CTX_ALLIES,
     K_CTX_ENEMIES,
     K_SKILL_CANDS,
+    MAX_VANTAGE_POINTS,
     OBS_LAYOUT,
     OBS_VERSION,
 )
@@ -223,8 +224,22 @@ def _checkpoint_schema(follower_actor: FollowerHybridActor, leader_kind: str) ->
         "k_ctx_allies": int(K_CTX_ALLIES),
         "k_ctx_enemies": int(K_CTX_ENEMIES),
         "k_skill_cands": int(K_SKILL_CANDS),
+        "max_vantage_points": int(MAX_VANTAGE_POINTS),
         "leader_kind": str(leader_kind),
     }
+
+
+def _check_scalar_int64_buffer(state: dict, key: str, expected: int, owner: str):
+    v = state.get(key)
+    if (
+        not isinstance(v, torch.Tensor)
+        or v.is_meta
+        or v.layout != torch.strided
+        or v.shape != ()
+        or v.dtype != torch.int64
+        or v.item() != int(expected)
+    ):
+        raise ValueError(f"Invalid {owner} buffer {key}: expected {expected}")
 
 
 def _read_team_checkpoint(path_or_buf, *, map_location="cpu") -> dict:
@@ -234,23 +249,28 @@ def _read_team_checkpoint(path_or_buf, *, map_location="cpu") -> dict:
     if ckpt.get("algorithm") != "TEAM_MAPPO":
         raise ValueError(f"Unsupported checkpoint algorithm {ckpt.get('algorithm')!r}")
     if ckpt.get("obs_version") != int(OBS_VERSION):
-        raise ValueError(f"Incompatible obs_version {ckpt.get('obs_version')!r}")
+        raise ValueError(f"Incompatible obs_version {ckpt.get('obs_version')!r} (expected {OBS_VERSION})")
     if ckpt.get("obs_layout") != str(OBS_LAYOUT):
-        raise ValueError(f"Incompatible obs_layout {ckpt.get('obs_layout')!r}")
+        raise ValueError(f"Incompatible obs_layout {ckpt.get('obs_layout')!r} (expected {OBS_LAYOUT!r})")
+    for k, expected in (
+        ("k_ctx_allies", K_CTX_ALLIES),
+        ("k_ctx_enemies", K_CTX_ENEMIES),
+        ("k_skill_cands", K_SKILL_CANDS),
+        ("max_vantage_points", MAX_VANTAGE_POINTS),
+    ):
+        if ckpt.get(k) != int(expected):
+            raise ValueError(f"Incompatible checkpoint {k}: got {ckpt.get(k)!r}, expected {expected}")
     f_state = ckpt.get("follower")
     if not isinstance(f_state, dict):
         raise ValueError("Missing follower state_dict")
-    for k, expected in (("_obs_version", OBS_VERSION), ("_k_skill", K_SKILL_CANDS)):
-        v = f_state.get(k)
-        if (
-            not isinstance(v, torch.Tensor)
-            or v.is_meta
-            or v.layout != torch.strided
-            or v.shape != ()
-            or v.dtype != torch.int64
-            or v.item() != expected
-        ):
-            raise ValueError(f"Invalid follower buffer {k}")
+    _check_scalar_int64_buffer(f_state, "_obs_version", OBS_VERSION, "follower")
+    _check_scalar_int64_buffer(f_state, "_k_skill", K_SKILL_CANDS, "follower")
+    if ckpt.get("leader_kind") == "learned":
+        l_state = ckpt.get("leader")
+        if not isinstance(l_state, dict):
+            raise ValueError("Missing leader state_dict for leader_kind='learned'")
+        _check_scalar_int64_buffer(l_state, "_obs_version", OBS_VERSION, "leader")
+        _check_scalar_int64_buffer(l_state, "_max_vp", MAX_VANTAGE_POINTS, "leader")
     return ckpt
 
 
@@ -348,7 +368,7 @@ def save_canonical_team_checkpoint(
                     and l_ok
                     and all(
                         existing.get(k) == expected_schema[k]
-                        for k in ("algorithm", "obs_version", "obs_layout", "k_ctx_allies", "k_ctx_enemies", "k_skill_cands")
+                        for k in ("algorithm", "obs_version", "obs_layout", "k_ctx_allies", "k_ctx_enemies", "k_skill_cands", "max_vantage_points")
                     )
                 )
                 raw_prev = existing.get("canonical_score")
@@ -653,6 +673,8 @@ class TeamMAPPOTrainer:
             obs["critic_opp_entities"][:, team],
             obs["critic_opp_mask"][:, team],
             obs["critic_global"][:, team],
+            obs["critic_vantage_feats"][:, team],
+            obs["critic_vantage_mask"][:, team],
         )
 
     def _update_value(
@@ -672,6 +694,8 @@ class TeamMAPPOTrainer:
         o_ent = batch["critic_opp_entities"].reshape(N_tot, *batch["critic_opp_entities"].shape[2:])
         o_m = batch["critic_opp_mask"].reshape(N_tot, -1)
         g_feat = batch["critic_global"].reshape(N_tot, -1)
+        v_feat = batch["critic_vantage_feats"].reshape(N_tot, *batch["critic_vantage_feats"].shape[2:])
+        v_m = batch["critic_vantage_mask"].reshape(N_tot, -1)
         ret_flat = returns.reshape(N_tot)
         old_v_flat = old_values.reshape(N_tot)
 
@@ -680,7 +704,7 @@ class TeamMAPPOTrainer:
             perm = torch.randperm(N_tot, device=self.device)
             for start in range(0, N_tot, mb_size):
                 idx = perm[start : start + mb_size]
-                pred = self.value_net(s_ent[idx], s_m[idx], o_ent[idx], o_m[idx], g_feat[idx])
+                pred = self.value_net(s_ent[idx], s_m[idx], o_ent[idx], o_m[idx], g_feat[idx], v_feat[idx], v_m[idx])
                 loss_unclipped = (pred - ret_flat[idx]) ** 2
                 if clip_value:
                     v_clipped = old_v_flat[idx] + torch.clamp(pred - old_v_flat[idx], -self.clip_eps, self.clip_eps)
@@ -721,10 +745,17 @@ class TeamMAPPOTrainer:
             o_ent = batch["critic_opp_entities"].reshape(N_tot, *batch["critic_opp_entities"].shape[2:])
             o_m = batch["critic_opp_mask"].reshape(N_tot, -1)
             g_feat = batch["critic_global"].reshape(N_tot, -1)
+            v_feat = batch["critic_vantage_feats"].reshape(N_tot, *batch["critic_vantage_feats"].shape[2:])
+            v_m = batch["critic_vantage_mask"].reshape(N_tot, -1)
             preds = []
             for start in range(0, N_tot, 512):
                 end = min(N_tot, start + 512)
-                preds.append(self.value_net(s_ent[start:end], s_m[start:end], o_ent[start:end], o_m[start:end], g_feat[start:end]))
+                preds.append(
+                    self.value_net(
+                        s_ent[start:end], s_m[start:end], o_ent[start:end], o_m[start:end],
+                        g_feat[start:end], v_feat[start:end], v_m[start:end],
+                    )
+                )
             pred_after = torch.cat(preds, dim=0).reshape(T, E)
             mse_after = float(((pred_after - returns) ** 2).mean().item())
 
@@ -776,6 +807,8 @@ class TeamMAPPOTrainer:
         l_am = dataset["leader_ally_mask"].to(self.device)
         l_ef = dataset["leader_enemy_feats"].to(self.device)
         l_em = dataset["leader_enemy_mask"].to(self.device)
+        l_vf = dataset["leader_vantage_feats"].to(self.device)
+        l_vm = dataset["leader_vantage_mask"].to(self.device)
         cmd_active = dataset["cmd_active"].to(self.device, dtype=torch.bool)
         target_move = dataset["target_move"].to(self.device)
         target_wp = dataset["target_wp"].to(self.device).reshape(M, -1)
@@ -794,7 +827,7 @@ class TeamMAPPOTrainer:
                     idx = torch.arange(M, device=self.device)
 
                 m_mean, m_log_std_raw, w_mean, w_log_std_raw = self.leader_actor.distribution_params(
-                    l_self[idx], l_af[idx], l_am[idx], l_ef[idx], l_em[idx]
+                    l_self[idx], l_af[idx], l_am[idx], l_ef[idx], l_em[idx], l_vf[idx], l_vm[idx]
                 )
                 pred_move = torch.tanh(m_mean)
                 move_loss = F.mse_loss(pred_move, target_move[idx])
@@ -836,7 +869,8 @@ class TeamMAPPOTrainer:
             for start in range(0, M, 512):
                 end = min(M, start + 512)
                 mm, mls, wm, wls = self.leader_actor.distribution_params(
-                    l_self[start:end], l_af[start:end], l_am[start:end], l_ef[start:end], l_em[start:end]
+                    l_self[start:end], l_af[start:end], l_am[start:end],
+                    l_ef[start:end], l_em[start:end], l_vf[start:end], l_vm[start:end],
                 )
                 pm = torch.tanh(mm)
                 m_mse_sum += float(((pm - target_move[start:end]) ** 2).mean(dim=-1).sum().item())
@@ -1085,6 +1119,8 @@ class TeamMAPPOTrainer:
         l_am = batch["leader_ally_mask"].reshape(TE, -1)[active_idx]
         l_ef = batch["leader_enemy_feats"].reshape(TE, *batch["leader_enemy_feats"].shape[2:])[active_idx]
         l_em = batch["leader_enemy_mask"].reshape(TE, -1)[active_idx]
+        l_vf = batch["leader_vantage_feats"].reshape(TE, *batch["leader_vantage_feats"].shape[2:])[active_idx]
+        l_vm = batch["leader_vantage_mask"].reshape(TE, -1)[active_idx]
         pre_move = batch["leader_pre_move"].reshape(TE, 2)[active_idx]
         pre_wp = batch["leader_pre_wp"].reshape(TE, 4)[active_idx]
         old_lp_move = batch["leader_old_logp_move"].reshape(TE)[active_idx]
@@ -1104,6 +1140,7 @@ class TeamMAPPOTrainer:
                 idx = perm[start : start + mb_size]
                 ev = self.leader_actor.evaluate_actions(
                     l_self[idx], l_af[idx], l_am[idx], l_ef[idx], l_em[idx],
+                    l_vf[idx], l_vm[idx],
                     pre_move[idx], pre_wp[idx], act_cmd[idx],
                 )
                 lr_move = torch.clamp(ev["logp_move"] - old_lp_move[idx], -20.0, 20.0)

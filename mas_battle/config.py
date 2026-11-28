@@ -1,4 +1,4 @@
-"""Configuration, role/squad assignment, and canonical checkpoint paths."""
+"""Configuration, role/squad assignment, and canonical checkpoint paths (v3: vantage points, strict FOV, collision)."""
 
 from __future__ import annotations
 
@@ -18,20 +18,25 @@ ROLE_ATTACKER = 1
 ROLE_HEALER = 2
 
 # Observation & network layout schema version
-OBS_VERSION = 2
-OBS_LAYOUT = "v2_2d_hier_et_gossip_ptr"
+OBS_VERSION = 3
+OBS_LAYOUT = "v3_2d_hier_et_gossip_ptr_vantage_fov_collision"
 
-# Fixed feature dimensions (completely decoupled from follower count N)
+# Fixed feature dimensions (completely decoupled from follower count N and vantage count K)
 NUM_SQUADS = 2
 K_CTX_ALLIES = 6
 K_CTX_ENEMIES = 6
 K_SKILL_CANDS = 6
+MAX_VANTAGE_POINTS = 6
+VANTAGE_FEAT_DIM = 5
 
-FOLLOWER_SELF_DIM = 21
+# Follower self: original 21 local features + 3 canonical nearest-vantage features (rel_x, rel_y, dist)
+FOLLOWER_SELF_DIM = 24
 ENTITY_FEAT_DIM = 10
-LEADER_SELF_DIM = 14
+# Leader self: 15 purely local/self features (NO global alive counts!)
+LEADER_SELF_DIM = 15
 CRITIC_ENTITY_DIM = 15
-CRITIC_GLOBAL_DIM = 16
+# Critic global: original 16 + self_leader_on_vantage + opp_leader_on_vantage
+CRITIC_GLOBAL_DIM = 18
 
 
 def assign_squads_and_roles(num_followers: int) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
@@ -70,6 +75,44 @@ def canonical_best_model_path(models_dir: str | Path | None = None) -> str:
     return str(root / "best_team_mappo.pt")
 
 
+def deterministic_vantage_fallback_points(
+    count: int,
+    arena_half: float,
+    vantage_radius: float,
+) -> Tuple[Tuple[float, float], ...]:
+    """Build a deterministic C_2-symmetric vantage layout of `count` points inside arena bounds."""
+    lim = float(arena_half) - float(vantage_radius)
+    min_sep = 2.0 * float(vantage_radius) + 1.0
+    # Choose canonical right-half representatives with generous spacing
+    rx = min(lim, max(4.5 * (lim / 8.4 if lim < 8.4 else 1.0), min_sep))
+    ry = min(lim, max(6.0 * (lim / 8.4 if lim < 8.4 else 1.0), min_sep))
+    fb_reps = ((rx, -ry), (rx, 0.0), (rx, ry))
+    pts = [(0.0, 0.0)] if (count % 2 == 1) else []
+    for px, py in fb_reps[: (count // 2)]:
+        pts.append((px, py))
+        pts.append((-px, -py))
+    return tuple(pts[:count])
+
+
+def _vantage_layout_feasible(
+    pts: Tuple[Tuple[float, float], ...],
+    arena_half: float,
+    vantage_radius: float,
+) -> bool:
+    lim = float(arena_half) - float(vantage_radius) + 1e-6
+    min_sep = 2.0 * float(vantage_radius) + 1.0 - 1e-6
+    for x, y in pts:
+        if abs(x) > lim or abs(y) > lim:
+            return False
+    for i in range(len(pts)):
+        xi, yi = pts[i]
+        for j in range(i + 1, len(pts)):
+            xj, yj = pts[j]
+            if ((xi - xj) ** 2 + (yi - yj) ** 2) ** 0.5 < min_sep:
+                return False
+    return True
+
+
 @dataclass(frozen=True)
 class BattleConfig:
     # Arena & timing
@@ -78,10 +121,11 @@ class BattleConfig:
     max_steps: int = 250
     leader_cmd_interval: int = 10
 
-    # Unit stats
+    # Unit stats & rigid collision radii
     leader_max_hp: float = 220.0
     leader_max_speed: float = 1.8
     leader_dv_scale: float = 1.2
+    leader_radius: float = 0.55
 
     attacker_max_hp: float = 100.0
     attacker_max_speed: float = 2.5
@@ -95,12 +139,25 @@ class BattleConfig:
     heal_range: float = 4.0
     heal_amount: float = 15.0
 
+    follower_radius: float = 0.45
+    collision_max_iters: int = 32
+    collision_tol: float = 1e-2
+    collision_early_exit_tol: float = 1e-3
+
     skill_cooldown: int = 3
 
-    # Vision & event-triggered multi-hop gossip
-    vision_radius: float = 12.0
-    leader_vision_radius: float = 16.0
+    # Strict local vision, strategic vantage points & event-triggered multi-hop gossip
+    vision_radius: float = 7.0
+    leader_vision_radius: float = 8.5
     comm_radius: float = 6.5
+
+    vantage_min_count: int = 2
+    vantage_max_count: int = 5
+    vantage_radius: float = 1.6
+    vantage_leader_comm_radius: float = 12.0
+    vantage_leader_vision_radius: float = 13.5
+    vantage_comm_cost_scale: float = 0.35
+
     ideal_broadcast: bool = False
     theta_min: float = 0.05
     theta_max: float = 0.50
@@ -123,6 +180,41 @@ class BattleConfig:
     num_heads: int = 4
     actor_microbatch_rows: int = 4096
 
+    def __post_init__(self):
+        if self.arena_half <= 2.0:
+            raise ValueError(f"arena_half must be > 2.0, got {self.arena_half}")
+        if self.leader_radius <= 0.0 or self.follower_radius <= 0.0:
+            raise ValueError("leader_radius and follower_radius must be positive")
+        if max(self.leader_radius, self.follower_radius) >= self.arena_half - 0.5:
+            raise ValueError("unit collision radius too large for arena_half")
+        if self.collision_max_iters < 1 or self.collision_tol <= 0.0 or self.collision_early_exit_tol < 0.0:
+            raise ValueError("collision_max_iters must be >= 1, collision_tol > 0, and collision_early_exit_tol >= 0")
+        if self.vantage_min_count < 1 or self.vantage_min_count > self.vantage_max_count or self.vantage_max_count > MAX_VANTAGE_POINTS:
+            raise ValueError(
+                f"vantage counts must satisfy 1 <= min ({self.vantage_min_count}) <= "
+                f"max ({self.vantage_max_count}) <= MAX_VANTAGE_POINTS ({MAX_VANTAGE_POINTS})"
+            )
+        if self.vantage_radius <= 0.0 or self.vantage_radius >= self.arena_half - 0.5:
+            raise ValueError(f"Invalid vantage_radius {self.vantage_radius} for arena_half {self.arena_half}")
+        for cnt in range(self.vantage_min_count, self.vantage_max_count + 1):
+            fb_pts = deterministic_vantage_fallback_points(cnt, self.arena_half, self.vantage_radius)
+            if len(fb_pts) != cnt or not _vantage_layout_feasible(fb_pts, self.arena_half, self.vantage_radius):
+                raise ValueError(
+                    f"Infeasible vantage configuration: count={cnt}, arena_half={self.arena_half}, "
+                    f"vantage_radius={self.vantage_radius}"
+                )
+        if self.vantage_leader_comm_radius < self.comm_radius:
+            raise ValueError("vantage_leader_comm_radius must be >= comm_radius")
+        if self.vantage_leader_vision_radius < self.leader_vision_radius:
+            raise ValueError("vantage_leader_vision_radius must be >= leader_vision_radius")
+        if not (0.0 <= self.vantage_comm_cost_scale <= 1.0):
+            raise ValueError(f"vantage_comm_cost_scale must be in [0, 1], got {self.vantage_comm_cost_scale}")
+        if self.attack_range > self.vision_radius or self.heal_range > self.vision_radius:
+            raise ValueError(
+                f"skill ranges (attack={self.attack_range}, heal={self.heal_range}) "
+                f"must not exceed follower vision_radius ({self.vision_radius})"
+            )
+
     def to_signature_dict(self) -> dict:
         raw = asdict(self)
         out = {}
@@ -138,4 +230,6 @@ class BattleConfig:
         out["k_ctx_allies"] = K_CTX_ALLIES
         out["k_ctx_enemies"] = K_CTX_ENEMIES
         out["k_skill_cands"] = K_SKILL_CANDS
+        out["max_vantage_points"] = MAX_VANTAGE_POINTS
+        out["vantage_feat_dim"] = VANTAGE_FEAT_DIM
         return out

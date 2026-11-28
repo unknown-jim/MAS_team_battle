@@ -25,7 +25,15 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 
-from mas_battle.config import BattleConfig, DEFAULT_DEVICE, canonical_best_model_path
+from mas_battle.config import (
+    BattleConfig,
+    DEFAULT_DEVICE,
+    ENTITY_FEAT_DIM,
+    LEADER_SELF_DIM,
+    MAX_VANTAGE_POINTS,
+    VANTAGE_FEAT_DIM,
+    canonical_best_model_path,
+)
 from mas_battle.env import BatchedTeamBattleEnv
 from mas_battle.mappo import (
     TeamMAPPOTrainer,
@@ -112,6 +120,8 @@ def collect_on_policy_rollout(
                 obs["leader_ally_mask"][:, learner_team],
                 obs["leader_enemy_feats"][:, learner_team],
                 obs["leader_enemy_mask"][:, learner_team],
+                obs["leader_vantage_feats"][:, learner_team],
+                obs["leader_vantage_mask"][:, learner_team],
                 obs["cmd_active"][:, learner_team],
                 deterministic=False,
             )
@@ -160,12 +170,16 @@ def collect_on_policy_rollout(
         buf["leader_ally_mask"].append(obs["leader_ally_mask"][:, learner_team].clone())
         buf["leader_enemy_feats"].append(obs["leader_enemy_feats"][:, learner_team].clone())
         buf["leader_enemy_mask"].append(obs["leader_enemy_mask"][:, learner_team].clone())
+        buf["leader_vantage_feats"].append(obs["leader_vantage_feats"][:, learner_team].clone())
+        buf["leader_vantage_mask"].append(obs["leader_vantage_mask"][:, learner_team].clone())
 
         buf["critic_self_entities"].append(obs["critic_self_entities"][:, learner_team].clone())
         buf["critic_self_mask"].append(obs["critic_self_mask"][:, learner_team].clone())
         buf["critic_opp_entities"].append(obs["critic_opp_entities"][:, learner_team].clone())
         buf["critic_opp_mask"].append(obs["critic_opp_mask"][:, learner_team].clone())
         buf["critic_global"].append(obs["critic_global"][:, learner_team].clone())
+        buf["critic_vantage_feats"].append(obs["critic_vantage_feats"][:, learner_team].clone())
+        buf["critic_vantage_mask"].append(obs["critic_vantage_mask"][:, learner_team].clone())
 
         buf["pre_move"].append(f_out["pre_move"].clone())
         buf["theta"].append(f_out["theta"].clone())
@@ -324,6 +338,9 @@ def collect_leader_bc_dataset(
                             obs["leader_enemy_mask"][a_idx, 0].detach().cpu(),
                             max_a,
                         )
+                        # Fixed-capacity vantage tensors (MAX_VANTAGE_POINTS, VANTAGE_FEAT_DIM) — never padded by N!
+                        lvf = obs["leader_vantage_feats"][a_idx, 0].detach().cpu()
+                        lvm = obs["leader_vantage_mask"][a_idx, 0].detach().cpu()
                         ca = cmd_act[a_idx].detach().cpu()
                         tm = exp_move[a_idx].detach().cpu()
                         tw = exp_wp[a_idx].reshape(-1, 4).detach().cpu()
@@ -333,6 +350,8 @@ def collect_leader_bc_dataset(
                         chunks["leader_ally_mask"].append(lam)
                         chunks["leader_enemy_feats"].append(lef)
                         chunks["leader_enemy_mask"].append(lem)
+                        chunks["leader_vantage_feats"].append(lvf)
+                        chunks["leader_vantage_mask"].append(lvm)
                         chunks["cmd_active"].append(ca)
                         chunks["target_move"].append(tm)
                         chunks["target_wp"].append(tw)
@@ -366,6 +385,8 @@ def collect_leader_bc_dataset(
                             obs["leader_ally_mask"][:, 0],
                             obs["leader_enemy_feats"][:, 0],
                             obs["leader_enemy_mask"][:, 0],
+                            obs["leader_vantage_feats"][:, 0],
+                            obs["leader_vantage_mask"][:, 0],
                             obs["cmd_active"][:, 0],
                             deterministic=False,
                         )
@@ -392,11 +413,13 @@ def collect_leader_bc_dataset(
         dataset = {k: torch.cat(v, dim=0) for k, v in chunks.items()}
     else:
         dataset = {
-            "leader_self": torch.zeros((0, 14), dtype=torch.float32),
-            "leader_ally_feats": torch.zeros((0, max_n, 10), dtype=torch.float32),
+            "leader_self": torch.zeros((0, LEADER_SELF_DIM), dtype=torch.float32),
+            "leader_ally_feats": torch.zeros((0, max_n, ENTITY_FEAT_DIM), dtype=torch.float32),
             "leader_ally_mask": torch.zeros((0, max_n), dtype=torch.bool),
-            "leader_enemy_feats": torch.zeros((0, max_a, 10), dtype=torch.float32),
+            "leader_enemy_feats": torch.zeros((0, max_a, ENTITY_FEAT_DIM), dtype=torch.float32),
             "leader_enemy_mask": torch.zeros((0, max_a), dtype=torch.bool),
+            "leader_vantage_feats": torch.zeros((0, MAX_VANTAGE_POINTS, VANTAGE_FEAT_DIM), dtype=torch.float32),
+            "leader_vantage_mask": torch.zeros((0, MAX_VANTAGE_POINTS), dtype=torch.bool),
             "cmd_active": torch.zeros((0,), dtype=torch.bool),
             "target_move": torch.zeros((0, 2), dtype=torch.float32),
             "target_wp": torch.zeros((0, 4), dtype=torch.float32),
@@ -479,7 +502,7 @@ def run_training(
             flush=True,
         )
 
-    scripted_leader = ScriptedLeaderPolicy(active_scripted_style)
+    scripted_leader = ScriptedLeaderPolicy(active_scripted_style, arena_half=battle_cfg.arena_half)
 
     # Pre-build persistent envs per scale (auto_reset=False for exact bootstrap & cross-rollout continuation)
     envs = {}
@@ -698,12 +721,12 @@ def run_training(
             critic_report: Dict[str, object] = {"iters": 0}
             if int(stage3_critic_warmup_iters) > 0:
                 # Collect ONE fixed held-out rollout & fixed multi-step return target per scale BEFORE warmup,
-                # retaining ONLY the 5 critic input tensors + fixed target (released immediately after warmup!)
+                # retaining ONLY the 7 critic input tensors + fixed target (released immediately after warmup!)
                 def _run_critic_warmup() -> Dict[str, object]:
                     warm_opp_per_scale: Dict[int, Optional[Tuple[object, JointTeamPolicy, int]]] = {n: None for n in scale_list}
                     frozen_pool = list(pool.entries)
                     warm_rng = np.random.default_rng(seed * 53 + 7)
-                    heldout_probes: Dict[str, Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+                    heldout_probes: Dict[str, Tuple[torch.Tensor, ...]] = {}
                     probe_rng = np.random.default_rng(seed * 61 + 3)
                     for pn in scale_list:
                         p_entry = pool.sample_entry_readonly(frozen_pool, probe_rng)
@@ -730,6 +753,8 @@ def run_training(
                             p_batch["critic_opp_entities"].reshape(N_p, *p_batch["critic_opp_entities"].shape[2:]).detach(),
                             p_batch["critic_opp_mask"].reshape(N_p, -1).detach(),
                             p_batch["critic_global"].reshape(N_p, -1).detach(),
+                            p_batch["critic_vantage_feats"].reshape(N_p, *p_batch["critic_vantage_feats"].shape[2:]).detach(),
+                            p_batch["critic_vantage_mask"].reshape(N_p, -1).detach(),
                             p_fixed_ret.reshape(N_p).detach(),
                         )
                         del p_batch, p_adv, p_fixed_ret
@@ -737,12 +762,17 @@ def run_training(
                     @torch.no_grad()
                     def _eval_fixed_heldout_mse() -> Dict[str, float]:
                         out_mse: Dict[str, float] = {}
-                        for pn_str, (s_ent, s_m, o_ent, o_m, g_feat, p_ret_flat) in heldout_probes.items():
+                        for pn_str, (s_ent, s_m, o_ent, o_m, g_feat, v_feat, v_m, p_ret_flat) in heldout_probes.items():
                             N_p = int(p_ret_flat.shape[0])
                             preds = []
                             for st_i in range(0, N_p, 512):
                                 en_i = min(N_p, st_i + 512)
-                                preds.append(trainer.value_net(s_ent[st_i:en_i], s_m[st_i:en_i], o_ent[st_i:en_i], o_m[st_i:en_i], g_feat[st_i:en_i]))
+                                preds.append(
+                                    trainer.value_net(
+                                        s_ent[st_i:en_i], s_m[st_i:en_i], o_ent[st_i:en_i], o_m[st_i:en_i],
+                                        g_feat[st_i:en_i], v_feat[st_i:en_i], v_m[st_i:en_i],
+                                    )
+                                )
                             pred_v = torch.cat(preds, dim=0)
                             out_mse[pn_str] = float(((pred_v - p_ret_flat) ** 2).mean().item())
                         return out_mse

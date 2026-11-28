@@ -14,7 +14,7 @@ import torch
 
 from .config import BattleConfig, DEFAULT_DEVICE
 from .env import BatchedTeamBattleEnv
-from .mappo import _read_team_checkpoint
+from .mappo import _module_weights_loadable, _read_team_checkpoint
 from .networks import FollowerHybridActor, LeaderActor
 from .scripted import ScriptedFollowerPolicy, ScriptedLeaderPolicy
 
@@ -73,6 +73,8 @@ class JointTeamPolicy:
                 obs["leader_ally_mask"][:, team],
                 obs["leader_enemy_feats"][:, team],
                 obs["leader_enemy_mask"][:, team],
+                obs["leader_vantage_feats"][:, team],
+                obs["leader_vantage_mask"][:, team],
                 obs["cmd_active"][:, team],
                 deterministic=deterministic,
             )
@@ -94,13 +96,18 @@ class JointTeamPolicy:
         }
 
     @classmethod
-    def scripted(cls, style: str = "balanced", policy_id: Optional[str] = None) -> "JointTeamPolicy":
+    def scripted(
+        cls,
+        style: str = "balanced",
+        policy_id: Optional[str] = None,
+        arena_half: float = BattleConfig.arena_half,
+    ) -> "JointTeamPolicy":
         return cls(
             policy_id=policy_id or f"scripted_{style}",
             leader_kind="scripted",
             follower_kind="scripted",
-            scripted_leader=ScriptedLeaderPolicy(style),
-            scripted_follower=ScriptedFollowerPolicy(style),
+            scripted_leader=ScriptedLeaderPolicy(style, arena_half=arena_half),
+            scripted_follower=ScriptedFollowerPolicy(style, arena_half=arena_half),
         )
 
     @classmethod
@@ -114,21 +121,37 @@ class JointTeamPolicy:
     ) -> "JointTeamPolicy":
         ckpt = _read_team_checkpoint(path, map_location=device)
         dev = torch.device(device)
-        h = int(ckpt["hidden_dim"])
-        nh = int(ckpt["num_heads"])
+        h = ckpt.get("hidden_dim")
+        nh = ckpt.get("num_heads")
+        if (
+            isinstance(h, bool) or not isinstance(h, int) or h <= 0
+            or isinstance(nh, bool) or not isinstance(nh, int) or nh <= 0
+            or (h % nh != 0)
+        ):
+            raise ValueError(f"Invalid checkpoint dims: hidden_dim={h!r}, num_heads={nh!r}")
+        l_kind = ckpt.get("leader_kind")
+        if l_kind not in ("scripted", "learned"):
+            raise ValueError(f"Invalid checkpoint leader_kind: {l_kind!r}")
+        l_style = ckpt.get("leader_style", "balanced")
+        if l_style not in ("balanced", "aggressive", "defensive"):
+            raise ValueError(f"Invalid checkpoint leader_style: {l_style!r}")
+
         f_actor = FollowerHybridActor(hidden_dim=h, num_heads=nh).to(dev)
+        if not _module_weights_loadable(ckpt["follower"], f_actor):
+            raise ValueError(f"Checkpoint follower weights failed strict validation: {path}")
         f_actor.load_state_dict(ckpt["follower"], strict=True)
         f_actor.eval()
 
-        l_kind = str(ckpt["leader_kind"])
         l_actor = None
         s_leader = None
         if l_kind == "learned":
             l_actor = LeaderActor(hidden_dim=h).to(dev)
+            if not _module_weights_loadable(ckpt.get("leader"), l_actor):
+                raise ValueError(f"Checkpoint leader weights failed strict validation: {path}")
             l_actor.load_state_dict(ckpt["leader"], strict=True)
             l_actor.eval()
         else:
-            s_leader = ScriptedLeaderPolicy(str(ckpt.get("leader_style", "balanced")))
+            s_leader = ScriptedLeaderPolicy(str(l_style))
 
         return cls(
             policy_id=policy_id or f"ckpt_{l_kind}",
@@ -330,6 +353,9 @@ def evaluate_matchup(
     wp_dists = []
     heal_totals = []
     dmg_totals = []
+    vantage_rates = []
+    col_fallback_rates = []
+    max_pen_all = 0.0
     replay_frames = []
 
     for p_blue, p_red, n_g, swapped in sides_plan:
@@ -341,7 +367,7 @@ def evaluate_matchup(
         if record_replay_first and not swapped:
             replay_frames.append(env.snapshot_frame(0))
 
-        # Per-env accumulators while alive
+        # Per-env accumulators while alive (includes terminal step; divided by steps_taken)
         sum_comm_att = torch.zeros(n_g, device=dev)
         sum_comm_del = torch.zeros(n_g, device=dev)
         sum_cov = torch.zeros(n_g, device=dev)
@@ -349,6 +375,8 @@ def evaluate_matchup(
         sum_wp = torch.zeros(n_g, device=dev)
         sum_heal = torch.zeros(n_g, device=dev)
         sum_dmg = torch.zeros(n_g, device=dev)
+        sum_vp = torch.zeros(n_g, device=dev)
+        sum_col_fb = torch.zeros(n_g, device=dev)
         steps_taken = torch.zeros(n_g, device=dev)
         final_winner = torch.full((n_g,), -1, dtype=torch.long, device=dev)
         final_ko = torch.zeros(n_g, dtype=torch.bool, device=dev)
@@ -377,6 +405,10 @@ def evaluate_matchup(
             sum_wp += info["mean_wp_dist"][:, p0_team] * af
             sum_heal += info["healing_done"][:, p0_team] * af
             sum_dmg += info["damage_dealt"][:, p0_team] * af
+            sum_vp += info["leader_on_vantage"][:, p0_team] * af
+            sum_col_fb += info["collision_fallback"].to(torch.float32) * af
+            if active.any():
+                max_pen_all = max(max_pen_all, float(info["max_penetration"][active].max().item()))
 
             newly_done = active & terminated
             if newly_done.any():
@@ -409,6 +441,8 @@ def evaluate_matchup(
         wp_dists.extend((sum_wp / denom).cpu().tolist())
         heal_totals.extend(sum_heal.cpu().tolist())
         dmg_totals.extend(sum_dmg.cpu().tolist())
+        vantage_rates.extend((sum_vp / denom).cpu().tolist())
+        col_fallback_rates.extend((sum_col_fb / denom).cpu().tolist())
 
     win_rate = p0_wins / max(1, total_games)
     score_rate = (p0_wins + 0.5 * draws) / max(1, total_games)
@@ -430,6 +464,9 @@ def evaluate_matchup(
         "mean_wp_dist": float(np.mean(wp_dists)),
         "mean_healing_done": float(np.mean(heal_totals)),
         "mean_damage_dealt": float(np.mean(dmg_totals)),
+        "mean_leader_vantage_rate": float(np.mean(vantage_rates)),
+        "collision_fallback_rate": float(np.mean(col_fallback_rates)),
+        "max_penetration": float(max_pen_all),
         "replay_frames": replay_frames,
     }
 

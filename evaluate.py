@@ -42,7 +42,8 @@ def evaluate_checkpoint_suite(
 
     for s_idx, n in enumerate(scales):
         per_anchor = {}
-        wrs, kos, srs, margins, comms, dels, covs, ages, heals, dmgs, lens = ([] for _ in range(11))
+        wrs, kos, srs, margins, comms, dels, covs, ages, heals, dmgs, lens, vps, col_fbs = ([] for _ in range(13))
+        max_pen_scale = 0.0
         for a_idx, style in enumerate(anchors):
             opp = JointTeamPolicy.scripted(style)
             want_replay = (replay_gif_path is not None or keyframes_png_path is not None) and (n == replay_scale) and (style == "balanced") and (not replay_frames)
@@ -71,6 +72,9 @@ def evaluate_checkpoint_suite(
             heals.append(res["mean_healing_done"])
             dmgs.append(res["mean_damage_dealt"])
             lens.append(res["mean_ep_len"])
+            vps.append(res["mean_leader_vantage_rate"])
+            col_fbs.append(res["collision_fallback_rate"])
+            max_pen_scale = max(max_pen_scale, float(res["max_penetration"]))
 
         scale_reports.append({
             "N": int(n),
@@ -86,6 +90,9 @@ def evaluate_checkpoint_suite(
             "mean_healing_done": float(np.mean(heals)),
             "mean_damage_dealt": float(np.mean(dmgs)),
             "mean_ep_len": float(np.mean(lens)),
+            "mean_leader_vantage_rate": float(np.mean(vps)),
+            "collision_fallback_rate": float(np.mean(col_fbs)),
+            "max_penetration": float(max_pen_scale),
             "per_anchor": per_anchor,
         })
 

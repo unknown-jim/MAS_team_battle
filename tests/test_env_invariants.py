@@ -27,7 +27,10 @@ class EnvInvariantTests(unittest.TestCase):
         env = BatchedTeamBattleEnv(num_followers=6, num_envs=4, config=cfg, device="cpu", auto_reset=False)
         obs = env.reset(seed=123, symmetric=True)
         # Initial observations in team-canonical coords must match between Blue and Red
-        for key in ("follower_self", "ally_ctx", "enemy_ctx", "skill_cand_feats", "leader_self", "critic_global"):
+        for key in (
+            "follower_self", "ally_ctx", "enemy_ctx", "skill_cand_feats",
+            "leader_self", "leader_vantage_feats", "critic_global", "critic_vantage_feats",
+        ):
             self.assertTrue(torch.allclose(obs[key][:, 0], obs[key][:, 1], atol=1e-6), f"Initial asymmetry in {key}")
 
         # Inject identical canonical actions for Blue and Red over 15 ticks
@@ -61,33 +64,50 @@ class EnvInvariantTests(unittest.TestCase):
         cfg = BattleConfig()
         env = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg, device="cpu", auto_reset=False)
         env.reset(seed=7)
-        # Put Blue follower 1 flush against right wall x=+10 and push outward (+1, 0)
-        env.pos[0, 0, 1] = torch.tensor([10.0, 0.0])
+        lim_f = cfg.arena_half - cfg.follower_radius
+        # Put Blue follower 1 flush against valid right wall x=lim_f and push outward (+1, 0)
+        env.pos[0, 0, 1] = torch.tensor([lim_f, 0.0])
         env.vel[0, 0, 1] = torch.tensor([1.0, 0.0])
-        # Put Red follower 1 flush against left wall x=-10 and push outward in canonical (+1, 0 -> world -1, 0)
-        env.pos[0, 1, 1] = torch.tensor([-10.0, 0.0])
+        # Put Red follower 1 flush against valid left wall x=-lim_f and push outward in canonical (+1, 0 -> world -1, 0)
+        env.pos[0, 1, 1] = torch.tensor([-lim_f, 0.0])
         env.vel[0, 1, 1] = torch.tensor([-1.0, 0.0])
+        # Keep other units well away from follower 1
+        env.pos[0, 0, 0] = torch.tensor([-8.0, 8.0])
+        env.pos[0, 0, 2] = torch.tensor([-6.0, 8.0])
+        env.pos[0, 0, 3] = torch.tensor([-4.0, 8.0])
+        env.pos[0, 0, 4] = torch.tensor([-2.0, 8.0])
+        env.pos[0, 1, 0] = torch.tensor([8.0, -8.0])
+        env.pos[0, 1, 2] = torch.tensor([6.0, -8.0])
+        env.pos[0, 1, 3] = torch.tensor([4.0, -8.0])
+        env.pos[0, 1, 4] = torch.tensor([2.0, -8.0])
 
         fm = torch.zeros(1, 2, 4, 2)
         fm[:, :, 0, 0] = 1.0  # follower index 1 pushes outward into wall
         env.step(fm, torch.zeros(1, 2, 4), torch.zeros(1, 2, 4, dtype=torch.long), torch.zeros(1, 2, 2), torch.zeros(1, 2, 2, 2))
-        self.assertAlmostEqual(float(env.vel[0, 0, 1, 0].item()), 0.0, places=6)
-        self.assertAlmostEqual(float(env.vel[0, 1, 1, 0].item()), 0.0, places=6)
+        self.assertAlmostEqual(float(env.pos[0, 0, 1, 0].item()), lim_f, places=5)
+        self.assertAlmostEqual(float(env.vel[0, 0, 1, 0].item()), 0.0, places=5)
+        self.assertAlmostEqual(float(env.pos[0, 1, 1, 0].item()), -lim_f, places=5)
+        self.assertAlmostEqual(float(env.vel[0, 1, 1, 0].item()), 0.0, places=5)
 
     def test_single_command_clock_multihop_gossip_age_and_dead_link_break(self):
         cfg = BattleConfig(comm_radius=4.0, leader_cmd_interval=10, max_silent_steps=15)
         env = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg, device="cpu", auto_reset=False)
         env.reset(seed=1)
+        # Keep vantage points away from Leader at (0,0) so base comm_radius=4.0 applies cleanly
+        env.vantage_mask.zero_()
+        env.vantage_pos[0, 0] = torch.tensor([7.0, 7.0])
+        env.vantage_mask[0, 0] = True
 
-        # Build chain L(0,0) -- A(3,0) -- B(6,0); others far away at (-9, 9)
+        # Build chain L(0,0) -- A(3,0) -- B(6,0); others far away & non-overlapping
         env.pos[0, 0, 0] = torch.tensor([0.0, 0.0])   # Leader
         env.pos[0, 0, 1] = torch.tensor([3.0, 0.0])   # Relay A (in range of L and B)
         env.pos[0, 0, 2] = torch.tensor([6.0, 0.0])   # Downstream B (only in range of A)
-        env.pos[0, 0, 3] = torch.tensor([-9.0, 9.0])
-        env.pos[0, 0, 4] = torch.tensor([-9.0, -9.0])
-        env.pos[0, 1, :] = torch.tensor([9.5, 9.5])   # Enemies far away
+        env.pos[0, 0, 3] = torch.tensor([-8.5, 8.5])
+        env.pos[0, 0, 4] = torch.tensor([-8.5, -8.5])
+        for k_e in range(5):
+            env.pos[0, 1, k_e] = torch.tensor([8.5 - 1.2 * k_e, 8.5])  # Enemies far & non-overlapping
         env.bcast_pos.copy_(env.pos)
-        env.prev_comm_adj.copy_(env._compute_comm_adj(env.pos, env.alive))
+        env.prev_comm_adj.copy_(env._compute_comm_adj(env.pos, env.alive, env._leader_on_vantage(env.pos, env.alive)))
 
         obs0 = env.get_observations()
         # Reset starts at seq=0 (no command yet)
@@ -136,11 +156,11 @@ class EnvInvariantTests(unittest.TestCase):
         cfg = BattleConfig(comm_radius=5.0, cmd_relay_weight=0.35, theta_min=0.05, theta_max=0.50, max_silent_steps=50)
         env = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg, device="cpu", auto_reset=False)
         env.reset(seed=2)
-        env.pos.zero_()
-        env.bcast_pos.zero_()
+        # Keep non-overlapping reset positions so collision solver causes zero displacement (delta_pv == 0)
+        env.bcast_pos.copy_(env.pos)
         env.vel.zero_()
         env.bcast_vel.zero_()
-        env.prev_comm_adj.copy_(env._compute_comm_adj(env.pos, env.alive))
+        env.prev_comm_adj.copy_(env._compute_comm_adj(env.pos, env.alive, env._leader_on_vantage(env.pos, env.alive)))
         # Set follower 1 known_seq=1, bcast_seq=0 -> delta = 0.35 exactly
         env.known_cmd_seq[0, 0, 1] = 1
         env.bcast_cmd_seq[0, 0, 1] = 0
@@ -157,29 +177,31 @@ class EnvInvariantTests(unittest.TestCase):
         cfg = BattleConfig(heal_range=4.0)
         env = BatchedTeamBattleEnv(num_followers=10, num_envs=1, config=cfg, device="cpu", auto_reset=False)
         env.reset(seed=5)
-        # Find a Blue healer index (1..10)
         healer_a = [i for i in range(1, 11) if int(env.roles[i].item()) == ROLE_HEALER][0]
         others = [i for i in range(11) if i != healer_a]
 
         env.pos[0, 0, healer_a] = torch.tensor([0.0, 0.0])
-        # Put 6 full-HP allies very close (dist 0.5..1.0)
+        # Place 6 full-HP allies in a non-overlapping ring at radius 1.4..1.8
+        import math as _m
         for k, aid in enumerate(others[:6]):
-            env.pos[0, 0, aid] = torch.tensor([0.5 + 0.08 * k, 0.0])
+            ang = k * (_m.pi / 3.0)
+            rad = 1.4 + 0.05 * k
+            env.pos[0, 0, aid] = torch.tensor([rad * _m.cos(ang), rad * _m.sin(ang)])
             env.hp[0, 0, aid] = env.max_hp[aid]
         # Put 7th ally further (dist 3.0 <= heal_range 4.0) and INJURED
         injured_id = others[6]
         env.pos[0, 0, injured_id] = torch.tensor([3.0, 0.0])
         env.hp[0, 0, injured_id] = 40.0
-        for aid in others[7:]:
-            env.pos[0, 0, aid] = torch.tensor([-9.0, -9.0])
+        for k_far, aid in enumerate(others[7:]):
+            env.pos[0, 0, aid] = torch.tensor([-8.5 + 1.2 * k_far, -8.5])
+        for k_e in range(11):
+            env.pos[0, 1, k_e] = torch.tensor([8.5 - 1.1 * (k_e % 5), 8.5 - 1.1 * (k_e // 5)])
 
         obs = env.get_observations()
         f_idx = healer_a - 1
-        # Even though 6 full-HP allies are closer, pre-filtered skill_mask MUST expose injured_id!
         self.assertTrue(bool(obs["skill_mask"][0, 0, f_idx, 1].item()))
         self.assertEqual(int(obs["skill_cand_ids"][0, 0, f_idx, 0].item()), injured_id)
 
-        # Executing slot 1 heals injured_id cleanly with 0 invalid attempts
         sk = torch.zeros(1, 2, 10, dtype=torch.long)
         sk[0, 0, f_idx] = 1
         _, _, _, info = env.step(
@@ -189,16 +211,17 @@ class EnvInvariantTests(unittest.TestCase):
         self.assertEqual(int(info["invalid_skill_attempts"][0, 0].item()), 0)
         self.assertAlmostEqual(float(env.hp[0, 0, injured_id].item()), 55.0, places=5)
 
-        # R1 regression: 7 injured allies — lowest hp_frac (94%) at dist 3.95 MUST beat six 97% allies at dist 0..0.1!
+        # R1 regression: 7 injured allies — lowest hp_frac (94%) at dist 3.95 MUST beat six 97% allies at dist 1.4!
         env.reset(seed=6)
         env.pos[0, 0, healer_a] = torch.tensor([0.0, 0.0])
         for k, aid in enumerate(others[:6]):
-            env.pos[0, 0, aid] = torch.tensor([0.02 * k, 0.0])
+            ang = k * (_m.pi / 3.0)
+            env.pos[0, 0, aid] = torch.tensor([1.4 * _m.cos(ang), 1.4 * _m.sin(ang)])
             env.hp[0, 0, aid] = 0.97 * env.max_hp[aid]
         env.pos[0, 0, injured_id] = torch.tensor([3.95, 0.0])
         env.hp[0, 0, injured_id] = 0.94 * env.max_hp[injured_id]
-        for aid in others[7:]:
-            env.pos[0, 0, aid] = torch.tensor([-9.0, -9.0])
+        for k_far, aid in enumerate(others[7:]):
+            env.pos[0, 0, aid] = torch.tensor([-8.5 + 1.2 * k_far, -8.5])
         obs_lex = env.get_observations()
         self.assertEqual(int(obs_lex["skill_cand_ids"][0, 0, f_idx, 0].item()), injured_id)
 
@@ -209,51 +232,36 @@ class EnvInvariantTests(unittest.TestCase):
         env1.reset(seed=10)
         env2.reset(seed=10)
 
-        # Net combat check: Blue follower 1 has HP=10, gets hit by Red attacker (-18) AND healed by Blue healer (+15) -> HP=7 (survives!)
         atk_idx = [i for i in range(1, 5) if int(env1.roles[i].item()) == ROLE_ATTACKER][0]
         heal_idx = [i for i in range(1, 5) if int(env1.roles[i].item()) == ROLE_HEALER][0]
-        for e in (env1, env2):
-            e.pos[0, 0, :] = torch.tensor([-8.0, 8.0])
-            e.pos[0, 1, :] = torch.tensor([8.0, -8.0])
+
+        def _place_non_overlapping(e):
+            for idx_u in range(5):
+                e.pos[0, 0, idx_u] = torch.tensor([-8.5 + 1.3 * idx_u, 8.5])
+                e.pos[0, 1, idx_u] = torch.tensor([8.5 - 1.3 * idx_u, -8.5])
             e.pos[0, 0, atk_idx] = torch.tensor([0.0, 0.0])
-            e.pos[0, 0, heal_idx] = torch.tensor([-1.0, 0.0])
-            e.pos[0, 1, atk_idx] = torch.tensor([1.0, 0.0])
+            e.pos[0, 0, heal_idx] = torch.tensor([-1.5, 0.0])
+            e.pos[0, 1, atk_idx] = torch.tensor([1.5, 0.0])
+
+        for e in (env1, env2):
+            _place_non_overlapping(e)
 
         env1.hp[0, 0, atk_idx] = 10.0
-        obs1 = env1.get_observations()
+        env1.get_observations()
         sk = torch.zeros(1, 2, 4, dtype=torch.long)
-        # Blue healer heals Blue attacker; Red attacker attacks Blue attacker
         sk[0, 0, heal_idx - 1] = 1
         sk[0, 1, atk_idx - 1] = 1
         env1.step(torch.zeros(1, 2, 4, 2), torch.zeros(1, 2, 4), sk, torch.zeros(1, 2, 2), torch.zeros(1, 2, 2, 2))
         self.assertTrue(bool(env1.alive[0, 0, atk_idx].item()))
         self.assertAlmostEqual(float(env1.hp[0, 0, atk_idx].item()), 7.0, places=5)
 
-        # Potential shaping policy invariance: compare two equal-length 2-tick paths with same start & end HP
-        # Path A (env2): stays at hp=90 for 2 ticks
-        # Path B (env1): starts at hp=90, takes 15 damage (tick 0 -> hp=75), heals 15 (tick 1 -> hp=90)
-        env1.reset(seed=11)
-        env2.reset(seed=11)
-        for e in (env1, env2):
-            e.pos[0, 0, :] = torch.tensor([-8.0, 8.0])
-            e.pos[0, 1, :] = torch.tensor([8.0, -8.0])
-            e.pos[0, 0, atk_idx] = torch.tensor([0.0, 0.0])
-            e.pos[0, 0, heal_idx] = torch.tensor([-1.0, 0.0])
-            e.pos[0, 1, atk_idx] = torch.tensor([1.0, 0.0])
-            e.hp[0, 0, atk_idx] = 90.0
-
-        # Force exact heal==damage (15==15) on a clean copy to test exact closed loop
         cfg_eq = BattleConfig(attack_damage=15.0, heal_amount=15.0, ideal_broadcast=True, gamma=0.99)
         ea = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg_eq, device="cpu", auto_reset=False)
         eb = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg_eq, device="cpu", auto_reset=False)
         ea.reset(seed=11)
         eb.reset(seed=11)
         for e in (ea, eb):
-            e.pos[0, 0, :] = torch.tensor([-8.0, 8.0])
-            e.pos[0, 1, :] = torch.tensor([8.0, -8.0])
-            e.pos[0, 0, atk_idx] = torch.tensor([0.0, 0.0])
-            e.pos[0, 0, heal_idx] = torch.tensor([-1.0, 0.0])
-            e.pos[0, 1, atk_idx] = torch.tensor([1.0, 0.0])
+            _place_non_overlapping(e)
             e.hp[0, 0, atk_idx] = 90.0
 
         z_fm = torch.zeros(1, 2, 4, 2)

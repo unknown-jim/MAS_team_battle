@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import torch
 
-from mas_battle.config import BattleConfig
+from mas_battle.config import BattleConfig, LEADER_SELF_DIM, MAX_VANTAGE_POINTS, VANTAGE_FEAT_DIM
 from mas_battle.env import BatchedTeamBattleEnv
 from mas_battle.mappo import (
     TeamMAPPOTrainer,
@@ -31,18 +31,27 @@ class Stage3UpgradeTests(unittest.TestCase):
         actor = LeaderActor(hidden_dim=32)
         actor.eval()
         B = 4
-        l_self = torch.randn(B, 14)
+        l_self = torch.randn(B, LEADER_SELF_DIM)
         af6 = torch.randn(B, 6, 10)
         am6 = torch.tensor([[True, True, False, True, False, False]] * B)
         ef7 = torch.randn(B, 7, 10)
         em7 = torch.tensor([[True, False, True, False, True, False, False]] * B)
+        vf = torch.randn(B, MAX_VANTAGE_POINTS, VANTAGE_FEAT_DIM)
+        vm = torch.tensor([[True, True, True, False, False, False]] * B)
 
-        mm6, mls6, wm6, wls6 = actor.distribution_params(l_self, af6, am6, ef7, em7)
-        m_dist, w_dist = actor._distributions(l_self, af6, am6, ef7, em7)
+        mm6, mls6, wm6, wls6 = actor.distribution_params(l_self, af6, am6, ef7, em7, vf, vm)
+        m_dist, w_dist = actor._distributions(l_self, af6, am6, ef7, em7, vf, vm)
         self.assertLess((mm6 - m_dist.loc).abs().max().item(), 1e-6)
         self.assertLess((wm6 - w_dist.loc).abs().max().item(), 1e-6)
         self.assertLess((torch.exp(torch.clamp(mls6, -4.0, 1.0)) - m_dist.scale).abs().max().item(), 1e-6)
         self.assertLess((torch.exp(torch.clamp(wls6, -4.0, 1.0)) - w_dist.scale).abs().max().item(), 1e-6)
+
+        # Invalid vantage slots mutated with extreme values must NOT alter outputs
+        vf_mut = vf.clone()
+        vf_mut[:, 3:] = 999.0
+        out_mut = actor.distribution_params(l_self, af6, am6, ef7, em7, vf_mut, vm)
+        for a, b in zip((mm6, mls6, wm6, wls6), out_mut):
+            self.assertLess((a - b).abs().max().item(), 1e-6)
 
         # Zero-pad N=6 -> N=10 with mask=False: outputs must match within 1e-6
         af10 = torch.cat([af6, torch.zeros(B, 4, 10)], dim=1)
@@ -50,7 +59,7 @@ class Stage3UpgradeTests(unittest.TestCase):
         ef11 = torch.cat([ef7, torch.zeros(B, 4, 10)], dim=1)
         em11 = torch.cat([em7, torch.zeros(B, 4, dtype=torch.bool)], dim=1)
 
-        mm10, mls10, wm10, wls10 = actor.distribution_params(l_self, af10, am10, ef11, em11)
+        mm10, mls10, wm10, wls10 = actor.distribution_params(l_self, af10, am10, ef11, em11, vf, vm)
         for a, b in ((mm6, mm10), (mls6, mls10), (wm6, wm10), (wls6, wls10)):
             self.assertLess((a - b).abs().max().item(), 1e-6)
 
@@ -59,8 +68,9 @@ class Stage3UpgradeTests(unittest.TestCase):
         empty_e7 = torch.zeros(B, 7, dtype=torch.bool)
         empty_a10 = torch.zeros(B, 10, dtype=torch.bool)
         empty_e11 = torch.zeros(B, 11, dtype=torch.bool)
-        out_e6 = actor.distribution_params(l_self, af6, empty_a6, ef7, empty_e7)
-        out_e10 = actor.distribution_params(l_self, af10, empty_a10, ef11, empty_e11)
+        empty_v = torch.zeros(B, MAX_VANTAGE_POINTS, dtype=torch.bool)
+        out_e6 = actor.distribution_params(l_self, af6, empty_a6, ef7, empty_e7, vf, empty_v)
+        out_e10 = actor.distribution_params(l_self, af10, empty_a10, ef11, empty_e11, vf, empty_v)
         for a, b in zip(out_e6, out_e10):
             self.assertLess((a - b).abs().max().item(), 1e-6)
 

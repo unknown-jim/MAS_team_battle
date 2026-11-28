@@ -30,8 +30,10 @@ from .config import (
     K_CTX_ENEMIES,
     K_SKILL_CANDS,
     LEADER_SELF_DIM,
+    MAX_VANTAGE_POINTS,
     NUM_SQUADS,
     OBS_VERSION,
+    VANTAGE_FEAT_DIM,
 )
 
 BETA_EPS = 1e-5
@@ -312,15 +314,17 @@ class LeaderActor(nn.Module):
         super().__init__()
         self.hidden_dim = int(hidden_dim)
         self.register_buffer("_obs_version", torch.tensor(OBS_VERSION, dtype=torch.int64))
+        self.register_buffer("_max_vp", torch.tensor(MAX_VANTAGE_POINTS, dtype=torch.int64))
         D = self.hidden_dim
 
         self.self_enc = nn.Sequential(nn.Linear(LEADER_SELF_DIM, D), nn.LayerNorm(D), nn.Tanh())
         self.ally_enc = nn.Sequential(nn.Linear(ENTITY_FEAT_DIM, D // 2), nn.Tanh())
         self.enemy_enc = nn.Sequential(nn.Linear(ENTITY_FEAT_DIM, D // 2), nn.Tanh())
+        self.vantage_enc = nn.Sequential(nn.Linear(VANTAGE_FEAT_DIM, D // 2), nn.Tanh())
 
-        # D (self) + D (ally mean+max) + D (enemy mean+max) + 2 (explicit visible counts) = 3*D + 2
+        # D (self) + D (ally mean+max) + D (enemy mean+max) + D (vantage mean+max) + 3 (visible counts) = 4*D + 3
         self.trunk = nn.Sequential(
-            nn.Linear(D * 3 + 2, D),
+            nn.Linear(D * 4 + 3, D),
             nn.LayerNorm(D),
             nn.Tanh(),
             nn.Linear(D, D),
@@ -339,37 +343,44 @@ class LeaderActor(nn.Module):
             _ortho_init(head, gain=0.01)
         nn.init.constant_(self.move_log_std.bias, -0.5)
         nn.init.constant_(self.wp_log_std.bias, -0.4)
-        # Initialize waypoints mildly forward/spread (alpha upper-mid, bravo lower-mid)
         with torch.no_grad():
             self.wp_mean.bias.copy_(torch.tensor([0.2, 0.3, 0.2, -0.3]))
 
     def distribution_params(
         self,
-        leader_self: torch.Tensor,          # (B, 14)
-        leader_ally_feats: torch.Tensor,    # (B, N, 10)
-        leader_ally_mask: torch.Tensor,     # (B, N)
-        leader_enemy_feats: torch.Tensor,   # (B, A, 10)
-        leader_enemy_mask: torch.Tensor,    # (B, A)
+        leader_self: torch.Tensor,            # (B, 15)
+        leader_ally_feats: torch.Tensor,      # (B, N, 10)
+        leader_ally_mask: torch.Tensor,       # (B, N)
+        leader_enemy_feats: torch.Tensor,     # (B, A, 10)
+        leader_enemy_mask: torch.Tensor,      # (B, A)
+        leader_vantage_feats: torch.Tensor,   # (B, MAX_VP, 5)
+        leader_vantage_mask: torch.Tensor,    # (B, MAX_VP)
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return (move_mean, move_log_std_raw, wp_mean, wp_log_std_raw) before log_std clamping."""
         h_self = self.self_enc(leader_self)
         h_a = _masked_mean_max(self.ally_enc(leader_ally_feats), leader_ally_mask)
         h_e = _masked_mean_max(self.enemy_enc(leader_enemy_feats), leader_enemy_mask)
+        h_v = _masked_mean_max(self.vantage_enc(leader_vantage_feats), leader_vantage_mask)
         ally_cnt = leader_ally_mask.to(leader_self.dtype).sum(dim=-1, keepdim=True) / 20.0
         enemy_cnt = leader_enemy_mask.to(leader_self.dtype).sum(dim=-1, keepdim=True) / 20.0
-        h = self.trunk(torch.cat([h_self, h_a, h_e, ally_cnt, enemy_cnt], dim=-1))
+        vp_cnt = leader_vantage_mask.to(leader_self.dtype).sum(dim=-1, keepdim=True) / float(MAX_VANTAGE_POINTS)
+        h = self.trunk(torch.cat([h_self, h_a, h_e, h_v, ally_cnt, enemy_cnt, vp_cnt], dim=-1))
         return self.move_mean(h), self.move_log_std(h), self.wp_mean(h), self.wp_log_std(h)
 
     def _distributions(
         self,
-        leader_self: torch.Tensor,          # (B, 14)
-        leader_ally_feats: torch.Tensor,    # (B, N, 10)
-        leader_ally_mask: torch.Tensor,     # (B, N)
-        leader_enemy_feats: torch.Tensor,   # (B, A, 10)
-        leader_enemy_mask: torch.Tensor,    # (B, A)
+        leader_self: torch.Tensor,
+        leader_ally_feats: torch.Tensor,
+        leader_ally_mask: torch.Tensor,
+        leader_enemy_feats: torch.Tensor,
+        leader_enemy_mask: torch.Tensor,
+        leader_vantage_feats: torch.Tensor,
+        leader_vantage_mask: torch.Tensor,
     ) -> Tuple[Normal, Normal]:
         m_mean, m_log_std_raw, w_mean, w_log_std_raw = self.distribution_params(
-            leader_self, leader_ally_feats, leader_ally_mask, leader_enemy_feats, leader_enemy_mask
+            leader_self, leader_ally_feats, leader_ally_mask,
+            leader_enemy_feats, leader_enemy_mask,
+            leader_vantage_feats, leader_vantage_mask,
         )
         m_dist = Normal(m_mean, torch.exp(torch.clamp(m_log_std_raw, -4.0, 1.0)))
         w_dist = Normal(w_mean, torch.exp(torch.clamp(w_log_std_raw, -4.0, 1.0)))
@@ -382,12 +393,16 @@ class LeaderActor(nn.Module):
         leader_ally_mask: torch.Tensor,
         leader_enemy_feats: torch.Tensor,
         leader_enemy_mask: torch.Tensor,
+        leader_vantage_feats: torch.Tensor,
+        leader_vantage_mask: torch.Tensor,
         cmd_active: torch.Tensor,           # (B,) bool
         *,
         deterministic: bool = False,
     ) -> Dict[str, torch.Tensor]:
         m_dist, w_dist = self._distributions(
-            leader_self, leader_ally_feats, leader_ally_mask, leader_enemy_feats, leader_enemy_mask
+            leader_self, leader_ally_feats, leader_ally_mask,
+            leader_enemy_feats, leader_enemy_mask,
+            leader_vantage_feats, leader_vantage_mask,
         )
         if deterministic:
             pre_move = m_dist.mean
@@ -419,17 +434,20 @@ class LeaderActor(nn.Module):
         leader_ally_mask: torch.Tensor,
         leader_enemy_feats: torch.Tensor,
         leader_enemy_mask: torch.Tensor,
+        leader_vantage_feats: torch.Tensor,
+        leader_vantage_mask: torch.Tensor,
         pre_move: torch.Tensor,
         pre_wp: torch.Tensor,
         cmd_active: torch.Tensor,
     ) -> Dict[str, torch.Tensor]:
         m_dist, w_dist = self._distributions(
-            leader_self, leader_ally_feats, leader_ally_mask, leader_enemy_feats, leader_enemy_mask
+            leader_self, leader_ally_feats, leader_ally_mask,
+            leader_enemy_feats, leader_enemy_mask,
+            leader_vantage_feats, leader_vantage_mask,
         )
         logp_move = _tanh_normal_log_prob(m_dist, pre_move)
         ent_move = m_dist.entropy().sum(dim=-1)
 
-        # Evaluate waypoint distribution STRICTLY on cmd_active rows so inactive pre_wp (even NaN) never leaks
         logp_wp = torch.zeros_like(logp_move)
         ent_wp = torch.zeros_like(ent_move)
         if cmd_active.any():
@@ -448,20 +466,22 @@ class LeaderActor(nn.Module):
 
 
 class TeamSetValue(nn.Module):
-    """Centralized scale-invariant team Value function V(s) (includes relay caches & explicit counts)."""
+    """Centralized scale-invariant team Value function V(s) (includes relay caches, counts & vantage set)."""
 
     def __init__(self, hidden_dim: int = 128):
         super().__init__()
         self.hidden_dim = int(hidden_dim)
         self.register_buffer("_obs_version", torch.tensor(OBS_VERSION, dtype=torch.int64))
+        self.register_buffer("_max_vp", torch.tensor(MAX_VANTAGE_POINTS, dtype=torch.int64))
         D = self.hidden_dim
 
         self.self_ent_enc = nn.Sequential(nn.Linear(CRITIC_ENTITY_DIM, D // 2), nn.Tanh())
         self.opp_ent_enc = nn.Sequential(nn.Linear(CRITIC_ENTITY_DIM, D // 2), nn.Tanh())
+        self.vantage_enc = nn.Sequential(nn.Linear(VANTAGE_FEAT_DIM, D // 2), nn.Tanh())
         self.global_enc = nn.Sequential(nn.Linear(CRITIC_GLOBAL_DIM, D), nn.LayerNorm(D), nn.Tanh())
 
         self.head = nn.Sequential(
-            nn.Linear(D * 3, D),
+            nn.Linear(D * 4, D),
             nn.LayerNorm(D),
             nn.Tanh(),
             nn.Linear(D, D // 2),
@@ -477,9 +497,12 @@ class TeamSetValue(nn.Module):
         self_mask: torch.Tensor,         # (..., A)
         opp_entities: torch.Tensor,      # (..., A, 15)
         opp_mask: torch.Tensor,          # (..., A)
-        global_feat: torch.Tensor,       # (..., 14)
+        global_feat: torch.Tensor,       # (..., 18)
+        vantage_feats: torch.Tensor,     # (..., MAX_VP, 5)
+        vantage_mask: torch.Tensor,      # (..., MAX_VP)
     ) -> torch.Tensor:
         h_s = _masked_mean_max(self.self_ent_enc(self_entities), self_mask)
         h_o = _masked_mean_max(self.opp_ent_enc(opp_entities), opp_mask)
+        h_v = _masked_mean_max(self.vantage_enc(vantage_feats), vantage_mask)
         h_g = self.global_enc(global_feat)
-        return self.head(torch.cat([h_s, h_o, h_g], dim=-1)).squeeze(-1)
+        return self.head(torch.cat([h_s, h_o, h_v, h_g], dim=-1)).squeeze(-1)
