@@ -36,6 +36,7 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
     vp_radius = float(frame.get("vantage_radius", 1.6))
     l_on_vp = frame.get("leader_on_vantage", np.zeros(2, dtype=bool))
     l_eff_comm = frame.get("leader_eff_comm_radius", [6.5, 6.5])
+    delivered_from = frame.get("delivered_from", None)
 
     pad = 0.6
     ax.set_xlim(-arena_half - pad, arena_half + pad)
@@ -82,7 +83,7 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
         for t_id in (0, 1):
             A = pos.shape[1]
             adj = comm_adj[t_id]  # adj[rx, tx]
-            # 1a. Directed Leader -> Follower direct broadcast edges (tx == 0)
+            # 1a. Directed Leader -> Follower reachability links (tx == 0)
             if alive[t_id, 0]:
                 l_boost = bool(l_on_vp[t_id])
                 for rx in range(1, A):
@@ -91,12 +92,12 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
                             [pos[t_id, 0, 0], pos[t_id, rx, 0]],
                             [pos[t_id, 0, 1], pos[t_id, rx, 1]],
                             color="#f59e0b" if l_boost else team_light[t_id],
-                            alpha=0.40 if l_boost else 0.35,
-                            lw=1.0 if l_boost else 0.8,
+                            alpha=0.28 if l_boost else 0.24,
+                            lw=0.9 if l_boost else 0.7,
                             ls="--" if l_boost else "-",
-                            zorder=2,
+                            zorder=1,
                         )
-            # 1b. Follower <-> Follower symmetric local relay edges (i >= 1, j > i)
+            # 1b. Follower <-> Follower symmetric local relay reachability links (i >= 1, j > i)
             for i in range(1, A):
                 if not alive[t_id, i]:
                     continue
@@ -106,10 +107,32 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
                             [pos[t_id, i, 0], pos[t_id, j, 0]],
                             [pos[t_id, i, 1], pos[t_id, j, 1]],
                             color=team_light[t_id],
-                            alpha=0.30,
-                            lw=0.7,
+                            alpha=0.22,
+                            lw=0.65,
                             zorder=1,
                         )
+
+    # 1c. Actual directed command delivery arrows on this tick (distinct from passive reachability)
+    if delivered_from is not None:
+        for t_id in (0, 1):
+            A = pos.shape[1]
+            for rx in range(1, A):
+                tx = int(delivered_from[t_id, rx])
+                if 0 <= tx < A and alive[t_id, rx] and alive[t_id, tx]:
+                    ax.annotate(
+                        "",
+                        xy=(pos[t_id, rx, 0], pos[t_id, rx, 1]),
+                        xytext=(pos[t_id, tx, 0], pos[t_id, tx, 1]),
+                        arrowprops=dict(
+                            arrowstyle="-|>",
+                            color="#d97706" if tx == 0 else team_colors[t_id],
+                            lw=1.25 if tx == 0 else 1.0,
+                            alpha=0.72,
+                            shrinkA=5,
+                            shrinkB=5,
+                        ),
+                        zorder=3,
+                    )
 
     # 2. Leader waypoints (A/B tactical anchors)
     for t_id in (0, 1):

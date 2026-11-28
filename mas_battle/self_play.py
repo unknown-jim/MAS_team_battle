@@ -12,9 +12,9 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 
-from .config import BattleConfig, DEFAULT_DEVICE
+from .config import BattleConfig, DEFAULT_DEVICE, OBS_LAYOUT, OBS_VERSION
 from .env import BatchedTeamBattleEnv
-from .mappo import _module_weights_loadable, _read_team_checkpoint
+from .mappo import _module_weights_loadable, _read_team_checkpoint, _valid_arch_dims, _validate_actor_buffers
 from .networks import FollowerHybridActor, LeaderActor
 from .scripted import ScriptedFollowerPolicy, ScriptedLeaderPolicy
 
@@ -118,21 +118,20 @@ class JointTeamPolicy:
         device: torch.device | str = DEFAULT_DEVICE,
         ideal_broadcast: bool = False,
         policy_id: Optional[str] = None,
+        arena_half: float = BattleConfig.arena_half,
     ) -> "JointTeamPolicy":
         ckpt = _read_team_checkpoint(path, map_location=device)
         dev = torch.device(device)
         h = ckpt.get("hidden_dim")
         nh = ckpt.get("num_heads")
-        if (
-            isinstance(h, bool) or not isinstance(h, int) or h <= 0
-            or isinstance(nh, bool) or not isinstance(nh, int) or nh <= 0
-            or (h % nh != 0)
-        ):
+        if not _valid_arch_dims(h, nh):
             raise ValueError(f"Invalid checkpoint dims: hidden_dim={h!r}, num_heads={nh!r}")
         l_kind = ckpt.get("leader_kind")
         if l_kind not in ("scripted", "learned"):
             raise ValueError(f"Invalid checkpoint leader_kind: {l_kind!r}")
-        l_style = ckpt.get("leader_style", "balanced")
+        if "leader_style" not in ckpt:
+            raise ValueError(f"Checkpoint missing required metadata key 'leader_style': {path}")
+        l_style = ckpt.get("leader_style")
         if l_style not in ("balanced", "aggressive", "defensive"):
             raise ValueError(f"Invalid checkpoint leader_style: {l_style!r}")
 
@@ -151,7 +150,7 @@ class JointTeamPolicy:
             l_actor.load_state_dict(ckpt["leader"], strict=True)
             l_actor.eval()
         else:
-            s_leader = ScriptedLeaderPolicy(str(l_style))
+            s_leader = ScriptedLeaderPolicy(str(l_style), arena_half=arena_half)
 
         return cls(
             policy_id=policy_id or f"ckpt_{l_kind}",
@@ -184,11 +183,23 @@ class PFSPPoolEntry:
 class PFSPOpponentPool:
     """Prioritized Fictitious Self-Play pool with anchor retention and Elo ratings."""
 
-    def __init__(self, hidden_dim: int, num_heads: int, *, max_snapshots: int = 12, anchor_prob: float = 0.25, seed: int = 42):
+    def __init__(
+        self,
+        hidden_dim: int,
+        num_heads: int,
+        *,
+        max_snapshots: int = 12,
+        anchor_prob: float = 0.25,
+        seed: int = 42,
+        arena_half: float = BattleConfig.arena_half,
+    ):
+        if not _valid_arch_dims(hidden_dim, num_heads):
+            raise ValueError(f"Invalid pool dims: hidden_dim={hidden_dim!r}, num_heads={num_heads!r}")
         self.hidden_dim = int(hidden_dim)
         self.num_heads = int(num_heads)
         self.max_snapshots = int(max_snapshots)
         self.anchor_prob = float(anchor_prob)
+        self.arena_half = float(arena_half)
         self.rng = np.random.default_rng(seed)
         self.entries: List[PFSPPoolEntry] = []
 
@@ -222,12 +233,32 @@ class PFSPOpponentPool:
     ):
         from .mappo import _checkpoint_schema
 
+        if leader_kind not in ("scripted", "learned"):
+            raise ValueError(f"Invalid snapshot leader_kind: {leader_kind!r}")
+        if leader_style not in ("balanced", "aggressive", "defensive"):
+            raise ValueError(f"Invalid snapshot leader_style: {leader_style!r}")
+        if leader_kind == "learned" and leader_actor is None:
+            raise ValueError("leader_actor is required when leader_kind='learned'")
+        if int(follower_actor.hidden_dim) != self.hidden_dim or int(follower_actor.num_heads) != self.num_heads:
+            raise ValueError("follower_actor dimensions do not match PFSP pool")
+        if leader_kind == "learned" and int(leader_actor.hidden_dim) != self.hidden_dim:
+            raise ValueError("leader_actor hidden_dim does not match PFSP pool")
+
+        expected_schema = _checkpoint_schema(follower_actor, leader_kind)
+        if schema is not None:
+            if schema.get("obs_version") != int(OBS_VERSION) or schema.get("obs_layout") != str(OBS_LAYOUT):
+                raise ValueError(
+                    f"Incompatible PFSP snapshot schema: obs_version={schema.get('obs_version')!r}, "
+                    f"obs_layout={schema.get('obs_layout')!r}"
+                )
+
         f_state = {k: v.detach().cpu().clone() for k, v in follower_actor.state_dict().items()}
         l_state = (
             {k: v.detach().cpu().clone() for k, v in leader_actor.state_dict().items()}
             if leader_kind == "learned" and leader_actor is not None
             else None
         )
+        _validate_actor_buffers(f_state, l_state, leader_kind=leader_kind)
         entry = PFSPPoolEntry(
             policy_id=policy_id,
             leader_kind=leader_kind,
@@ -237,7 +268,7 @@ class PFSPOpponentPool:
             leader_style=leader_style,
             elo=float(initial_elo),
             is_anchor=False,
-            schema=dict(schema) if schema is not None else _checkpoint_schema(follower_actor, leader_kind),
+            schema=dict(schema) if schema is not None else expected_schema,
             eval_signature=str(eval_signature),
         )
         self.entries.append(entry)
@@ -276,10 +307,20 @@ class PFSPOpponentPool:
     def materialize(self, entry: PFSPPoolEntry, device: torch.device | str, ideal_broadcast: bool = False) -> JointTeamPolicy:
         dev = torch.device(device)
         if entry.follower_kind == "scripted":
-            return JointTeamPolicy.scripted(entry.follower_style, policy_id=entry.policy_id)
+            return JointTeamPolicy.scripted(entry.follower_style, policy_id=entry.policy_id, arena_half=self.arena_half)
+
+        if entry.schema is not None:
+            if entry.schema.get("obs_version") != int(OBS_VERSION) or entry.schema.get("obs_layout") != str(OBS_LAYOUT):
+                raise ValueError(
+                    f"Cannot materialize incompatible PFSP entry {entry.policy_id!r}: "
+                    f"obs_version={entry.schema.get('obs_version')!r}"
+                )
+        _validate_actor_buffers(entry.follower_state, entry.leader_state, leader_kind=entry.leader_kind)
 
         f_actor = FollowerHybridActor(hidden_dim=self.hidden_dim, num_heads=self.num_heads).to(dev)
         assert entry.follower_state is not None
+        if not _module_weights_loadable(entry.follower_state, f_actor):
+            raise ValueError(f"PFSP entry {entry.policy_id!r} follower weights failed validation")
         f_actor.load_state_dict(entry.follower_state, strict=True)
         f_actor.eval()
 
@@ -288,10 +329,12 @@ class PFSPOpponentPool:
         if entry.leader_kind == "learned":
             l_actor = LeaderActor(hidden_dim=self.hidden_dim).to(dev)
             assert entry.leader_state is not None
+            if not _module_weights_loadable(entry.leader_state, l_actor):
+                raise ValueError(f"PFSP entry {entry.policy_id!r} leader weights failed validation")
             l_actor.load_state_dict(entry.leader_state, strict=True)
             l_actor.eval()
         else:
-            s_leader = ScriptedLeaderPolicy(entry.leader_style)
+            s_leader = ScriptedLeaderPolicy(entry.leader_style, arena_half=self.arena_half)
 
         return JointTeamPolicy(
             policy_id=entry.policy_id,
@@ -332,6 +375,12 @@ def evaluate_matchup(
     """Evaluate blue_policy vs red_policy with exact paired side-swapping (eliminates any spawn bias)."""
     c = cfg if cfg is not None else BattleConfig()
     dev = torch.device(device)
+    if num_games <= 0:
+        raise ValueError(f"num_games must be positive, got {num_games}")
+    if swap_sides and num_games >= 2 and (num_games % 2 != 0):
+        raise ValueError(
+            f"swap_sides=True requires an even num_games >= 2 for exact paired side-swapping, got {num_games}"
+        )
     half_games = num_games // 2 if swap_sides and num_games >= 2 else num_games
     rem_games = num_games - half_games if swap_sides and num_games >= 2 else 0
 
@@ -408,7 +457,11 @@ def evaluate_matchup(
             sum_vp += info["leader_on_vantage"][:, p0_team] * af
             sum_col_fb += info["collision_fallback"].to(torch.float32) * af
             if active.any():
-                max_pen_all = max(max_pen_all, float(info["max_penetration"][active].max().item()))
+                act_pen = info["max_penetration"][active]
+                if not bool(torch.isfinite(act_pen).all().item()):
+                    max_pen_all = float("inf")
+                elif math.isfinite(max_pen_all):
+                    max_pen_all = max(max_pen_all, float(act_pen.max().item()))
 
             newly_done = active & terminated
             if newly_done.any():
@@ -511,7 +564,7 @@ def evaluate_canonical_team_score(
     for s_idx, n in enumerate(scales):
         scale_wrs = []
         for a_idx, style in enumerate(anchors):
-            opp = JointTeamPolicy.scripted(style)
+            opp = JointTeamPolicy.scripted(style, arena_half=c.arena_half)
             res = evaluate_matchup(
                 policy, opp,
                 num_followers=n,

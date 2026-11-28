@@ -192,6 +192,7 @@ class BatchedTeamBattleEnv:
         self.comm_cd = torch.zeros(E, 2, A, dtype=torch.long, device=self.device)
         self.silent_steps = torch.zeros(E, 2, A, dtype=torch.long, device=self.device)
         self.prev_comm_adj = torch.zeros(E, 2, A, A, dtype=torch.bool, device=self.device)
+        self.last_delivered_from = torch.full((E, 2, A), -1, dtype=torch.long, device=self.device)
 
         # Frozen candidate mappings for the current step's observations (for exact action execution)
         self._cur_skill_cand_ids = torch.full((E, 2, self.num_followers, K_SKILL_CANDS), -1, dtype=torch.long, device=self.device)
@@ -243,6 +244,30 @@ class BatchedTeamBattleEnv:
         both_alive = alive.unsqueeze(-1) & alive.unsqueeze(-2)
         return within & (~eye) & both_alive
 
+    def _compute_penetration(self, pos: torch.Tensor, alive: torch.Tensor) -> torch.Tensor:
+        """Compute per-env max rigid-body pair penetration / wall excess WITHOUT modifying `pos`.
+
+        Returns `+inf` for any env containing non-finite coordinates on alive units.
+        """
+        K, _, A, _ = pos.shape
+        total = 2 * A
+        P = pos.reshape(K, total, 2)
+        M = alive.reshape(K, total)
+        lim = self._flat_wall_lim
+        min_d = self._flat_min_dist.unsqueeze(0)
+        eye = self._flat_eye
+        both_alive = M.unsqueeze(2) & M.unsqueeze(1) & (~eye)
+
+        row_nonfinite = (~torch.isfinite(P) & M.unsqueeze(-1)).any(dim=(1, 2))
+        P_safe = torch.where(torch.isfinite(P), P, torch.zeros_like(P))
+        diff = P_safe.unsqueeze(2) - P_safe.unsqueeze(1)
+        dist = torch.linalg.norm(diff, dim=-1)
+        overlap = torch.where(both_alive, (min_d - dist).clamp(min=0.0), torch.zeros_like(dist))
+        pair_pen = overlap.amax(dim=(1, 2))
+        wall_excess = torch.where(M.unsqueeze(-1), (P_safe.abs() - lim).clamp(min=0.0), torch.zeros_like(P_safe)).amax(dim=(1, 2))
+        max_pen = torch.maximum(pair_pen, wall_excess)
+        return torch.where(row_nonfinite, torch.full_like(max_pen, float("inf")), max_pen)
+
     def _resolve_collisions(
         self,
         pos: torch.Tensor,              # (K, 2, A, 2)
@@ -251,11 +276,13 @@ class BatchedTeamBattleEnv:
         fallback_pos: Optional[torch.Tensor] = None,  # (K, 2, A, 2) feasible pre-step positions
         max_iters: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Synchronous C_2-equivariant Jacobi rigid-body collision projection with wall-radius clamp.
+        """Synchronous C_2-equivariant Jacobi rigid-body collision projection with per-env convergence masking.
 
         Dead units (alive == False) never collide, never push, and never move.
-        If any env still exceeds `collision_tol` after `max_iters` and `fallback_pos` is provided,
-        that env cleanly reverts to `fallback_pos` so non-penetration is strictly guaranteed.
+        Each environment stops updating as soon as its own residual <= `collision_early_exit_tol`,
+        preventing crowded environments from perturbing already-converged environments in the same batch.
+        If any env is non-finite or still exceeds `collision_tol` after `max_iters` and `fallback_pos`
+        is provided, that env cleanly reverts to `fallback_pos`.
         """
         K, _, A, _ = pos.shape
         total = 2 * A
@@ -267,18 +294,32 @@ class BatchedTeamBattleEnv:
         tie_dirs = self._tie_dirs.unsqueeze(0)    # (1, 2A, 2A, 2)
 
         both_alive = M.unsqueeze(2) & M.unsqueeze(1) & (~eye)  # (K, 2A, 2A)
-        P = torch.where(M.unsqueeze(-1), torch.clamp(P, -lim, lim), P)
+        fell_back = torch.zeros(K, dtype=torch.bool, device=pos.device)
+
+        # Immediately isolate non-finite alive inputs so NaN/Inf never corrupts batch reductions
+        init_nonfinite = (~torch.isfinite(P) & M.unsqueeze(-1)).any(dim=(1, 2))
+        if init_nonfinite.any() and fallback_pos is not None:
+            fell_back = fell_back | init_nonfinite
+            fb_flat = fallback_pos.reshape(K, total, 2)
+            P = torch.where(init_nonfinite.view(K, 1, 1), fb_flat, P)
+
+        # Clamp alive finite positions inside wall clearance
+        alive_finite = M.unsqueeze(-1) & torch.isfinite(P)
+        P = torch.where(alive_finite, torch.clamp(P, -lim, lim), P)
 
         n_iters = self.cfg.collision_max_iters if max_iters is None else int(max_iters)
         early_tol = float(self.cfg.collision_early_exit_tol)
 
         for _ in range(max(1, n_iters)):
-            diff = P.unsqueeze(2) - P.unsqueeze(1)  # (K, 2A, 2A, 2)
+            row_nf = (~torch.isfinite(P) & M.unsqueeze(-1)).any(dim=(1, 2))
+            P_safe = torch.where(torch.isfinite(P), P, torch.zeros_like(P))
+            diff = P_safe.unsqueeze(2) - P_safe.unsqueeze(1)  # (K, 2A, 2A, 2)
             dist = torch.linalg.norm(diff, dim=-1)  # (K, 2A, 2A)
-            overlap = (min_d - dist).clamp(min=0.0)
-            overlap = torch.where(both_alive, overlap, torch.zeros_like(overlap))
-
-            if float(overlap.max().item()) <= early_tol:
+            overlap = torch.where(both_alive, (min_d - dist).clamp(min=0.0), torch.zeros_like(dist))
+            pair_pen = overlap.amax(dim=(1, 2))
+            wall_excess = torch.where(M.unsqueeze(-1), (P_safe.abs() - lim).clamp(min=0.0), torch.zeros_like(P_safe)).amax(dim=(1, 2))
+            env_active = (~row_nf) & (torch.maximum(pair_pen, wall_excess) > early_tol)
+            if not bool(env_active.any().item()):
                 break
 
             has_sep = dist > 1e-6
@@ -289,32 +330,19 @@ class BatchedTeamBattleEnv:
             )
             disp_raw = (0.5 * overlap.unsqueeze(-1) * safe_dir).sum(dim=2)  # (K, 2A, 2)
             deg = (overlap > 0.0).to(P.dtype).sum(dim=2, keepdim=True).clamp(min=1.0)
-            P_cand = torch.clamp(P + disp_raw / torch.sqrt(deg), -lim, lim)
-            P = torch.where(M.unsqueeze(-1), P_cand, P)
+            P_cand = torch.clamp(P_safe + disp_raw / torch.sqrt(deg), -lim, lim)
+            upd_mask = (M & env_active.unsqueeze(1)).unsqueeze(-1)
+            P = torch.where(upd_mask, P_cand, P)
 
-        # Final residual check (pair penetration + wall clearance)
-        diff = P.unsqueeze(2) - P.unsqueeze(1)
-        dist = torch.linalg.norm(diff, dim=-1)
-        overlap = torch.where(both_alive, (min_d - dist).clamp(min=0.0), torch.zeros_like(dist))
-        pair_pen = overlap.amax(dim=(1, 2))  # (K,)
-        wall_excess = torch.where(M.unsqueeze(-1), (P.abs() - lim).clamp(min=0.0), torch.zeros_like(P)).amax(dim=(1, 2))
-        max_pen = torch.maximum(pair_pen, wall_excess)
+        max_pen = self._compute_penetration(P.reshape(K, 2, A, 2), alive)
 
-        fell_back = torch.zeros(K, dtype=torch.bool, device=pos.device)
         if fallback_pos is not None:
-            bad = max_pen > float(self.cfg.collision_tol)
+            bad = (~torch.isfinite(max_pen)) | (max_pen > float(self.cfg.collision_tol))
             if bad.any():
-                fell_back = bad
+                fell_back = fell_back | bad
                 fb_flat = fallback_pos.reshape(K, total, 2)
                 P = torch.where(bad.view(K, 1, 1), fb_flat, P)
-                # Recompute residual after fallback
-                diff_fb = P.unsqueeze(2) - P.unsqueeze(1)
-                dist_fb = torch.linalg.norm(diff_fb, dim=-1)
-                ov_fb = torch.where(both_alive, (min_d - dist_fb).clamp(min=0.0), torch.zeros_like(dist_fb))
-                max_pen = torch.maximum(
-                    ov_fb.amax(dim=(1, 2)),
-                    torch.where(M.unsqueeze(-1), (P.abs() - lim).clamp(min=0.0), torch.zeros_like(P)).amax(dim=(1, 2)),
-                )
+                max_pen = self._compute_penetration(P.reshape(K, 2, A, 2), alive)
 
         return P.reshape(K, 2, A, 2), max_pen, fell_back
 
@@ -461,10 +489,8 @@ class BatchedTeamBattleEnv:
         def _rand(shape):
             return torch.rand(shape, generator=gen, device=self.device)
 
-        # Sample random vantage points strictly for `ids`
+        # Sample random vantage points strictly for `ids` (committed atomically after spawn feasibility passes)
         vp_p, vp_m = self._sample_vantage_points(k, gen, symmetric=symmetric)
-        self.vantage_pos[ids] = vp_p
-        self.vantage_mask[ids] = vp_m
 
         # Structured jittered grid spawn so even N=20 (21v21) starts cleanly non-overlapping!
         blue_pos = torch.zeros(k, A, 2, dtype=torch.float32, device=self.device)
@@ -511,8 +537,18 @@ class BatchedTeamBattleEnv:
 
         spawn_pos = torch.stack([blue_pos, red_pos], dim=1)  # (k, 2, A, 2)
         spawn_alive = torch.ones((k, 2, A), dtype=torch.bool, device=self.device)
-        spawn_pos, _, _ = self._resolve_collisions(spawn_pos, spawn_alive, fallback_pos=None, max_iters=64)
+        spawn_pos, spawn_pen, _ = self._resolve_collisions(spawn_pos, spawn_alive, fallback_pos=None, max_iters=64)
+        if bool((~torch.isfinite(spawn_pen)).any().item()) or bool((spawn_pen > self.cfg.collision_tol).any().item()):
+            raise ValueError(
+                f"Infeasible non-overlapping spawn layout for N={self.num_followers}, "
+                f"arena_half={self.cfg.arena_half}, leader_radius={self.cfg.leader_radius}, "
+                f"follower_radius={self.cfg.follower_radius}: "
+                f"max_penetration={float(spawn_pen.max().item()):.4f} > collision_tol={self.cfg.collision_tol}"
+            )
 
+        # Commit vantage points & feasible spawn state atomically only after feasibility check passes
+        self.vantage_pos[ids] = vp_p
+        self.vantage_mask[ids] = vp_m
         self.pos[ids] = spawn_pos
         self.vel[ids] = 0.0
         self.hp[ids] = self.max_hp.view(1, 1, A).expand(k, 2, A)
@@ -537,6 +573,7 @@ class BatchedTeamBattleEnv:
         self.silent_steps[ids] = 0
         on_vp_all = self._leader_on_vantage(self.pos, self.alive)
         self.prev_comm_adj[ids] = self._compute_comm_adj(self.pos[ids], self.alive[ids], on_vp_all[ids])
+        self.last_delivered_from[ids] = -1
 
         return self.get_observations()
 
@@ -1142,7 +1179,8 @@ class BatchedTeamBattleEnv:
             opp = 1 - team
             legal_atk, legal_heal = self.compute_legal_skill_matrices(team, pos_t, hp_t, alive_t, cd_t)
             slots = skill_slot[:, team]  # (E, N)
-            wants_skill = (slots > 0) & alive_t[:, team, 1:]
+            slot_in_bounds = (slots >= 1) & (slots <= K_SKILL_CANDS)
+            wants_skill = (slots != 0) & alive_t[:, team, 1:]
             safe_idx = (slots - 1).clamp(min=0, max=K_SKILL_CANDS - 1)  # (E, N)
             slot_was_valid = torch.gather(self._cur_skill_mask[:, team, :, 1:], -1, safe_idx.unsqueeze(-1)).squeeze(-1)
             raw_target_id = torch.gather(self._cur_skill_cand_ids[:, team], -1, safe_idx.unsqueeze(-1)).squeeze(-1)
@@ -1152,8 +1190,8 @@ class BatchedTeamBattleEnv:
             is_atk = (self.follower_roles == ROLE_ATTACKER).view(1, N)
             is_heal = (self.follower_roles == ROLE_HEALER).view(1, N)
 
-            atk_ok = wants_skill & slot_was_valid & has_valid_id & is_atk & torch.gather(legal_atk, -1, target_id.unsqueeze(-1)).squeeze(-1)
-            heal_ok = wants_skill & slot_was_valid & has_valid_id & is_heal & torch.gather(legal_heal, -1, target_id.unsqueeze(-1)).squeeze(-1)
+            atk_ok = wants_skill & slot_in_bounds & slot_was_valid & has_valid_id & is_atk & torch.gather(legal_atk, -1, target_id.unsqueeze(-1)).squeeze(-1)
+            heal_ok = wants_skill & slot_in_bounds & slot_was_valid & has_valid_id & is_heal & torch.gather(legal_heal, -1, target_id.unsqueeze(-1)).squeeze(-1)
             invalid_skill_attempts[:, team] = (wants_skill & (~(atk_ok | heal_ok))).sum(dim=-1)
 
             used_skill[:, team, 1:] = atk_ok | heal_ok
@@ -1200,10 +1238,12 @@ class BatchedTeamBattleEnv:
         comm_adj = self._compute_comm_adj(p_next, alive_next, leader_on_vantage)  # (E, 2, rx, tx)
         alive_f_count = alive_next[:, :, 1:].to(torch.float32).sum(dim=-1).clamp(min=1.0)  # (E, 2)
 
+        self.last_delivered_from.fill_(-1)
         if self.cfg.ideal_broadcast:
             # Alive Leader directly delivers latest command to all alive followers; dead Leader stops sending
             # (followers retain previously cached known_cmd_*)
             can_deliver = alive_next[:, :, 0:1] & (self.leader_cmd_seq > 0).unsqueeze(-1) & alive_next[:, :, 1:]
+            ideal_improved = can_deliver & (self.leader_cmd_seq.unsqueeze(-1) > self.known_cmd_seq[:, :, 1:])
             self.known_waypoints[:, :, 1:] = torch.where(
                 can_deliver.view(E, 2, N, 1, 1),
                 self.leader_waypoints.unsqueeze(2).expand(E, 2, N, NUM_SQUADS, 2),
@@ -1214,6 +1254,9 @@ class BatchedTeamBattleEnv:
             )
             self.known_cmd_issued_tick[:, :, 1:] = torch.where(
                 can_deliver, self.leader_cmd_issued_tick.unsqueeze(-1).expand(E, 2, N), self.known_cmd_issued_tick[:, :, 1:]
+            )
+            self.last_delivered_from[:, :, 1:] = torch.where(
+                ideal_improved, torch.zeros_like(self.last_delivered_from[:, :, 1:]), self.last_delivered_from[:, :, 1:]
             )
             comm_attempt_rate = torch.zeros(E, 2, device=self.device)
             comm_delivery_rate = torch.zeros(E, 2, device=self.device)
@@ -1274,6 +1317,9 @@ class BatchedTeamBattleEnv:
             self.known_cmd_seq[:, :, 1:] = torch.where(improved, best_seq, self.known_cmd_seq[:, :, 1:])
             self.known_cmd_issued_tick[:, :, 1:] = torch.where(improved, best_tick, self.known_cmd_issued_tick[:, :, 1:])
             self.known_waypoints[:, :, 1:] = torch.where(improved.view(E, 2, N, 1, 1), best_wp, self.known_waypoints[:, :, 1:])
+            self.last_delivered_from[:, :, 1:] = torch.where(
+                improved, best_tx, self.last_delivered_from[:, :, 1:]
+            )
 
             comm_attempt_rate = triggered_f.to(torch.float32).sum(dim=-1) / alive_f_count
             comm_delivery_rate = improved.to(torch.float32).sum(dim=-1) / alive_f_count
@@ -1408,4 +1454,5 @@ class BatchedTeamBattleEnv:
             "leader_seq": self.leader_cmd_seq[e].detach().cpu().numpy().copy(),
             "known_seq": self.known_cmd_seq[e].detach().cpu().numpy().copy(),
             "comm_adj": self.prev_comm_adj[e].detach().cpu().numpy().copy(),
+            "delivered_from": self.last_delivered_from[e].detach().cpu().numpy().copy(),
         }

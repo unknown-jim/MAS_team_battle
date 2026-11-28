@@ -18,12 +18,14 @@ from mas_battle.config import (
 )
 from mas_battle.env import BatchedTeamBattleEnv, _build_c2_tie_directions
 from mas_battle.mappo import (
+    CheckpointSchemaMismatchError,
     TeamMAPPOTrainer,
     _read_team_checkpoint,
     load_team_checkpoint_for_training,
+    save_canonical_team_checkpoint,
     save_stage_checkpoint,
 )
-from mas_battle.networks import FollowerHybridActor, LeaderActor
+from mas_battle.networks import FollowerHybridActor, LeaderActor, TeamSetValue
 from mas_battle.scripted import ScriptedFollowerPolicy, ScriptedLeaderPolicy
 from mas_battle.self_play import JointTeamPolicy, PFSPOpponentPool, evaluate_matchup
 from train import collect_leader_bc_dataset
@@ -111,8 +113,8 @@ class V3VantageFOVCollisionTests(unittest.TestCase):
         # 21v21 (42 units) dense converging stress test + dead-unit pass-through
         env21 = BatchedTeamBattleEnv(num_followers=20, num_envs=4, config=cfg, device="cpu", auto_reset=False)
         env21.reset(seed=17, symmetric=True)
-        # Verify spawn non-penetration
-        _, init_pen, _ = env21._resolve_collisions(env21.pos, env21.alive, max_iters=1)
+        # Verify spawn non-penetration DIRECTLY on committed env21.pos (WITHOUT calling _resolve_collisions!)
+        init_pen = env21._compute_penetration(env21.pos, env21.alive)
         self.assertLessEqual(float(init_pen.max().item()), cfg.collision_tol)
         for _ in range(25):
             # All 42 units rush toward center (0, 0)
@@ -557,6 +559,135 @@ class V3VantageFOVCollisionTests(unittest.TestCase):
             BattleConfig(arena_half=5.0, vantage_radius=2.0, vantage_min_count=4, vantage_max_count=5)
         with self.assertRaises(ValueError):
             BattleConfig(vantage_min_count=0, vantage_max_count=3)
+
+    def test_r1_audit_regressions_spawn_nan_v2_protect_pool_odd_dims_and_batch_isolation(self):
+        # P0: Overpacked infeasible spawn MUST raise ValueError (never commit infeasible positions)
+        for ah, fr in ((10.0, 1.50), (5.0, 0.55)):
+            bad_cfg = BattleConfig(arena_half=ah, follower_radius=fr, vantage_min_count=1, vantage_max_count=1, vantage_radius=1.0)
+            with self.assertRaises(ValueError):
+                BatchedTeamBattleEnv(num_followers=20, num_envs=1, config=bad_cfg, device="cpu", auto_reset=False)
+
+        # P1-1: NaN config fields rejected; NaN move triggers collision_fallback on affected env only
+        for kw in ({"arena_half": float("nan")}, {"vantage_radius": float("nan")}, {"follower_radius": float("nan")}, {"collision_tol": float("nan")}):
+            with self.assertRaises(ValueError):
+                BattleConfig(**kw)
+        cfg = BattleConfig(hidden_dim=32, num_heads=4)
+        env_nan = BatchedTeamBattleEnv(num_followers=4, num_envs=2, config=cfg, device="cpu", auto_reset=False)
+        env_nan.reset(seed=5)
+        pos0_before = env_nan.pos[0].clone()
+        fm_nan = torch.zeros(2, 2, 4, 2)
+        fm_nan[0, 0, 0, 0] = float("nan")
+        _, _, _, inf_nan = env_nan.step(
+            fm_nan, torch.zeros(2, 2, 4), torch.zeros(2, 2, 4, dtype=torch.long),
+            torch.zeros(2, 2, 2), torch.zeros(2, 2, 2, 2),
+        )
+        self.assertTrue(bool(inf_nan["collision_fallback"][0].item()))
+        self.assertFalse(bool(inf_nan["collision_fallback"][1].item()))
+        self.assertTrue(bool(torch.isfinite(env_nan.pos).all().item()))
+        self.assertTrue(torch.allclose(env_nan.pos[0], pos0_before, atol=1e-6))
+
+        # P1-2 & P1-3: Default canonical save protects valid v2 baseline; writer/eval/pool protocol consistency
+        f32 = FollowerHybridActor(hidden_dim=32, num_heads=4)
+        l32 = LeaderActor(hidden_dim=32)
+        with TemporaryDirectory() as tmp:
+            p_v2 = Path(tmp) / "best_v2.pt"
+            # Synthesize readable v2 payload
+            torch.save({"algorithm": "TEAM_MAPPO", "obs_version": 2, "obs_layout": "v2_2d_hier_et_gossip_ptr", "follower": {}}, p_v2)
+            v2_bytes = p_v2.read_bytes()
+            r_prot = save_canonical_team_checkpoint(str(p_v2), f32, leader_actor=l32, leader_kind="learned", score=-999.0, eval_signature="sig_v3")
+            self.assertFalse(r_prot["updated"])
+            self.assertEqual(r_prot["reason"], "schema_version_mismatch")
+            self.assertEqual(p_v2.read_bytes(), v2_bytes)
+            # Explicit schema upgrade succeeds
+            r_upg = save_canonical_team_checkpoint(
+                str(p_v2), f32, leader_actor=l32, leader_kind="learned", score=0.5, eval_signature="sig_v3", allow_schema_upgrade=True
+            )
+            self.assertTrue(r_upg["updated"])
+            self.assertEqual(r_upg["reason"], "schema_upgraded")
+
+            # Writer refuses actor with tampered _obs_version=2
+            f_bad = FollowerHybridActor(hidden_dim=32, num_heads=4)
+            f_bad._obs_version.fill_(2)
+            with self.assertRaises(ValueError):
+                save_canonical_team_checkpoint(str(Path(tmp) / "bad.pt"), f_bad, score=0.1, eval_signature="sig_v3")
+
+            # Eval loader rejects missing leader_style (consistent with training loader)
+            p_nostyle = Path(tmp) / "nostyle.pt"
+            raw = torch.load(p_v2, map_location="cpu", weights_only=True)
+            del raw["leader_style"]
+            torch.save(raw, p_nostyle)
+            with self.assertRaises(ValueError):
+                JointTeamPolicy.from_checkpoint(str(p_nostyle), device="cpu")
+
+            # PFSP pool rejects v2 schema or tampered buffer in add_snapshot & materialize
+            pool = PFSPOpponentPool(32, 4, arena_half=20.0)
+            with self.assertRaises(ValueError):
+                pool.add_snapshot("bad_v2", f_bad, leader_kind="scripted")
+            with self.assertRaises(ValueError):
+                pool.add_snapshot("bad_schema", f32, leader_kind="scripted", schema={"obs_version": 2, "obs_layout": "v2"})
+            # P1-4: Non-default arena_half=20.0 propagates to pool anchors and scripted checkpoint loader
+            mat_anchor = pool.materialize(pool.entries[0], device="cpu")
+            self.assertEqual(mat_anchor.scripted_leader.arena_half, 20.0)
+            self.assertEqual(mat_anchor.scripted_follower.arena_half, 20.0)
+            p_scr20 = Path(tmp) / "scr20.pt"
+            save_stage_checkpoint(str(p_scr20), f32, leader_kind="scripted", score=0.2, eval_signature="sig")
+            pol20 = JointTeamPolicy.from_checkpoint(str(p_scr20), device="cpu", arena_half=20.0)
+            self.assertEqual(pol20.scripted_leader.arena_half, 20.0)
+
+        # P1-5: Odd hidden_dim=33 rejected everywhere
+        with self.assertRaises(ValueError):
+            BattleConfig(hidden_dim=33, num_heads=1)
+        with self.assertRaises(ValueError):
+            FollowerHybridActor(hidden_dim=33, num_heads=1)
+        with self.assertRaises(ValueError):
+            LeaderActor(hidden_dim=33)
+        with self.assertRaises(ValueError):
+            TeamSetValue(hidden_dim=33)
+
+        # P1-6: Odd num_games with swap_sides=True rejected cleanly
+        with self.assertRaises(ValueError):
+            evaluate_matchup(
+                JointTeamPolicy.scripted("balanced"), JointTeamPolicy.scripted("balanced"),
+                num_followers=6, num_games=5, cfg=cfg, device="cpu", swap_sides=True,
+            )
+
+        # P2-1: Per-env convergence isolation (crowded env 1 must NOT perturb converged env 0)
+        e_solo = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg, device="cpu", auto_reset=False)
+        e_pair = BatchedTeamBattleEnv(num_followers=4, num_envs=2, config=cfg, device="cpu", auto_reset=False)
+        e_pair.pos[0].copy_(e_solo.pos[0])
+        for env_i in (e_solo, e_pair):
+            env_i.alive.fill_(False)
+            env_i.alive[0, 0, 1] = True
+            env_i.alive[0, 0, 2] = True
+            env_i.pos[0, 0, 1] = torch.tensor([0.0, 0.0])
+            env_i.pos[0, 0, 2] = torch.tensor([0.8995, 0.0])
+        # Make env 1 heavily crowded so it runs multiple Jacobi iterations
+        e_pair.alive[1, 0, 1:5] = True
+        for k_i, x0 in enumerate((0.0, 0.2, 0.4, 0.6), start=1):
+            e_pair.pos[1, 0, k_i] = torch.tensor([x0, 0.0])
+        p_solo, _, _ = e_solo._resolve_collisions(e_solo.pos, e_solo.alive)
+        p_pair, _, _ = e_pair._resolve_collisions(e_pair.pos, e_pair.alive)
+        self.assertTrue(torch.equal(p_solo[0], p_pair[0]))
+
+        # P2-2 & P2-3: delivered_from tracked in snapshot_frame; out-of-bounds skill slot=7 rejected
+        e_sk = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg, device="cpu", auto_reset=False)
+        e_sk.reset(seed=9)
+        e_sk.pos[0, 0, 1] = torch.tensor([-0.5, 0.0])
+        e_sk.pos[0, 1, 1] = torch.tensor([0.5, 0.0])
+        e_sk.get_observations()
+        hp_enemy_before = float(e_sk.hp[0, 1, 1].item())
+        bad_slot = torch.zeros(1, 2, 4, dtype=torch.long)
+        bad_slot[0, 0, 0] = 7  # Out-of-bounds (> K_SKILL_CANDS=6)
+        _, _, _, inf_sk = e_sk.step(
+            torch.zeros(1, 2, 4, 2), torch.zeros(1, 2, 4), bad_slot,
+            torch.zeros(1, 2, 2), torch.zeros(1, 2, 2, 2),
+        )
+        self.assertEqual(float(e_sk.hp[0, 1, 1].item()), hp_enemy_before)
+        self.assertEqual(int(inf_sk["invalid_skill_attempts"][0, 0].item()), 1)
+        snap_sk = e_sk.snapshot_frame(0)
+        self.assertIn("delivered_from", snap_sk)
+        # Leader issued seq=1 at t=0 -> nearby followers should have delivered_from == 0
+        self.assertTrue((snap_sk["delivered_from"][0, 1:] == 0).any())
 
 
 if __name__ == "__main__":

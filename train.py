@@ -475,7 +475,7 @@ def run_training(
     dev = torch.device(device)
     battle_cfg = cfg if cfg is not None else BattleConfig(ideal_broadcast=ideal_broadcast, hidden_dim=hidden_dim)
     trainer = TeamMAPPOTrainer(battle_cfg, device=dev)
-    pool = PFSPOpponentPool(battle_cfg.hidden_dim, battle_cfg.num_heads, seed=seed + 7)
+    pool = PFSPOpponentPool(battle_cfg.hidden_dim, battle_cfg.num_heads, seed=seed + 7, arena_half=battle_cfg.arena_half)
 
     stages_to_run = (1, 2, 3) if stage == "all" else (int(stage),)
     stage_iter_map = {1: int(stage1_iters), 2: int(stage2_iters), 3: int(stage3_iters)}

@@ -125,8 +125,12 @@ def _read_file_bytes_exact(path_str: str) -> bytes:
         return data
 
 
+class CheckpointSchemaMismatchError(ValueError):
+    """Raised when a readable checkpoint uses a different obs/schema version or layout."""
+
+
 def _is_corruption_error(exc: BaseException) -> bool:
-    if isinstance(exc, _OOM_TYPES):
+    if isinstance(exc, (_OOM_TYPES, CheckpointSchemaMismatchError)):
         return False
     if isinstance(
         exc,
@@ -242,16 +246,44 @@ def _check_scalar_int64_buffer(state: dict, key: str, expected: int, owner: str)
         raise ValueError(f"Invalid {owner} buffer {key}: expected {expected}")
 
 
+def _validate_actor_buffers(
+    follower_state: dict,
+    leader_state: Optional[dict] = None,
+    *,
+    leader_kind: str = "scripted",
+):
+    if not isinstance(follower_state, dict):
+        raise ValueError("Missing follower state_dict")
+    _check_scalar_int64_buffer(follower_state, "_obs_version", OBS_VERSION, "follower")
+    _check_scalar_int64_buffer(follower_state, "_k_skill", K_SKILL_CANDS, "follower")
+    if leader_kind == "learned":
+        if not isinstance(leader_state, dict):
+            raise ValueError("Missing leader state_dict for leader_kind='learned'")
+        _check_scalar_int64_buffer(leader_state, "_obs_version", OBS_VERSION, "leader")
+        _check_scalar_int64_buffer(leader_state, "_max_vp", MAX_VANTAGE_POINTS, "leader")
+
+
+def _valid_arch_dims(h: object, nh: object) -> bool:
+    return (
+        isinstance(h, int) and not isinstance(h, bool) and h > 0 and (h % 2 == 0)
+        and isinstance(nh, int) and not isinstance(nh, bool) and nh > 0
+        and (h % nh == 0)
+    )
+
+
 def _read_team_checkpoint(path_or_buf, *, map_location="cpu") -> dict:
     ckpt = torch.load(path_or_buf, map_location=map_location, weights_only=True)
     if not isinstance(ckpt, dict):
         raise ValueError("Expected team checkpoint dictionary")
     if ckpt.get("algorithm") != "TEAM_MAPPO":
         raise ValueError(f"Unsupported checkpoint algorithm {ckpt.get('algorithm')!r}")
-    if ckpt.get("obs_version") != int(OBS_VERSION):
-        raise ValueError(f"Incompatible obs_version {ckpt.get('obs_version')!r} (expected {OBS_VERSION})")
+    obs_ver = ckpt.get("obs_version")
+    if isinstance(obs_ver, bool) or not isinstance(obs_ver, int) or obs_ver <= 0:
+        raise ValueError(f"Corrupt obs_version {obs_ver!r}")
+    if obs_ver != int(OBS_VERSION):
+        raise CheckpointSchemaMismatchError(f"Incompatible obs_version {obs_ver!r} (expected {OBS_VERSION})")
     if ckpt.get("obs_layout") != str(OBS_LAYOUT):
-        raise ValueError(f"Incompatible obs_layout {ckpt.get('obs_layout')!r} (expected {OBS_LAYOUT!r})")
+        raise CheckpointSchemaMismatchError(f"Incompatible obs_layout {ckpt.get('obs_layout')!r} (expected {OBS_LAYOUT!r})")
     for k, expected in (
         ("k_ctx_allies", K_CTX_ALLIES),
         ("k_ctx_enemies", K_CTX_ENEMIES),
@@ -259,18 +291,8 @@ def _read_team_checkpoint(path_or_buf, *, map_location="cpu") -> dict:
         ("max_vantage_points", MAX_VANTAGE_POINTS),
     ):
         if ckpt.get(k) != int(expected):
-            raise ValueError(f"Incompatible checkpoint {k}: got {ckpt.get(k)!r}, expected {expected}")
-    f_state = ckpt.get("follower")
-    if not isinstance(f_state, dict):
-        raise ValueError("Missing follower state_dict")
-    _check_scalar_int64_buffer(f_state, "_obs_version", OBS_VERSION, "follower")
-    _check_scalar_int64_buffer(f_state, "_k_skill", K_SKILL_CANDS, "follower")
-    if ckpt.get("leader_kind") == "learned":
-        l_state = ckpt.get("leader")
-        if not isinstance(l_state, dict):
-            raise ValueError("Missing leader state_dict for leader_kind='learned'")
-        _check_scalar_int64_buffer(l_state, "_obs_version", OBS_VERSION, "leader")
-        _check_scalar_int64_buffer(l_state, "_max_vp", MAX_VANTAGE_POINTS, "leader")
+            raise CheckpointSchemaMismatchError(f"Incompatible checkpoint {k}: got {ckpt.get(k)!r}, expected {expected}")
+    _validate_actor_buffers(ckpt.get("follower"), ckpt.get("leader"), leader_kind=str(ckpt.get("leader_kind")))
     return ckpt
 
 
@@ -285,10 +307,13 @@ def save_canonical_team_checkpoint(
     eval_signature: str,
     metrics: Optional[dict] = None,
     allow_eval_signature_replace: bool = False,
+    allow_schema_upgrade: bool = False,
 ) -> dict:
     """Atomically maintain single canonical best joint team checkpoint in repo."""
     if leader_kind not in ("scripted", "learned"):
         raise ValueError(f"leader_kind must be 'scripted' or 'learned', got {leader_kind!r}")
+    if leader_style not in ("balanced", "aggressive", "defensive"):
+        raise ValueError(f"leader_style must be balanced/aggressive/defensive, got {leader_style!r}")
     if leader_kind == "learned" and leader_actor is None:
         raise ValueError("leader_actor must be provided when leader_kind='learned'")
     if leader_kind == "learned" and leader_actor is not None and int(leader_actor.hidden_dim) != int(follower_actor.hidden_dim):
@@ -296,6 +321,17 @@ def save_canonical_team_checkpoint(
             f"leader_actor.hidden_dim ({leader_actor.hidden_dim}) must match "
             f"follower_actor.hidden_dim ({follower_actor.hidden_dim})"
         )
+    if not _valid_arch_dims(follower_actor.hidden_dim, follower_actor.num_heads):
+        raise ValueError(
+            f"Invalid follower_actor dims: hidden_dim={follower_actor.hidden_dim}, num_heads={follower_actor.num_heads}"
+        )
+    f_state_cpu = {k: v.detach().cpu() for k, v in follower_actor.state_dict().items()}
+    l_state_cpu = (
+        {k: v.detach().cpu() for k, v in leader_actor.state_dict().items()}
+        if leader_kind == "learned" and leader_actor is not None
+        else None
+    )
+    _validate_actor_buffers(f_state_cpu, l_state_cpu, leader_kind=leader_kind)
     if isinstance(score, (bool, np.bool_)) or not isinstance(score, (int, float, np.number)) or not math.isfinite(float(score)):
         raise ValueError(f"score must be a finite number, got {score!r}")
 
@@ -319,6 +355,16 @@ def save_canonical_team_checkpoint(
                 existing = _read_team_checkpoint(path_str, map_location="cpu")
             except _OOM_TYPES:
                 raise
+            except CheckpointSchemaMismatchError:
+                if not allow_schema_upgrade:
+                    return {
+                        "updated": False,
+                        "reason": "schema_version_mismatch",
+                        "path": path_str,
+                        "new_score": score_val,
+                        "previous_score": None,
+                    }
+                reason = "schema_upgraded"
             except Exception as first_exc:
                 if not _is_corruption_error(first_exc):
                     raise
@@ -327,6 +373,16 @@ def save_canonical_team_checkpoint(
                     existing = _read_team_checkpoint(io.BytesIO(raw_bytes), map_location="cpu")
                 except _OOM_TYPES:
                     raise
+                except CheckpointSchemaMismatchError:
+                    if not allow_schema_upgrade:
+                        return {
+                            "updated": False,
+                            "reason": "schema_version_mismatch",
+                            "path": path_str,
+                            "new_score": score_val,
+                            "previous_score": None,
+                        }
+                    reason = "schema_upgraded"
                 except Exception as second_exc:
                     if not _is_corruption_error(second_exc):
                         raise
@@ -335,11 +391,7 @@ def save_canonical_team_checkpoint(
             if existing is not None:
                 ex_h = existing.get("hidden_dim")
                 ex_nh = existing.get("num_heads")
-                valid_dims = (
-                    isinstance(ex_h, int) and not isinstance(ex_h, bool) and ex_h > 0
-                    and isinstance(ex_nh, int) and not isinstance(ex_nh, bool) and ex_nh > 0
-                    and (ex_h % ex_nh == 0)
-                )
+                valid_dims = _valid_arch_dims(ex_h, ex_nh)
                 f_ok = False
                 l_ok = False
                 if valid_dims:
@@ -410,12 +462,8 @@ def save_canonical_team_checkpoint(
         payload = {
             **expected_schema,
             "leader_style": str(leader_style),
-            "follower": {k: v.detach().cpu() for k, v in follower_actor.state_dict().items()},
-            "leader": (
-                {k: v.detach().cpu() for k, v in leader_actor.state_dict().items()}
-                if leader_kind == "learned" and leader_actor is not None
-                else None
-            ),
+            "follower": f_state_cpu,
+            "leader": l_state_cpu,
             "canonical_score": score_val,
             "eval_signature": cur_sig,
             "canonical_metrics": clean_metrics,
@@ -453,6 +501,17 @@ def save_stage_checkpoint(
             f"leader_actor.hidden_dim ({leader_actor.hidden_dim}) must match "
             f"follower_actor.hidden_dim ({follower_actor.hidden_dim})"
         )
+    if not _valid_arch_dims(follower_actor.hidden_dim, follower_actor.num_heads):
+        raise ValueError(
+            f"Invalid follower_actor dims: hidden_dim={follower_actor.hidden_dim}, num_heads={follower_actor.num_heads}"
+        )
+    f_state_cpu = {k: v.detach().cpu() for k, v in follower_actor.state_dict().items()}
+    l_state_cpu = (
+        {k: v.detach().cpu() for k, v in leader_actor.state_dict().items()}
+        if leader_kind == "learned" and leader_actor is not None
+        else None
+    )
+    _validate_actor_buffers(f_state_cpu, l_state_cpu, leader_kind=leader_kind)
     if isinstance(score, (bool, np.bool_)) or not isinstance(score, (int, float, np.number)) or not math.isfinite(float(score)):
         raise ValueError(f"score must be a finite number, got {score!r}")
 
@@ -467,12 +526,8 @@ def save_stage_checkpoint(
     payload = {
         **_checkpoint_schema(follower_actor, leader_kind),
         "leader_style": str(leader_style),
-        "follower": {k: v.detach().cpu() for k, v in follower_actor.state_dict().items()},
-        "leader": (
-            {k: v.detach().cpu() for k, v in leader_actor.state_dict().items()}
-            if leader_kind == "learned" and leader_actor is not None
-            else None
-        ),
+        "follower": f_state_cpu,
+        "leader": l_state_cpu,
         "canonical_score": float(score),
         "eval_signature": "" if eval_signature is None else str(eval_signature),
         "canonical_metrics": clean_metrics,
@@ -510,11 +565,7 @@ def load_team_checkpoint_for_training(
 
     h_dim = ckpt.get("hidden_dim")
     n_heads = ckpt.get("num_heads")
-    if (
-        isinstance(h_dim, bool) or not isinstance(h_dim, int) or h_dim <= 0
-        or isinstance(n_heads, bool) or not isinstance(n_heads, int) or n_heads <= 0
-        or (h_dim % n_heads != 0)
-    ):
+    if not _valid_arch_dims(h_dim, n_heads):
         raise ValueError(f"Invalid checkpoint architecture dims: hidden_dim={h_dim!r}, num_heads={n_heads!r}")
     if h_dim != int(cfg.hidden_dim) or n_heads != int(cfg.num_heads):
         raise ValueError(

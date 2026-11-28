@@ -115,6 +115,10 @@ class FollowerHybridActor(nn.Module):
 
     def __init__(self, hidden_dim: int = 128, num_heads: int = 4, *, init_weights: bool = True):
         super().__init__()
+        if isinstance(hidden_dim, bool) or not isinstance(hidden_dim, int) or hidden_dim <= 0 or (hidden_dim % 2 != 0):
+            raise ValueError(f"hidden_dim must be a positive even integer, got {hidden_dim!r}")
+        if isinstance(num_heads, bool) or not isinstance(num_heads, int) or num_heads <= 0 or (hidden_dim % num_heads != 0):
+            raise ValueError(f"hidden_dim ({hidden_dim}) must be divisible by positive num_heads ({num_heads})")
         self.hidden_dim = int(hidden_dim)
         self.num_heads = int(num_heads)
         self.register_buffer("_obs_version", torch.tensor(OBS_VERSION, dtype=torch.int64))
@@ -312,6 +316,8 @@ class LeaderActor(nn.Module):
 
     def __init__(self, hidden_dim: int = 128, *, init_weights: bool = True):
         super().__init__()
+        if isinstance(hidden_dim, bool) or not isinstance(hidden_dim, int) or hidden_dim <= 0 or (hidden_dim % 2 != 0):
+            raise ValueError(f"hidden_dim must be a positive even integer, got {hidden_dim!r}")
         self.hidden_dim = int(hidden_dim)
         self.register_buffer("_obs_version", torch.tensor(OBS_VERSION, dtype=torch.int64))
         self.register_buffer("_max_vp", torch.tensor(MAX_VANTAGE_POINTS, dtype=torch.int64))
@@ -470,6 +476,8 @@ class TeamSetValue(nn.Module):
 
     def __init__(self, hidden_dim: int = 128):
         super().__init__()
+        if isinstance(hidden_dim, bool) or not isinstance(hidden_dim, int) or hidden_dim <= 0 or (hidden_dim % 2 != 0):
+            raise ValueError(f"hidden_dim must be a positive even integer, got {hidden_dim!r}")
         self.hidden_dim = int(hidden_dim)
         self.register_buffer("_obs_version", torch.tensor(OBS_VERSION, dtype=torch.int64))
         self.register_buffer("_max_vp", torch.tensor(MAX_VANTAGE_POINTS, dtype=torch.int64))

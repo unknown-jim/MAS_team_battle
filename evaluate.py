@@ -34,7 +34,9 @@ def evaluate_checkpoint_suite(
     """Run comprehensive multi-scale + paired Gossip vs Ideal Broadcast evaluation."""
     base_cfg = cfg if cfg is not None else BattleConfig(ideal_broadcast=False)
     dev = torch.device(device)
-    policy_gossip = JointTeamPolicy.from_checkpoint(ckpt_path, device=dev, ideal_broadcast=False, policy_id="learner_gossip")
+    policy_gossip = JointTeamPolicy.from_checkpoint(
+        ckpt_path, device=dev, ideal_broadcast=False, policy_id="learner_gossip", arena_half=base_cfg.arena_half
+    )
     anchors = ("balanced", "aggressive", "defensive")
 
     scale_reports: List[dict] = []
@@ -45,7 +47,7 @@ def evaluate_checkpoint_suite(
         wrs, kos, srs, margins, comms, dels, covs, ages, heals, dmgs, lens, vps, col_fbs = ([] for _ in range(13))
         max_pen_scale = 0.0
         for a_idx, style in enumerate(anchors):
-            opp = JointTeamPolicy.scripted(style)
+            opp = JointTeamPolicy.scripted(style, arena_half=base_cfg.arena_half)
             want_replay = (replay_gif_path is not None or keyframes_png_path is not None) and (n == replay_scale) and (style == "balanced") and (not replay_frames)
             res = evaluate_matchup(
                 policy_gossip, opp,
@@ -97,10 +99,12 @@ def evaluate_checkpoint_suite(
         })
 
     # Paired transmission ablation (P1-2): preserve ALL caller base_cfg fields, toggling ONLY ideal_broadcast
-    opp_bal = JointTeamPolicy.scripted("balanced")
+    opp_bal = JointTeamPolicy.scripted("balanced", arena_half=base_cfg.arena_half)
     cfg_gossip = replace(base_cfg, ideal_broadcast=False)
     cfg_ideal = replace(base_cfg, ideal_broadcast=True)
-    policy_ideal = JointTeamPolicy.from_checkpoint(ckpt_path, device=dev, ideal_broadcast=True, policy_id="learner_ideal")
+    policy_ideal = JointTeamPolicy.from_checkpoint(
+        ckpt_path, device=dev, ideal_broadcast=True, policy_id="learner_ideal", arena_half=base_cfg.arena_half
+    )
 
     ab_gossip = evaluate_matchup(
         policy_gossip, opp_bal,
