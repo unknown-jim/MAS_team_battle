@@ -29,7 +29,7 @@ from mas_battle.mappo import (
 from mas_battle.networks import FollowerHybridActor, LeaderActor, TeamSetValue
 from mas_battle.scripted import ScriptedFollowerPolicy, ScriptedLeaderPolicy
 from mas_battle.self_play import JointTeamPolicy, PFSPOpponentPool, evaluate_matchup
-from train import collect_leader_bc_dataset
+from train import collect_follower_bc_dataset, collect_leader_bc_dataset, run_training
 
 
 class V3VantageFOVCollisionTests(unittest.TestCase):
@@ -730,6 +730,40 @@ class V3VantageFOVCollisionTests(unittest.TestCase):
         self.assertIn("delivered_from", snap_sk)
         # Leader issued seq=1 at t=0 -> nearby followers should have delivered_from == 0
         self.assertTrue((snap_sk["delivered_from"][0, 1:] == 0).any())
+
+    def test_stage1_follower_bc_warmstart_and_scripted_active_engagement(self):
+        cfg = BattleConfig(max_steps=80, hidden_dim=32, num_heads=4)
+        # 1) Scripted vs Scripted under strict 7.0m local FOV actively engages & uses vantage points (no 0-damage standoff!)
+        res_s = evaluate_matchup(
+            JointTeamPolicy.scripted("balanced"), JointTeamPolicy.scripted("aggressive"),
+            num_followers=6, num_games=2, cfg=cfg, device="cpu", seed=101, deterministic=True,
+        )
+        self.assertGreater(res_s["mean_damage_dealt"], 100.0)
+        self.assertGreater(res_s["mean_leader_vantage_rate"], 0.1)
+
+        # 2) Follower BC dataset & train_follower_bc supervise cleanly without touching follower_opt
+        trainer = TeamMAPPOTrainer(cfg, device="cpu")
+        pool = PFSPOpponentPool(cfg.hidden_dim, cfg.num_heads, arena_half=cfg.arena_half)
+        envs = {6: BatchedTeamBattleEnv(num_followers=6, num_envs=2, config=cfg, device="cpu", auto_reset=False)}
+        ds, diag = collect_follower_bc_dataset(
+            envs, [6], pool, ScriptedLeaderPolicy("balanced"), ScriptedFollowerPolicy("balanced"),
+            rollout_steps=10, rollouts_per_opp_block=1, ideal_broadcast=False, seed=7, blocks_per_scale=1,
+        )
+        self.assertGreater(diag["alive_rows"], 0)
+        bc_stats = trainer.train_follower_bc(ds, num_steps=15, batch_size=64)
+        self.assertLess(bc_stats["move_mse"], 0.5)
+        self.assertEqual(len(trainer.follower_opt.state), 0)
+
+        # 3) End-to-end Stage 1 with stage1_bc_steps > 0
+        with TemporaryDirectory() as tmp:
+            summary = run_training(
+                stage="1", scales=(6,), num_envs=2, rollout_steps=8,
+                stage1_bc_steps=6, stage1_bc_blocks_per_scale=1, stage1_critic_warmup_iters=1,
+                stage1_iters=2, eval_interval=2, eval_games_per_anchor=2,
+                seed=5, device="cpu", out_dir=str(Path(tmp) / "run"),
+                canonical_path=str(Path(tmp) / "models" / "best_team_mappo.pt"), cfg=cfg,
+            )
+            self.assertEqual([(h["stage"], h["stage_iter"]) for h in summary["history"]], [(1, 0), (1, 2)])
 
 
 if __name__ == "__main__":

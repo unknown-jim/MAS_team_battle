@@ -310,7 +310,7 @@ class BatchedTeamBattleEnv:
         n_iters = self.cfg.collision_max_iters if max_iters is None else int(max_iters)
         early_tol = float(self.cfg.collision_early_exit_tol)
 
-        for _ in range(max(1, n_iters)):
+        for it in range(max(1, n_iters)):
             row_nf = (~torch.isfinite(P) & M.unsqueeze(-1)).any(dim=(1, 2))
             P_safe = torch.where(torch.isfinite(P), P, torch.zeros_like(P))
             diff = P_safe.unsqueeze(2) - P_safe.unsqueeze(1)  # (K, 2A, 2A, 2)
@@ -319,7 +319,8 @@ class BatchedTeamBattleEnv:
             pair_pen = overlap.amax(dim=(1, 2))
             wall_excess = torch.where(M.unsqueeze(-1), (P_safe.abs() - lim).clamp(min=0.0), torch.zeros_like(P_safe)).amax(dim=(1, 2))
             env_active = (~row_nf) & (torch.maximum(pair_pen, wall_excess) > early_tol)
-            if not bool(env_active.any().item()):
+            # Check host early-exit on iter 0 and every 4th iter (converged envs are already frozen by upd_mask)
+            if (it == 0 or (it & 3) == 3) and not bool(env_active.any().item()):
                 break
 
             has_sep = dist > 1e-6

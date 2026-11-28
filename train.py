@@ -29,6 +29,10 @@ from mas_battle.config import (
     BattleConfig,
     DEFAULT_DEVICE,
     ENTITY_FEAT_DIM,
+    FOLLOWER_SELF_DIM,
+    K_CTX_ALLIES,
+    K_CTX_ENEMIES,
+    K_SKILL_CANDS,
     LEADER_SELF_DIM,
     MAX_VANTAGE_POINTS,
     VANTAGE_FEAT_DIM,
@@ -43,7 +47,7 @@ from mas_battle.mappo import (
     save_canonical_team_checkpoint,
     save_stage_checkpoint,
 )
-from mas_battle.scripted import ScriptedLeaderPolicy
+from mas_battle.scripted import ScriptedFollowerPolicy, ScriptedLeaderPolicy
 from mas_battle.self_play import (
     JointTeamPolicy,
     PFSPOpponentPool,
@@ -437,6 +441,84 @@ def collect_leader_bc_dataset(
     return dataset, diag
 
 
+@torch.no_grad()
+def collect_follower_bc_dataset(
+    envs: Dict[int, BatchedTeamBattleEnv],
+    scale_list: List[int],
+    pool: PFSPOpponentPool,
+    expert_leader: ScriptedLeaderPolicy,
+    expert_follower: ScriptedFollowerPolicy,
+    *,
+    rollout_steps: int,
+    rollouts_per_opp_block: int,
+    ideal_broadcast: bool,
+    seed: int,
+    blocks_per_scale: int = 2,
+) -> Tuple[Dict[str, torch.Tensor], Dict[str, object]]:
+    """Collect multi-scale on-distribution Follower BC demonstrations from ScriptedFollowerPolicy."""
+    frozen_entries = [e for e in pool.entries if e.is_anchor]
+    if not frozen_entries:
+        frozen_entries = list(pool.entries)
+    local_rng = np.random.default_rng(int(seed))
+
+    chunks: Dict[str, List[torch.Tensor]] = defaultdict(list)
+    by_scale: Dict[int, int] = {int(n): 0 for n in scale_list}
+    block_counter = 0
+
+    for n in scale_list:
+        env = envs[int(n)]
+        dev = env.device
+        for b_i in range(max(1, int(blocks_per_scale))):
+            block_counter += 1
+            entry = frozen_entries[(b_i + int(local_rng.integers(0, len(frozen_entries)))) % len(frozen_entries)]
+            opp_policy = pool.materialize(entry, device=dev, ideal_broadcast=ideal_broadcast)
+            obs = env.reset(seed=int(seed) * 1009 + block_counter * 17 + int(n), symmetric=True)
+            for _ in range(max(1, int(rollouts_per_opp_block))):
+                for _ in range(int(rollout_steps)):
+                    f_move, f_theta, f_skill = expert_follower.act(obs, team=0)
+                    l_move, l_wp = expert_leader.act(obs, team=0)
+                    r_act = opp_policy.act(obs, team=1, deterministic=False)
+
+                    alive_f = obs["follower_alive"][:, 0]  # (E, N)
+                    if alive_f.any():
+                        cnt = int(alive_f.sum().item())
+                        by_scale[int(n)] += cnt
+                        chunks["follower_self"].append(obs["follower_self"][:, 0][alive_f].detach().cpu())
+                        chunks["ally_ctx"].append(obs["ally_ctx"][:, 0][alive_f].detach().cpu())
+                        chunks["enemy_ctx"].append(obs["enemy_ctx"][:, 0][alive_f].detach().cpu())
+                        chunks["skill_cand_feats"].append(obs["skill_cand_feats"][:, 0][alive_f].detach().cpu())
+                        chunks["skill_mask"].append(obs["skill_mask"][:, 0][alive_f].detach().cpu())
+                        chunks["target_move"].append(f_move[alive_f].detach().cpu())
+                        chunks["target_theta"].append(f_theta[alive_f].detach().cpu())
+                        chunks["target_skill"].append(f_skill[alive_f].detach().cpu())
+
+                    obs, _, terminated, _ = env.step(
+                        torch.stack([f_move, r_act["follower_move"]], dim=1),
+                        torch.stack([f_theta, r_act["follower_theta"]], dim=1),
+                        torch.stack([f_skill, r_act["follower_skill"]], dim=1),
+                        torch.stack([l_move, r_act["leader_move"]], dim=1),
+                        torch.stack([l_wp, r_act["leader_wp"]], dim=1),
+                    )
+                    if terminated.any():
+                        done_ids = torch.nonzero(terminated, as_tuple=False).flatten()
+                        obs = env.reset(env_ids=done_ids)
+
+    if chunks["follower_self"]:
+        dataset = {k: torch.cat(v, dim=0) for k, v in chunks.items()}
+    else:
+        dataset = {
+            "follower_self": torch.zeros((0, FOLLOWER_SELF_DIM), dtype=torch.float32),
+            "ally_ctx": torch.zeros((0, K_CTX_ALLIES, ENTITY_FEAT_DIM), dtype=torch.float32),
+            "enemy_ctx": torch.zeros((0, K_CTX_ENEMIES, ENTITY_FEAT_DIM), dtype=torch.float32),
+            "skill_cand_feats": torch.zeros((0, K_SKILL_CANDS, ENTITY_FEAT_DIM), dtype=torch.float32),
+            "skill_mask": torch.zeros((0, 1 + K_SKILL_CANDS), dtype=torch.bool),
+            "target_move": torch.zeros((0, 2), dtype=torch.float32),
+            "target_theta": torch.zeros((0,), dtype=torch.float32),
+            "target_skill": torch.zeros((0,), dtype=torch.long),
+        }
+    return dataset, {"alive_rows": int(dataset["follower_self"].shape[0]), "by_scale": by_scale}
+
+
 def run_training(
     *,
     stage: str = "all",
@@ -456,6 +538,9 @@ def run_training(
     canonical_path: Optional[str] = None,
     cfg: Optional[BattleConfig] = None,
     init_checkpoint: Optional[str] = None,
+    stage1_bc_steps: int = 0,
+    stage1_bc_blocks_per_scale: int = 2,
+    stage1_critic_warmup_iters: int = 4,
     stage3_bc_steps: int = 200,
     stage3_bc_blocks_per_scale: int = 2,
     stage3_critic_warmup_iters: int = 4,
@@ -642,6 +727,77 @@ def run_training(
         for n in scale_list:
             active_opp_per_scale[n] = None
             block_idx_per_scale[n] = -1
+
+        if st == 1 and int(stage1_bc_steps) > 0 and init_checkpoint is None:
+            expert_follower = ScriptedFollowerPolicy(active_scripted_style, arena_half=battle_cfg.arena_half)
+            f_ds, f_diag = collect_follower_bc_dataset(
+                envs, scale_list, pool, scripted_leader, expert_follower,
+                rollout_steps=rollout_steps,
+                rollouts_per_opp_block=rollouts_per_opp_block,
+                ideal_broadcast=battle_cfg.ideal_broadcast,
+                seed=seed * 19 + 53,
+                blocks_per_scale=stage1_bc_blocks_per_scale,
+            )
+            f_bc = trainer.train_follower_bc(f_ds, num_steps=int(stage1_bc_steps))
+            print(
+                f"[S1 Follower-BC] rows={f_diag['alive_rows']} | move_mse={f_bc['move_mse']:.4f} "
+                f"| skill_acc={f_bc['skill_acc']*100:5.1f}% | comm_mse={f_bc['comm_mse']:.4f} "
+                f"| std={f_bc['move_std_mean']:.2f}",
+                flush=True,
+            )
+            # Brief Critic-only warmup on the BC-initialized Follower so Stage 1 iter 1 has calibrated advantages
+            if int(stage1_critic_warmup_iters) > 0:
+                anchors_only = [e for e in pool.entries if e.is_anchor]
+                s1_rng = np.random.default_rng(seed * 23 + 7)
+                for cw_i in range(int(stage1_critic_warmup_iters)):
+                    n_cw = scale_list[cw_i % len(scale_list)]
+                    opp_cw = pool.materialize(
+                        anchors_only[int(s1_rng.integers(0, len(anchors_only)))],
+                        device=dev, ideal_broadcast=battle_cfg.ideal_broadcast,
+                    )
+                    cw_batch, _ = collect_on_policy_rollout(
+                        envs[n_cw], trainer, opp_cw,
+                        rollout_steps=rollout_steps, leader_kind="scripted",
+                        scripted_leader=scripted_leader, seed=seed * 101 + cw_i, reset_env=True,
+                    )
+                    trainer.update_value_only(cw_batch)
+            # Reset envs cleanly before Stage 1 PPO begins
+            for n_r in scale_list:
+                envs[n_r].reset(seed=seed * 100 + int(n_r), symmetric=True)
+            ev_s1_bc = evaluate_canonical_team_score(
+                JointTeamPolicy(
+                    "s1_bc_init", "scripted", "learned",
+                    follower_actor=trainer.follower_actor,
+                    scripted_leader=scripted_leader,
+                    ideal_broadcast=battle_cfg.ideal_broadcast,
+                ),
+                cfg=battle_cfg, scales=tuple(scale_list),
+                games_per_anchor=eval_games_per_anchor, seed=2000, device=dev,
+            )
+            _record_best_if_improved(ev_s1_bc, 1, global_iter, 0, "scripted", active_scripted_style)
+            history.append({
+                "stage": 1,
+                "stage_iter": 0,
+                "iter": global_iter,
+                "phase": "bc_init",
+                "scale": scale_list[0],
+                "leader_kind": "scripted",
+                "anchor_win_rate": float(ev_s1_bc["anchor_win_rate"]),
+                "anchor_score_rate": float(ev_s1_bc["anchor_score_rate"]),
+                "mean_hp_margin": float(ev_s1_bc["mean_hp_margin"]),
+                "canonical_score": float(ev_s1_bc["score"]),
+                "elo": float(learner_elo),
+                "comm_attempt_rate": float(ev_s1_bc["mean_comm_attempt_rate"]),
+                "cmd_coverage": float(ev_s1_bc["mean_cmd_coverage"]),
+                "elapsed_s": float(time.time() - t0),
+            })
+            print(
+                f"[S1   0/{n_iters} | BC-init] "
+                f"AnchorWR={ev_s1_bc['anchor_win_rate']*100:5.1f}% | Margin={ev_s1_bc['mean_hp_margin']:+.3f} "
+                f"| Score={ev_s1_bc['score']:.4f} | Comm={ev_s1_bc['mean_comm_attempt_rate']*100:4.1f}% "
+                f"| Cov={ev_s1_bc['mean_cmd_coverage']*100:5.1f}% | t={time.time()-t0:.1f}s",
+                flush=True,
+            )
 
         if st == 2 and not any(not e.is_anchor for e in pool.entries):
             pool.add_snapshot(
@@ -1235,6 +1391,9 @@ def main():
     p.add_argument("--out-dir", default=None)
     p.add_argument("--canonical-path", default=None)
     p.add_argument("--init-checkpoint", default=None)
+    p.add_argument("--stage1-bc-steps", type=int, default=250)
+    p.add_argument("--stage1-bc-blocks-per-scale", type=int, default=2)
+    p.add_argument("--stage1-critic-warmup-iters", type=int, default=4)
     p.add_argument("--stage3-bc-steps", type=int, default=200)
     p.add_argument("--stage3-bc-blocks-per-scale", type=int, default=2)
     p.add_argument("--stage3-critic-warmup-iters", type=int, default=4)
@@ -1262,6 +1421,9 @@ def main():
         out_dir=args.out_dir,
         canonical_path=args.canonical_path,
         init_checkpoint=args.init_checkpoint,
+        stage1_bc_steps=args.stage1_bc_steps,
+        stage1_bc_blocks_per_scale=args.stage1_bc_blocks_per_scale,
+        stage1_critic_warmup_iters=args.stage1_critic_warmup_iters,
         stage3_bc_steps=args.stage3_bc_steps,
         stage3_bc_blocks_per_scale=args.stage3_bc_blocks_per_scale,
         stage3_critic_warmup_iters=args.stage3_critic_warmup_iters,

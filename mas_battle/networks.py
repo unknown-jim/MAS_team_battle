@@ -188,23 +188,21 @@ class FollowerHybridActor(nn.Module):
         ctx_enemy = self.enemy_attn(h_self, h_enemy, enemy_valid)
         return self.fusion(torch.cat([h_self, ctx_ally, ctx_enemy], dim=-1))
 
-    def _distributions(
+    def distribution_params(
         self,
         self_feat: torch.Tensor,
         ally_ctx: torch.Tensor,
         enemy_ctx: torch.Tensor,
         skill_cand_feats: torch.Tensor,   # (B, K_s, 10)
         skill_mask: torch.Tensor,         # (B, 1 + K_s) bool
-    ) -> Tuple[Normal, Beta, Categorical]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return (move_mean, raw_move_log_std, comm_alpha, comm_beta, masked_skill_logits)."""
         h_ctx = self._encode_context(self_feat, ally_ctx, enemy_ctx)
-
         mean = self.move_mean(h_ctx)
-        log_std = torch.clamp(self.move_log_std(h_ctx), -4.0, 1.0)
-        move_dist = Normal(mean, torch.exp(log_std))
+        raw_log_std = self.move_log_std(h_ctx)
 
         alpha = F.softplus(self.comm_alpha(h_ctx)).squeeze(-1) + 1.05
         beta = F.softplus(self.comm_beta(h_ctx)).squeeze(-1) + 1.05
-        comm_dist = Beta(alpha, beta)
 
         h_cand = self.skill_cand_enc(skill_cand_feats)  # (B, K_s, D)
         q = self.skill_query(h_ctx).unsqueeze(1)        # (B, 1, D)
@@ -213,10 +211,25 @@ class FollowerHybridActor(nn.Module):
         noop_logit = self.noop_head(h_ctx)              # (B, 1)
         logits = torch.cat([noop_logit, cand_logits], dim=-1)  # (B, 1 + K_s)
 
-        # Enforce slot 0 (no-op) always valid for numerical safety
         safe_mask = skill_mask.clone()
         safe_mask[..., 0] = True
         masked_logits = logits.masked_fill(~safe_mask, -1e9)
+        return mean, raw_log_std, alpha, beta, masked_logits
+
+    def _distributions(
+        self,
+        self_feat: torch.Tensor,
+        ally_ctx: torch.Tensor,
+        enemy_ctx: torch.Tensor,
+        skill_cand_feats: torch.Tensor,   # (B, K_s, 10)
+        skill_mask: torch.Tensor,         # (B, 1 + K_s) bool
+    ) -> Tuple[Normal, Beta, Categorical]:
+        mean, raw_log_std, alpha, beta, masked_logits = self.distribution_params(
+            self_feat, ally_ctx, enemy_ctx, skill_cand_feats, skill_mask
+        )
+        log_std = torch.clamp(raw_log_std, -4.0, 1.0)
+        move_dist = Normal(mean, torch.exp(log_std))
+        comm_dist = Beta(alpha, beta)
         skill_dist = Categorical(logits=masked_logits)
         return move_dist, comm_dist, skill_dist
 

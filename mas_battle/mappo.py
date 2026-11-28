@@ -823,6 +823,109 @@ class TeamMAPPOTrainer:
             "terminals": float(terminated.sum().item()),
         }
 
+    def train_follower_bc(
+        self,
+        dataset: Dict[str, torch.Tensor],
+        *,
+        num_steps: int = 200,
+        batch_size: int = 512,
+        lr: float = 1e-3,
+        weight_decay: float = 1e-5,
+        logit_reg: float = 1e-3,
+        std_reg: float = 0.05,
+        target_move_log_std: float = -0.9,
+    ) -> Dict[str, float]:
+        """Supervised BC warm-start for FollowerHybridActor using a dedicated temporary optimizer.
+
+        Prevents cold-start partial-observability cowardice (wall-hugging under strict local FOV)
+        by initializing waypoint-following, combat targeting, healing, and gossip relaying before PPO.
+        """
+        f_self = dataset["follower_self"].to(self.device)
+        M = int(f_self.shape[0])
+        if M == 0 or int(num_steps) <= 0:
+            return {
+                "steps": 0.0,
+                "alive_rows": float(M),
+                "move_mse": 0.0,
+                "comm_mse": 0.0,
+                "skill_acc": 0.0,
+                "move_std_mean": 0.0,
+            }
+
+        ally_ctx = dataset["ally_ctx"].to(self.device)
+        enemy_ctx = dataset["enemy_ctx"].to(self.device)
+        skill_feats = dataset["skill_cand_feats"].to(self.device)
+        skill_mask = dataset["skill_mask"].to(self.device, dtype=torch.bool)
+        target_move = dataset["target_move"].to(self.device)
+        target_theta = dataset["target_theta"].to(self.device)
+        target_skill = dataset["target_skill"].to(self.device, dtype=torch.long)
+
+        mb = min(int(batch_size), M)
+        # Dedicated temporary Adam so supervised moments NEVER pollute self.follower_opt!
+        bc_opt = optim.Adam(self.follower_actor.parameters(), lr=float(lr), weight_decay=float(weight_decay))
+
+        was_training = self.follower_actor.training
+        self.follower_actor.train()
+        try:
+            for _ in range(int(num_steps)):
+                if mb < M:
+                    idx = torch.randint(0, M, (mb,), device=self.device)
+                else:
+                    idx = torch.arange(M, device=self.device)
+
+                m_mean, m_log_std_raw, c_alpha, c_beta, s_logits = self.follower_actor.distribution_params(
+                    f_self[idx], ally_ctx[idx], enemy_ctx[idx], skill_feats[idx], skill_mask[idx]
+                )
+                pred_move = torch.tanh(m_mean)
+                move_loss = F.mse_loss(pred_move, target_move[idx])
+                skill_loss = F.cross_entropy(s_logits, target_skill[idx])
+
+                if self.cfg.ideal_broadcast:
+                    comm_loss = torch.zeros((), device=self.device)
+                else:
+                    pred_theta = c_alpha / (c_alpha + c_beta)
+                    comm_loss = F.mse_loss(pred_theta, target_theta[idx])
+
+                reg_std = (m_log_std_raw - float(target_move_log_std)).pow(2).mean()
+                reg_logit = m_mean.pow(2).mean()
+                loss = move_loss + 0.5 * skill_loss + comm_loss + float(logit_reg) * reg_logit + float(std_reg) * reg_std
+
+                bc_opt.zero_grad(set_to_none=True)
+                loss.backward()
+                nn.utils.clip_grad_norm_(self.follower_actor.parameters(), 1.0)
+                bc_opt.step()
+        finally:
+            self.follower_actor.train(was_training)
+
+        self.follower_actor.eval()
+        with torch.no_grad():
+            m_mse_sum = 0.0
+            c_mse_sum = 0.0
+            s_correct = 0
+            m_std_sum = 0.0
+            for start in range(0, M, 1024):
+                end = min(M, start + 1024)
+                mm, mls, ca, cb, sl = self.follower_actor.distribution_params(
+                    f_self[start:end], ally_ctx[start:end], enemy_ctx[start:end],
+                    skill_feats[start:end], skill_mask[start:end],
+                )
+                n_b = end - start
+                m_mse_sum += float(((torch.tanh(mm) - target_move[start:end]) ** 2).mean().item()) * n_b
+                if not self.cfg.ideal_broadcast:
+                    c_mse_sum += float((((ca / (ca + cb)) - target_theta[start:end]) ** 2).mean().item()) * n_b
+                s_correct += int((sl.argmax(dim=-1) == target_skill[start:end]).sum().item())
+                m_std_sum += float(torch.exp(torch.clamp(mls, -4.0, 1.0)).mean().item()) * n_b
+        self.follower_actor.train(was_training)
+
+        return {
+            "steps": float(num_steps),
+            "alive_rows": float(M),
+            "move_mse": m_mse_sum / max(1, M),
+            "comm_mse": c_mse_sum / max(1, M),
+            "skill_acc": float(s_correct) / max(1, M),
+            "move_std_mean": m_std_sum / max(1, M),
+        }
+
     def train_leader_bc(
         self,
         dataset: Dict[str, torch.Tensor],

@@ -118,26 +118,30 @@ class ScriptedLeaderPolicy:
         move_norm = torch.linalg.norm(move_vec, dim=-1, keepdim=True).clamp(min=1e-6)
         leader_move = torch.where(move_norm > 0.3, move_vec / move_norm, move_vec / 0.3).clamp(-1.0, 1.0)
 
-        # Squad waypoints: scout midfield/vantage when no enemies visible; engage/flank when enemies spotted
-        scout_anchor = torch.where(
-            has_safe_vp.unsqueeze(-1),
-            best_vp_pos + torch.tensor([[2.2, 0.0]], device=device),
-            torch.tensor([[1.5, 0.0]], device=device).expand(E, 2),
-        )
-        engage_target = torch.where(has_enemy, e_leader_pos, scout_anchor)
-        center_target = torch.where(has_enemy, enemy_center, scout_anchor)
+        # Squad waypoints: actively scout across midfield into enemy half when no enemies visible;
+        # engage/flank visible enemy leader/centroid once spotted inside local FOV.
+        scout_x0 = torch.clamp(torch.maximum(best_vp_pos[:, 0:1] + 3.0, torch.full((E, 1), 3.2, device=device)), -ah + 1.5, ah - 1.5)
+        scout_x1 = torch.clamp(torch.maximum(best_vp_pos[:, 0:1] + 2.2, torch.full((E, 1), 2.4, device=device)), -ah + 1.5, ah - 1.5)
+        scout_wp0 = torch.cat([scout_x0, torch.full((E, 1), 2.4, device=device)], dim=-1)
+        scout_wp1 = torch.cat([scout_x1, torch.full((E, 1), -2.4, device=device)], dim=-1)
 
         if self.style == "aggressive":
-            wp0 = engage_target + torch.tensor([[0.0, 1.6]], device=device)
-            wp1 = engage_target + torch.tensor([[0.0, -1.6]], device=device)
+            wp0_vis = e_leader_pos + torch.tensor([[0.0, 1.6]], device=device)
+            wp1_vis = e_leader_pos + torch.tensor([[0.0, -1.6]], device=device)
+            wp0 = torch.where(has_enemy, wp0_vis, scout_wp0 + torch.tensor([[1.0, 0.0]], device=device))
+            wp1 = torch.where(has_enemy, wp1_vis, scout_wp1 + torch.tensor([[1.0, 0.0]], device=device))
         elif self.style == "defensive":
-            wp0 = 0.5 * ally_center + 0.5 * center_target + torch.tensor([[0.0, 1.4]], device=device)
-            wp1 = desired_l_pos + torch.tensor([[2.2, -1.2]], device=device)
+            wp0_vis = 0.5 * ally_center + 0.5 * enemy_center + torch.tensor([[0.0, 1.4]], device=device)
+            wp1_vis = desired_l_pos + torch.tensor([[2.2, -1.2]], device=device)
+            wp0 = torch.where(has_enemy, wp0_vis, scout_wp0 + torch.tensor([[-1.2, 0.0]], device=device))
+            wp1 = torch.where(has_enemy, wp1_vis, scout_wp1 + torch.tensor([[-1.2, 0.0]], device=device))
         else:  # balanced
-            wp0 = engage_target + torch.tensor([[-0.6, 1.2]], device=device)
+            wp0_vis = e_leader_pos + torch.tensor([[-0.6, 1.2]], device=device)
             guard_wp = l_pos + torch.tensor([[1.8, -0.5]], device=device)
-            flank_wp = center_target + torch.tensor([[-0.6, -2.0]], device=device)
-            wp1 = torch.where(danger, guard_wp, flank_wp)
+            flank_wp = enemy_center + torch.tensor([[-0.6, -2.0]], device=device)
+            wp1_vis = torch.where(danger, guard_wp, flank_wp)
+            wp0 = torch.where(has_enemy, wp0_vis, scout_wp0)
+            wp1 = torch.where(has_enemy, wp1_vis, scout_wp1)
 
         wps = torch.stack([wp0, wp1], dim=1)  # (E, 2, 2)
         wps_norm = torch.clamp(wps / max(1.0, ah - 1.0), -1.0, 1.0)
