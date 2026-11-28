@@ -851,6 +851,8 @@ class TeamMAPPOTrainer:
                 "skill_acc": 0.0,
                 "move_std_mean": 0.0,
             }
+        if int(batch_size) <= 0:
+            raise ValueError(f"batch_size must be positive for non-empty follower BC training, got {batch_size}")
 
         ally_ctx = dataset["ally_ctx"].to(self.device)
         enemy_ctx = dataset["enemy_ctx"].to(self.device)
@@ -962,6 +964,8 @@ class TeamMAPPOTrainer:
                 "move_clamp_rate": 0.0,
                 "wp_clamp_rate": 0.0,
             }
+        if int(batch_size) <= 0:
+            raise ValueError(f"batch_size must be positive for non-empty leader BC training, got {batch_size}")
 
         l_af = dataset["leader_ally_feats"].to(self.device)
         l_am = dataset["leader_ally_mask"].to(self.device)

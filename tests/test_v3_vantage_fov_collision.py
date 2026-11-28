@@ -753,6 +753,32 @@ class V3VantageFOVCollisionTests(unittest.TestCase):
         bc_stats = trainer.train_follower_bc(ds, num_steps=15, batch_size=64)
         self.assertLess(bc_stats["move_mse"], 0.5)
         self.assertEqual(len(trainer.follower_opt.state), 0)
+        # Non-empty dataset with batch_size <= 0 must raise cleanly before mutating weights
+        f_before = {k: v.clone() for k, v in trainer.follower_actor.state_dict().items()}
+        with self.assertRaises(ValueError):
+            trainer.train_follower_bc(ds, num_steps=1, batch_size=0)
+        for k, v in trainer.follower_actor.state_dict().items():
+            self.assertTrue(torch.equal(v, f_before[k]))
+
+        # Small arena defensive scout waypoints stay strictly across midfield (x > 0) and inside bounds
+        small_cfg = BattleConfig(
+            arena_half=2.3, leader_radius=0.3, follower_radius=0.2,
+            vantage_min_count=1, vantage_max_count=1, vantage_radius=0.5,
+            attack_range=1.5, heal_range=1.5, vision_radius=2.0,
+            leader_vision_radius=2.0, vantage_leader_vision_radius=2.5,
+            comm_radius=2.0, vantage_leader_comm_radius=2.5,
+        )
+        e_small = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=small_cfg, device="cpu", auto_reset=False)
+        obs_s = e_small.reset(seed=42)
+        obs_s["leader_enemy_mask"].zero_()
+        _, wps_def = ScriptedLeaderPolicy("defensive", arena_half=small_cfg.arena_half).act(obs_s, team=0)
+        self.assertTrue(bool((wps_def[..., 0] > 0.0).all().item()))
+        self.assertTrue(bool((wps_def.abs() <= 1.0).all().item()))
+
+        # Eval signature updated from R4 pre-scout signature
+        from mas_battle.self_play import compute_canonical_eval_signature
+        sig_new = compute_canonical_eval_signature(BattleConfig(), scales=(6, 10), games_per_anchor=8, seed=2000)
+        self.assertNotEqual(sig_new, "battle_v1:22f3e3bc32ae0876:N=6-10:g=8:s=2000")
 
         # 3) End-to-end Stage 1 with stage1_bc_steps > 0
         with TemporaryDirectory() as tmp:

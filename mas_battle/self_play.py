@@ -579,6 +579,7 @@ def compute_canonical_eval_signature(
         "games_per_anchor": int(games_per_anchor),
         "seed": int(seed),
         "anchors": ["balanced", "aggressive", "defensive"],
+        "scripted_anchor_version": "v3_midfield_scout",
     }
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
     return f"battle_v1:{digest}:N={'-'.join(map(str, scales))}:g={games_per_anchor}:s={seed}"
