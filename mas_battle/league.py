@@ -251,7 +251,7 @@ def _verify_existing_pool_entries_locked(pool_path: Path) -> List[Tuple[dict, di
             or isinstance(ckpt_sc, bool)
             or not isinstance(ckpt_sc, (int, float))
             or not math.isfinite(float(ckpt_sc))
-            or abs(float(rec_sc) - float(ckpt_sc)) > 1e-12
+            or float(rec_sc) != float(ckpt_sc)
         ):
             raise ValueError(
                 f"League entry {eid!r} canonical_score mismatch: manifest={rec_sc!r} vs payload={ckpt_sc!r}"
@@ -261,23 +261,32 @@ def _verify_existing_pool_entries_locked(pool_path: Path) -> List[Tuple[dict, di
 
 
 def _safe_unlink_managed_record(pool_path: Path, rec: dict):
-    """Unlink a retired pool snapshot ONLY IF it matches exact managed naming, is NOT a symlink, and matches sha256."""
+    """Unlink a retired pool snapshot ONLY IF it matches exact managed naming, is NOT a symlink, and matches sha256.
+
+    Propagates real I/O errors (e.g. EIO on unlink or directory fsync); ignores only already-absent files.
+    """
     try:
         eid = _validate_entry_id(rec.get("entry_id"))
         sha = _validate_sha256_hex(rec.get("sha256"))
         fn = _validate_single_segment_filename(rec.get("filename"))
-        if fn != _expected_managed_filename(eid, sha):
-            return
-        target = pool_path / fn
-        if target.is_symlink() or not target.is_file():
-            return
+    except ValueError:
+        return
+    if fn != _expected_managed_filename(eid, sha):
+        return
+    target = pool_path / fn
+    if target.is_symlink() or not target.is_file():
+        return
+    try:
         actual_sha = hashlib.sha256(_read_file_bytes_exact(str(target))).hexdigest()
-        if actual_sha != sha:
-            return
+    except FileNotFoundError:
+        return
+    if actual_sha != sha:
+        return
+    try:
         target.unlink()
-        _fsync_dir(str(pool_path))
-    except (ValueError, OSError):
-        pass
+    except FileNotFoundError:
+        return
+    _fsync_dir(str(pool_path))
 
 
 def save_league_pool_entry(
@@ -314,6 +323,19 @@ def save_league_pool_entry(
         raise ValueError("Invalid follower_actor dimensions")
     if leader_kind == "learned" and int(leader_actor.hidden_dim) != int(follower_actor.hidden_dim):
         raise ValueError("leader_actor.hidden_dim must match follower_actor.hidden_dim")
+    for fname, fval in (
+        ("score", score),
+        ("elo", elo),
+        ("anchor_win_rate", anchor_win_rate),
+    ):
+        if isinstance(fval, bool) or not isinstance(fval, (int, float)) or not math.isfinite(float(fval)):
+            raise ValueError(f"League entry {fname} must be a finite number, got {fval!r}")
+    if league_score_rate is not None and (
+        isinstance(league_score_rate, bool)
+        or not isinstance(league_score_rate, (int, float))
+        or not math.isfinite(float(league_score_rate))
+    ):
+        raise ValueError(f"League entry league_score_rate must be finite or None, got {league_score_rate!r}")
 
     f_state_cpu = {k: v.detach().cpu().clone() for k, v in follower_actor.state_dict().items()}
     l_state_cpu = (

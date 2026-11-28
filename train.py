@@ -559,19 +559,19 @@ def _build_frozen_eval_panel(
 
     selected = []
     seen_ids = set()
-    seen_shas = set()
+    seen_sha_roles = set()
 
     def _try_add(entry) -> bool:
         if len(selected) >= max_panel:
             return False
         if entry.policy_id in seen_ids:
             return False
-        if entry.sha256 and entry.sha256 in seen_shas:
+        if entry.sha256 and (entry.sha256, entry.role) in seen_sha_roles:
             return False
         selected.append(entry)
         seen_ids.add(entry.policy_id)
         if entry.sha256:
-            seen_shas.add(entry.sha256)
+            seen_sha_roles.add((entry.sha256, entry.role))
         return True
 
     # 1) Guaranteed seats for current-generation priority entries (e.g. newly admitted Exploiter & main_ref)
@@ -1758,6 +1758,7 @@ def run_training(
             )
 
             exp_sha = ""
+            active_exp_id = ""
             if exp_admitted:
                 if effective_pool_dir:
                     exp_rec = save_league_pool_entry(
@@ -1771,7 +1772,7 @@ def run_training(
                         base_protocol_signature=base_sig,
                     )
                     exp_sha = str(exp_rec["sha256"])
-                pool.add_snapshot(
+                active_exp_id = pool.add_snapshot(
                     exp_entry_id, exp_trainer.follower_actor,
                     leader_actor=exp_trainer.leader_actor, leader_kind="learned",
                     leader_style=active_scripted_style,
@@ -1781,7 +1782,7 @@ def run_training(
                 )
 
             # Phase 4B: Freeze immutable Eval Panel g (guaranteeing current-gen Exploiter & current Main seats!)
-            prio_panel_ids = (exp_entry_id, current_main_id) if exp_admitted else (current_main_id,)
+            prio_panel_ids = (active_exp_id, current_main_id) if (exp_admitted and active_exp_id) else (current_main_id,)
             eval_panel_g = _build_frozen_eval_panel(
                 pool, device=dev, ideal_broadcast=battle_cfg.ideal_broadcast,
                 max_panel=6, priority_ids=prio_panel_ids,
@@ -1808,7 +1809,7 @@ def run_training(
                 active_opp_per_scale[n] = None
                 block_idx_per_scale[n] = -1
 
-            prio_exp_id = exp_entry_id if exp_admitted else None
+            prio_exp_id = active_exp_id if (exp_admitted and active_exp_id) else None
             prio_exp_prob = min(0.25, float(league_min_exploiter_prob)) if exp_admitted else 0.0
 
             for m_i in range(1, int(league_main_iters) + 1):
@@ -1952,17 +1953,16 @@ def run_training(
                         base_protocol_signature=base_sig,
                     )
                     m_sha = str(m_rec["sha256"])
-                pool.add_snapshot(
+                current_main_id = pool.add_snapshot(
                     new_main_id, trainer.follower_actor,
                     leader_actor=trainer.leader_actor, leader_kind="learned",
                     leader_style=active_scripted_style, initial_elo=learner_elo,
                     eval_signature=str(gen_best_ev["eval_signature"]),
                     role="main_snapshot", generation=gen_num, sha256=m_sha, pinned=True,
                 )
-                current_main_id = new_main_id
 
             # Keep in-memory pool bounded & synced with exact disk curation quotas (unpins old generations cleanly!)
-            keep_mem_ids = tuple(x for x in (current_main_id, exp_entry_id if exp_admitted else "") if x)
+            keep_mem_ids = tuple(x for x in (current_main_id, active_exp_id if exp_admitted else "") if x)
             pool.curate_in_memory(
                 max_entries=int(pool_max_entries),
                 max_exploiters=int(pool_max_exploiters),

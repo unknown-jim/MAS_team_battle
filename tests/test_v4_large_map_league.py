@@ -635,15 +635,36 @@ class V4LargeMapLeagueTests(unittest.TestCase):
             pol_def = JointTeamPolicy("same_id", "scripted", "learned", follower_actor=f0, scripted_leader=ScriptedLeaderPolicy("defensive"))
             self.assertNotEqual(_policy_weight_digest_short(pol_agg), _policy_weight_digest_short(pol_def))
 
-            # 4) P1-7: Identical weights with different roles preserve both IDs & roles for priority lookup
+            # 4) P1-7: Identical weights with different roles preserve both IDs & roles AND get 2 distinct panel seats!
+            from train import _build_frozen_eval_panel
             pool = PFSPOpponentPool(32, 4, max_snapshots=6, arena_half=cfg.arena_half)
-            pool.add_snapshot("gen0_main", f0, leader_actor=l0, leader_kind="learned", role="main_snapshot", generation=0, pinned=True)
-            pool.add_snapshot("gen1_exploiter", f0, leader_actor=l0, leader_kind="learned", role="exploiter", generation=1, pinned=True)
-            id_role = {(e.policy_id, e.role) for e in pool.entries if not e.is_anchor}
-            self.assertIn(("gen0_main", "main_snapshot"), id_role)
-            self.assertIn(("gen1_exploiter", "exploiter"), id_role)
+            id_m = pool.add_snapshot("gen0_main", f0, leader_actor=l0, leader_kind="learned", role="main_snapshot", generation=0, pinned=True)
+            id_e1 = pool.add_snapshot("gen1_exploiter", f0, leader_actor=l0, leader_kind="learned", role="exploiter", generation=1, pinned=True)
+            id_e2 = pool.add_snapshot("gen2_exploiter", f0, leader_actor=l0, leader_kind="learned", role="exploiter", generation=2, pinned=True)
+            self.assertEqual(id_e2, id_e1)  # same (sha256, role) returns canonical registered ID for priority lookup
+            panel = _build_frozen_eval_panel(
+                pool, device=torch.device("cpu"), ideal_broadcast=False, max_panel=6, priority_ids=(id_e2, id_m)
+            )
+            self.assertEqual(len(panel), 2)
+            self.assertEqual({p[0] for p in panel}, {id_e1, id_m})
 
-            # 5) P2-5: _fsync_dir propagates real EIO error
+            # 5) R3 regressions: NaN score rejected BEFORE write (leaving pool readable & curatable), exact score equality, EIO propagates!
+            p_nan_sc = tp / "nan_score_pool"
+            save_league_pool_entry(p_nan_sc, "ok0", f0, leader_actor=l0, leader_kind="learned", role="main_snapshot", generation=0, score=1.0)
+            with self.assertRaises(ValueError):
+                save_league_pool_entry(p_nan_sc, "bad_sc", f1, leader_actor=l0, leader_kind="learned", role="main_snapshot", generation=1, score=float("nan"))
+            self.assertEqual(len(read_league_pool_entries(p_nan_sc)), 1)
+            self.assertEqual(curate_league_pool(p_nan_sc, max_entries=2, max_exploiters=1)["kept"], ["ok0"])
+
+            # Even 1-ULP score tamper (1.0 -> 1.0000000000000002) rejected by exact parity check
+            mp_ulp = p_nan_sc / "manifest.json"
+            md_ulp = json.loads(mp_ulp.read_text(encoding="utf-8"))
+            md_ulp["entries"][0]["canonical_score"] = 1.0000000000000002
+            mp_ulp.write_text(json.dumps(md_ulp), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                read_league_pool_entries(p_nan_sc)
+
+            # _fsync_dir & _safe_unlink_managed_record propagate real EIO
             with patch.object(m_mod.os, "fsync", side_effect=OSError(errno.EIO, "I/O error")):
                 with self.assertRaises(OSError) as ctx_eio:
                     m_mod._fsync_dir(str(tp))
