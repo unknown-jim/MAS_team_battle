@@ -104,8 +104,9 @@ class ScriptedLeaderPolicy:
         has_safe_vp = best_vp_cost < 1e5
         best_vp_pos = torch.gather(vp_world, 1, best_vp_idx.view(E, 1, 1).expand(E, 1, 2)).squeeze(1)
 
-        # Fallback backline anchor when no safe vantage point is available
-        back_x = -2.8 if self.style == "balanced" else (-1.8 if self.style == "aggressive" else -3.6)
+        # Fallback backline anchor when no safe vantage point is available (scaled with arena_half)
+        back_scale = min(1.8, max(0.6, ah / 10.0))
+        back_x = (-2.8 if self.style == "balanced" else (-1.8 if self.style == "aggressive" else -3.6)) * back_scale
         back_offset = torch.tensor([[back_x, 0.0]], device=device).expand(E, 2)
         fallback_pos = torch.clamp(ally_center + back_offset, -ah + 1.5, ah - 3.5)
 
@@ -119,17 +120,21 @@ class ScriptedLeaderPolicy:
         leader_move = torch.where(move_norm > 0.3, move_vec / move_norm, move_vec / 0.3).clamp(-1.0, 1.0)
 
         # Squad waypoints: actively scout across midfield into enemy half when no enemies visible;
-        # engage/flank visible enemy leader/centroid once spotted inside local FOV.
+        # scales cleanly to 40m x 40m while remaining strictly x > 0 on compact arenas.
         scout_x_max = max(0.5, ah - 1.5)
         scout_x_min = min(0.5, scout_x_max)
-        scout_y_mag = min(2.4, max(0.5, ah - 1.2))
-        style_dx = 1.0 if self.style == "aggressive" else (-1.2 if self.style == "defensive" else 0.0)
+        scout_y_mag = min(max(2.4, 0.26 * ah), max(0.5, ah - 1.2))
+        style_dx = (1.0 if self.style == "aggressive" else (-1.2 if self.style == "defensive" else 0.0)) * min(1.5, max(1.0, ah / 10.0))
+        base_scout_0 = max(3.2, 0.32 * ah)
+        base_scout_1 = max(2.4, 0.24 * ah)
+        vp_push_0 = max(3.0, 0.22 * ah)
+        vp_push_1 = max(2.2, 0.18 * ah)
         scout_x0 = torch.clamp(
-            torch.maximum(best_vp_pos[:, 0:1] + 3.0, torch.full((E, 1), 3.2, device=device)) + style_dx,
+            torch.maximum(best_vp_pos[:, 0:1] + vp_push_0, torch.full((E, 1), base_scout_0, device=device)) + style_dx,
             scout_x_min, scout_x_max,
         )
         scout_x1 = torch.clamp(
-            torch.maximum(best_vp_pos[:, 0:1] + 2.2, torch.full((E, 1), 2.4, device=device)) + style_dx,
+            torch.maximum(best_vp_pos[:, 0:1] + vp_push_1, torch.full((E, 1), base_scout_1, device=device)) + style_dx,
             scout_x_min, scout_x_max,
         )
         scout_wp0 = torch.cat([scout_x0, torch.full((E, 1), scout_y_mag, device=device)], dim=-1)

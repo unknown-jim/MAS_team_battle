@@ -8,3 +8,6 @@ __pycache__/
 *.tmp
 !/models/
 !/models/best_team_mappo.pt
+!/models/league_pool/
+!/models/league_pool/*.pt
+!/models/league_pool/manifest.json

@@ -563,7 +563,7 @@ class V3VantageFOVCollisionTests(unittest.TestCase):
 
     def test_r1_audit_regressions_spawn_nan_v2_protect_pool_odd_dims_and_batch_isolation(self):
         # P0: Overpacked infeasible spawn MUST raise ValueError (never commit infeasible positions)
-        for ah, fr in ((10.0, 1.50), (5.0, 0.55)):
+        for ah, fr in ((10.0, 1.50), (5.0, 0.90)):
             bad_cfg = BattleConfig(arena_half=ah, follower_radius=fr, vantage_min_count=1, vantage_max_count=1, vantage_radius=1.0)
             with self.assertRaises(ValueError):
                 BatchedTeamBattleEnv(num_followers=20, num_envs=1, config=bad_cfg, device="cpu", auto_reset=False)

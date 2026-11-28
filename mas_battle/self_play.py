@@ -187,6 +187,10 @@ class PFSPPoolEntry:
     is_anchor: bool = False
     schema: Optional[dict] = None
     eval_signature: str = ""
+    role: str = "main_snapshot"   # "anchor" | "main_snapshot" | "exploiter"
+    generation: int = 0
+    sha256: str = ""
+    pinned: bool = False
 
 
 class PFSPOpponentPool:
@@ -225,6 +229,8 @@ class PFSPOpponentPool:
                     follower_style=style,
                     elo=1000.0,
                     is_anchor=True,
+                    role="anchor",
+                    pinned=True,
                 )
             )
 
@@ -259,7 +265,13 @@ class PFSPOpponentPool:
         initial_elo: float = 1000.0,
         schema: Optional[dict] = None,
         eval_signature: str = "",
+        role: str = "main_snapshot",
+        generation: int = 0,
+        sha256: str = "",
+        pinned: bool = False,
     ):
+        if role not in ("main_snapshot", "exploiter"):
+            raise ValueError(f"Invalid snapshot role: {role!r}")
         if leader_kind not in ("scripted", "learned"):
             raise ValueError(f"Invalid snapshot leader_kind: {leader_kind!r}")
         if leader_style not in ("balanced", "aggressive", "defensive"):
@@ -285,6 +297,14 @@ class PFSPOpponentPool:
             else None
         )
         _validate_actor_buffers(f_state, l_state, leader_kind=leader_kind)
+        sha_str = str(sha256)
+        if sha_str:
+            for existing in self.entries:
+                if (not existing.is_anchor) and existing.sha256 == sha_str:
+                    existing.elo = float(initial_elo)
+                    existing.pinned = existing.pinned or bool(pinned)
+                    return
+
         entry = PFSPPoolEntry(
             policy_id=policy_id,
             leader_kind=leader_kind,
@@ -296,25 +316,45 @@ class PFSPOpponentPool:
             is_anchor=False,
             schema=dict(schema) if schema is not None else expected_schema,
             eval_signature=str(eval_signature),
+            role=str(role),
+            generation=int(generation),
+            sha256=sha_str,
+            pinned=bool(pinned),
         )
         self.entries.append(entry)
-        # Keep all anchors + most recent max_snapshots learned entries
+        # Role-aware eviction: NEVER evict anchors or pinned entries; prefer evicting oldest unpinned main_snapshot first
         non_anchors = [e for e in self.entries if not e.is_anchor]
         if len(non_anchors) > self.max_snapshots:
-            drop = non_anchors[0]
-            self.entries.remove(drop)
+            evictable_mains = [e for e in non_anchors if (not e.pinned) and e.role == "main_snapshot"]
+            evictable_exps = [e for e in non_anchors if (not e.pinned) and e.role == "exploiter"]
+            if evictable_mains:
+                self.entries.remove(evictable_mains[0])
+            elif evictable_exps:
+                self.entries.remove(evictable_exps[0])
 
     def sample_entry_readonly(
         self,
         entries_view: List[PFSPPoolEntry],
         rng: np.random.Generator,
+        *,
+        min_exploiter_prob: float = 0.0,
     ) -> PFSPPoolEntry:
-        """Sample an opponent entry using exact PFSP probabilities without mutating pool RNG or stats."""
+        """Sample an opponent entry using PFSP probabilities without mutating pool RNG or stats.
+
+        When `min_exploiter_prob > 0` and exploiter entries exist in `entries_view`, guarantees at least
+        `min_exploiter_prob` sampling mass directly on exploiters so Main counter-training cannot dilute
+        fresh exploiters behind large historical Main pools.
+        """
         anchors = [e for e in entries_view if e.is_anchor]
         learned = [e for e in entries_view if not e.is_anchor]
+        exploiters = [e for e in learned if e.role == "exploiter"]
 
-        if not learned or float(rng.random()) < self.anchor_prob:
+        u = float(rng.random())
+        eff_exp_prob = max(0.0, min(1.0 - self.anchor_prob, float(min_exploiter_prob))) if exploiters else 0.0
+        if not learned or u < self.anchor_prob:
             candidates = anchors
+        elif u < self.anchor_prob + eff_exp_prob:
+            candidates = exploiters
         else:
             candidates = learned
 
@@ -326,8 +366,14 @@ class PFSPOpponentPool:
         probs = probs / probs.sum()
         return candidates[int(rng.choice(len(candidates), p=probs))]
 
-    def sample_opponent(self, device: torch.device | str, ideal_broadcast: bool = False) -> Tuple[PFSPPoolEntry, JointTeamPolicy]:
-        chosen = self.sample_entry_readonly(self.entries, self.rng)
+    def sample_opponent(
+        self,
+        device: torch.device | str,
+        ideal_broadcast: bool = False,
+        *,
+        min_exploiter_prob: float = 0.0,
+    ) -> Tuple[PFSPPoolEntry, JointTeamPolicy]:
+        chosen = self.sample_entry_readonly(self.entries, self.rng, min_exploiter_prob=min_exploiter_prob)
         return chosen, self.materialize(chosen, device=device, ideal_broadcast=ideal_broadcast)
 
     def materialize(self, entry: PFSPPoolEntry, device: torch.device | str, ideal_broadcast: bool = False) -> JointTeamPolicy:
@@ -567,22 +613,40 @@ def evaluate_matchup(
     }
 
 
-def compute_canonical_eval_signature(
+def compute_base_protocol_signature(
     cfg: BattleConfig,
     scales: Tuple[int, ...] = (6, 10),
     games_per_anchor: int = 8,
     seed: int = 2000,
 ) -> str:
+    """Hash of base environment, scales, seeds, and scripted anchor version (independent of league panel)."""
     payload = {
         "cfg": cfg.to_signature_dict(),
         "scales": [int(s) for s in scales],
         "games_per_anchor": int(games_per_anchor),
         "seed": int(seed),
         "anchors": ["balanced", "aggressive", "defensive"],
-        "scripted_anchor_version": "v3_midfield_scout",
+        "scripted_anchor_version": "v4_40m_midfield_scout",
     }
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
     return f"battle_v1:{digest}:N={'-'.join(map(str, scales))}:g={games_per_anchor}:s={seed}"
+
+
+def compute_canonical_eval_signature(
+    cfg: BattleConfig,
+    scales: Tuple[int, ...] = (6, 10),
+    games_per_anchor: int = 8,
+    seed: int = 2000,
+    *,
+    league_panel_ids: Optional[List[str]] = None,
+    league_games_per_opp: int = 8,
+) -> str:
+    base_sig = compute_base_protocol_signature(cfg, scales=scales, games_per_anchor=games_per_anchor, seed=seed)
+    if not league_panel_ids:
+        return base_sig
+    panel_payload = {"panel": [str(x) for x in league_panel_ids], "league_games_per_opp": int(league_games_per_opp)}
+    p_digest = hashlib.sha256(json.dumps(panel_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:12]
+    return f"{base_sig}:panel={p_digest}:lg={int(league_games_per_opp)}"
 
 
 @torch.no_grad()
@@ -594,8 +658,15 @@ def evaluate_canonical_team_score(
     games_per_anchor: int = 8,
     seed: int = 2000,
     device: torch.device | str = DEFAULT_DEVICE,
+    league_opponents: Optional[List[Tuple[str, str, JointTeamPolicy]]] = None,
+    league_games_per_opp: int = 8,
+    anchor_floor: float = 0.70,
 ) -> Dict[str, object]:
-    """Deterministic multi-scale anchor benchmark used to gate models/best_team_mappo.pt."""
+    """Deterministic dual-axis benchmark (scripted non-forgetting floor + optional frozen League panel).
+
+    Qualification is strictly separated from ranking so a model failing `anchor_win_rate >= anchor_floor`
+    can NEVER outrank a qualified model regardless of tie/draw score rate or HP margin.
+    """
     c = cfg if cfg is not None else BattleConfig()
     anchors = ("balanced", "aggressive", "defensive")
     score_rates = []
@@ -627,17 +698,93 @@ def evaluate_canonical_team_score(
             coverages.append(res["mean_cmd_coverage"])
         per_scale_win_rate[int(n)] = float(np.mean(scale_wrs))
 
-    # Primary score = anchor score_rate + small tiebreaker on HP margin
     mean_sr = float(np.mean(score_rates))
+    mean_wr = float(np.mean(win_rates))
     mean_margin = float(np.mean(hp_margins))
-    canonical_score = mean_sr + 0.05 * mean_margin
+    qualified = bool(mean_wr >= float(anchor_floor))
+    base_sig = compute_base_protocol_signature(c, scales=scales, games_per_anchor=games_per_anchor, seed=seed)
+
+    # Optional frozen League Benchmark Panel (breaks 100% scripted anchor saturation!)
+    league_panel_tokens: List[str] = []
+    per_league_opp: Dict[str, dict] = {}
+    league_win_rate: Optional[float] = None
+    league_score_rate: Optional[float] = None
+    league_hp_margin: Optional[float] = None
+    league_min_win_rate: Optional[float] = None
+
+    if league_opponents:
+        l_wrs, l_srs, l_margins = [], [], []
+        for o_idx, (opp_id, opp_hash, opp_pol) in enumerate(league_opponents):
+            league_panel_tokens.append(f"{opp_id}:{opp_hash}")
+            opp_s_wrs, opp_s_srs, opp_s_margins = [], [], []
+            for s_idx, n in enumerate(scales):
+                res_l = evaluate_matchup(
+                    policy, opp_pol,
+                    num_followers=n,
+                    num_games=league_games_per_opp,
+                    cfg=c,
+                    device=device,
+                    seed=seed + 5000 + 100 * s_idx + 23 * o_idx,
+                    deterministic=True,
+                    swap_sides=True,
+                )
+                opp_s_wrs.append(float(res_l["win_rate"]))
+                opp_s_srs.append(float(res_l["score_rate"]))
+                opp_s_margins.append(float(res_l["mean_hp_margin"]))
+            owr = float(np.mean(opp_s_wrs))
+            osr = float(np.mean(opp_s_srs))
+            omg = float(np.mean(opp_s_margins))
+            per_league_opp[str(opp_id)] = {
+                "sha256": str(opp_hash),
+                "win_rate": owr,
+                "score_rate": osr,
+                "mean_hp_margin": omg,
+            }
+            l_wrs.append(owr)
+            l_srs.append(osr)
+            l_margins.append(omg)
+
+        league_win_rate = float(np.mean(l_wrs))
+        league_score_rate = float(np.mean(l_srs))
+        league_hp_margin = float(np.mean(l_margins))
+        league_min_win_rate = float(min(l_wrs))
+
+        # Strictly disjoint bands: qualified in [~0.95, ~2.15], disqualified in [~-0.15, ~0.45] -> zero inversion!
+        if qualified:
+            canonical_score = (
+                1.0
+                + 0.35 * mean_sr
+                + 0.65 * league_score_rate
+                + 0.05 * (0.35 * mean_margin + 0.65 * league_hp_margin)
+            )
+        else:
+            canonical_score = 0.35 * mean_sr + 0.05 * mean_margin
+    else:
+        canonical_score = mean_sr + 0.05 * mean_margin
+
+    eval_sig = compute_canonical_eval_signature(
+        c,
+        scales=scales,
+        games_per_anchor=games_per_anchor,
+        seed=seed,
+        league_panel_ids=league_panel_tokens if league_panel_tokens else None,
+        league_games_per_opp=league_games_per_opp,
+    )
     return {
         "score": float(canonical_score),
+        "qualified": qualified,
+        "anchor_floor": float(anchor_floor),
         "anchor_score_rate": mean_sr,
-        "anchor_win_rate": float(np.mean(win_rates)),
+        "anchor_win_rate": mean_wr,
         "per_scale_win_rate": per_scale_win_rate,
         "mean_hp_margin": mean_margin,
         "mean_comm_attempt_rate": float(np.mean(comm_rates)),
         "mean_cmd_coverage": float(np.mean(coverages)),
-        "eval_signature": compute_canonical_eval_signature(c, scales=scales, games_per_anchor=games_per_anchor, seed=seed),
+        "league_win_rate": league_win_rate,
+        "league_score_rate": league_score_rate,
+        "league_hp_margin": league_hp_margin,
+        "league_min_win_rate": league_min_win_rate,
+        "per_league_opp": per_league_opp,
+        "base_protocol_signature": base_sig,
+        "eval_signature": eval_sig,
     }

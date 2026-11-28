@@ -38,7 +38,7 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
     l_eff_comm = frame.get("leader_eff_comm_radius", [6.5, 6.5])
     delivered_from = frame.get("delivered_from", None)
 
-    pad = 0.6
+    pad = max(0.6, 0.04 * arena_half)
     ax.set_xlim(-arena_half - pad, arena_half + pad)
     ax.set_ylim(-arena_half - pad, arena_half + pad)
     ax.set_aspect("equal")

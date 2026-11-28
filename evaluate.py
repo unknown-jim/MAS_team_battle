@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from mas_battle.config import BattleConfig, DEFAULT_DEVICE, canonical_best_model_path
+from mas_battle.league import read_league_pool_entries
 from mas_battle.self_play import JointTeamPolicy, evaluate_matchup
 from mas_battle.visualize import render_battle_gif, render_battle_keyframes
 
@@ -30,6 +31,8 @@ def evaluate_checkpoint_suite(
     keyframes_png_path: Optional[str] = None,
     replay_scale: int = 10,
     cfg: Optional[BattleConfig] = None,
+    pool_dir: Optional[str] = None,
+    pool_games: int = 8,
 ) -> Dict[str, object]:
     """Run comprehensive multi-scale + paired Gossip vs Ideal Broadcast evaluation."""
     base_cfg = cfg if cfg is not None else BattleConfig(ideal_broadcast=False)
@@ -130,6 +133,52 @@ def evaluate_checkpoint_suite(
                 suptitle=f"MAS_team_battle — {1+replay_scale}v{1+replay_scale} ({policy_gossip.leader_kind} Leader) vs Scripted Balanced",
             )
 
+    league_h2h_report: Optional[Dict[str, object]] = None
+    if pool_dir and Path(pool_dir).is_dir():
+        pool_entries = read_league_pool_entries(pool_dir, map_location="cpu")
+        if pool_entries:
+            per_entry: Dict[str, object] = {}
+            all_srs: List[float] = []
+            all_wrs: List[float] = []
+            for p_idx, (rec, _ckpt) in enumerate(pool_entries):
+                eid = str(rec["entry_id"])
+                ep_path = str(Path(pool_dir) / str(rec["file"]))
+                opp_p = JointTeamPolicy.from_checkpoint(
+                    ep_path, device=dev, ideal_broadcast=False, policy_id=eid, arena_half=base_cfg.arena_half
+                )
+                by_scale: Dict[str, dict] = {}
+                e_srs, e_wrs, e_mgs = [], [], []
+                for s_idx, n in enumerate(scales):
+                    rh = evaluate_matchup(
+                        policy_gossip, opp_p,
+                        num_followers=n, num_games=max(2, int(pool_games)),
+                        cfg=base_cfg, device=dev, seed=seed + 5000 + 100 * p_idx + 17 * s_idx,
+                        deterministic=True, swap_sides=True,
+                    )
+                    by_scale[str(n)] = {k: v for k, v in rh.items() if k != "replay_frames"}
+                    e_srs.append(float(rh["score_rate"]))
+                    e_wrs.append(float(rh["win_rate"]))
+                    e_mgs.append(float(rh["mean_hp_margin"]))
+                mean_sr = float(np.mean(e_srs))
+                mean_wr = float(np.mean(e_wrs))
+                all_srs.append(mean_sr)
+                all_wrs.append(mean_wr)
+                per_entry[eid] = {
+                    "role": rec.get("role"),
+                    "generation": rec.get("generation"),
+                    "mean_score_rate": mean_sr,
+                    "mean_win_rate": mean_wr,
+                    "mean_hp_margin": float(np.mean(e_mgs)),
+                    "by_scale": by_scale,
+                }
+            league_h2h_report = {
+                "pool_dir": str(pool_dir),
+                "num_opponents": len(pool_entries),
+                "mean_score_rate": float(np.mean(all_srs)),
+                "mean_win_rate": float(np.mean(all_wrs)),
+                "per_entry": per_entry,
+            }
+
     return {
         "checkpoint": str(ckpt_path),
         "leader_kind": policy_gossip.leader_kind,
@@ -139,6 +188,7 @@ def evaluate_checkpoint_suite(
             "gossip": {k: v for k, v in ab_gossip.items() if k != "replay_frames"},
             "ideal": {k: v for k, v in ab_ideal.items() if k != "replay_frames"},
         },
+        "league_h2h": league_h2h_report,
         "artifacts": artifacts,
     }
 
@@ -153,6 +203,8 @@ def main():
     p.add_argument("--replay-scale", type=int, default=10)
     p.add_argument("--replay-gif", default=None)
     p.add_argument("--keyframes-png", default=None)
+    p.add_argument("--pool-dir", default=None)
+    p.add_argument("--pool-games", type=int, default=8)
     p.add_argument("--output-json", default=None)
     p.add_argument("--seed", type=int, default=3000)
     p.add_argument("--device", default=str(DEFAULT_DEVICE))
@@ -169,6 +221,8 @@ def main():
         replay_gif_path=args.replay_gif,
         keyframes_png_path=args.keyframes_png,
         replay_scale=args.replay_scale,
+        pool_dir=args.pool_dir,
+        pool_games=args.pool_games,
     )
     text = json.dumps(report, indent=2)
     if args.output_json:

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import copy
 from contextlib import contextmanager
+import hashlib
 import io
 import math
 import os
@@ -311,6 +312,7 @@ def save_canonical_team_checkpoint(
     leader_style: str = "balanced",
     score: float,
     eval_signature: str,
+    base_protocol_signature: str = "",
     metrics: Optional[dict] = None,
     allow_eval_signature_replace: bool = False,
     allow_schema_upgrade: bool = False,
@@ -472,6 +474,7 @@ def save_canonical_team_checkpoint(
             "leader": l_state_cpu,
             "canonical_score": score_val,
             "eval_signature": cur_sig,
+            "base_protocol_signature": str(base_protocol_signature),
             "canonical_metrics": clean_metrics,
         }
         _atomic_save_payload(path_str, payload)
@@ -546,6 +549,309 @@ def save_stage_checkpoint(
         "path": path_str,
         "score": float(score),
         "leader_kind": leader_kind,
+    }
+
+
+def _materialize_ckpt_policy_zero_rng(
+    ckpt: dict,
+    *,
+    device: torch.device,
+    ideal_broadcast: bool,
+    arena_half: float,
+    policy_id: str,
+):
+    """Instantiate a JointTeamPolicy from an already-validated checkpoint dict with ZERO CPU RNG mutation."""
+    from .scripted import ScriptedLeaderPolicy
+    from .self_play import JointTeamPolicy
+
+    h = int(ckpt["hidden_dim"])
+    nh = int(ckpt["num_heads"])
+    l_kind = str(ckpt["leader_kind"])
+    l_style = str(ckpt["leader_style"])
+
+    with torch.device("meta"):
+        tmp_f = FollowerHybridActor(hidden_dim=h, num_heads=nh, init_weights=False)
+    f_actor = tmp_f.to_empty(device="cpu")
+    if not _module_weights_loadable(ckpt.get("follower"), f_actor):
+        raise ValueError("Incumbent follower weights failed strict validation")
+    f_actor.load_state_dict(ckpt["follower"], strict=True)
+    f_actor = f_actor.to(device)
+    f_actor.eval()
+
+    l_actor = None
+    s_leader = None
+    if l_kind == "learned":
+        with torch.device("meta"):
+            tmp_l = LeaderActor(hidden_dim=h, init_weights=False)
+        l_actor = tmp_l.to_empty(device="cpu")
+        if not _module_weights_loadable(ckpt.get("leader"), l_actor):
+            raise ValueError("Incumbent leader weights failed strict validation")
+        l_actor.load_state_dict(ckpt["leader"], strict=True)
+        l_actor = l_actor.to(device)
+        l_actor.eval()
+    else:
+        s_leader = ScriptedLeaderPolicy(l_style, arena_half=arena_half)
+
+    return JointTeamPolicy(
+        policy_id=policy_id,
+        leader_kind=l_kind,
+        follower_kind="learned",
+        leader_actor=l_actor,
+        follower_actor=f_actor,
+        scripted_leader=s_leader,
+        ideal_broadcast=ideal_broadcast,
+    )
+
+
+@torch.no_grad()
+def promote_canonical_via_h2h(
+    path: str,
+    follower_actor: FollowerHybridActor,
+    *,
+    leader_actor: Optional[LeaderActor] = None,
+    leader_kind: str = "learned",
+    leader_style: str = "balanced",
+    cfg: BattleConfig,
+    scales: Tuple[int, ...] = (6, 10),
+    games_per_anchor: int = 8,
+    h2h_games_per_scale: int = 16,
+    seed: int = 2000,
+    device: torch.device | str = "cpu",
+    score: float,
+    eval_signature: str,
+    base_protocol_signature: str = "",
+    metrics: Optional[dict] = None,
+    min_anchor_floor: float = 0.75,
+    max_anchor_drop: float = 0.05,
+    allow_schema_upgrade: bool = False,
+    max_cas_retries: int = 3,
+) -> dict:
+    """Atomically promote a candidate to canonical `path` via Compare-And-Swap (CAS) paired H2H.
+
+    Prevents:
+    - TOCTOU concurrent overwrite (re-verifies incumbent file SHA256 under lock before commit; retries if changed).
+    - Non-reentrant lock deadlock (never nests `_canonical_file_lock`).
+    - Cross-schema overwrite (protects valid v2/v3 baselines unless `allow_schema_upgrade=True`).
+    - Catastrophic forgetting (enforces strict AND: `cand_anchor >= min_anchor_floor` AND
+      `cand_anchor >= inc_anchor - max_anchor_drop`).
+    """
+    from .scripted import ScriptedLeaderPolicy
+    from .self_play import JointTeamPolicy, evaluate_canonical_team_score, evaluate_matchup
+
+    if leader_kind not in ("scripted", "learned"):
+        raise ValueError(f"leader_kind must be 'scripted' or 'learned', got {leader_kind!r}")
+    if leader_style not in ("balanced", "aggressive", "defensive"):
+        raise ValueError(f"leader_style must be balanced/aggressive/defensive, got {leader_style!r}")
+    if leader_kind == "learned" and leader_actor is None:
+        raise ValueError("leader_actor must be provided when leader_kind='learned'")
+    if not _valid_arch_dims(follower_actor.hidden_dim, follower_actor.num_heads):
+        raise ValueError("Invalid follower_actor dimensions")
+    if leader_kind == "learned" and int(leader_actor.hidden_dim) != int(follower_actor.hidden_dim):
+        raise ValueError("leader_actor.hidden_dim must match follower_actor.hidden_dim")
+    if h2h_games_per_scale < 2 or (h2h_games_per_scale % 2 != 0):
+        raise ValueError(f"h2h_games_per_scale must be an even integer >= 2, got {h2h_games_per_scale}")
+    if isinstance(score, (bool, np.bool_)) or not isinstance(score, (int, float, np.number)) or not math.isfinite(float(score)):
+        raise ValueError(f"score must be finite, got {score!r}")
+
+    f_state_cpu = {k: v.detach().cpu().clone() for k, v in follower_actor.state_dict().items()}
+    l_state_cpu = (
+        {k: v.detach().cpu().clone() for k, v in leader_actor.state_dict().items()}
+        if leader_kind == "learned" and leader_actor is not None
+        else None
+    )
+    _validate_actor_buffers(f_state_cpu, l_state_cpu, leader_kind=leader_kind)
+
+    dev = torch.device(device)
+    path_str = str(path)
+    expected_schema = _checkpoint_schema(follower_actor, leader_kind)
+    clean_metrics = {}
+    if isinstance(metrics, dict):
+        for k, v in metrics.items():
+            coerced = _to_builtin_primitive(v)
+            if coerced is not None or v is None:
+                clean_metrics[str(k)] = coerced
+
+    def _build_payload(extra_metrics: Optional[dict] = None) -> dict:
+        merged = dict(clean_metrics)
+        if extra_metrics:
+            for ek, ev in extra_metrics.items():
+                coerced = _to_builtin_primitive(ev)
+                if coerced is not None or ev is None:
+                    merged[str(ek)] = coerced
+        return {
+            **expected_schema,
+            "leader_style": str(leader_style),
+            "follower": f_state_cpu,
+            "leader": l_state_cpu,
+            "canonical_score": float(score),
+            "eval_signature": str(eval_signature),
+            "base_protocol_signature": str(base_protocol_signature),
+            "canonical_metrics": merged,
+        }
+
+    cand_policy = JointTeamPolicy(
+        policy_id="h2h_candidate",
+        leader_kind=leader_kind,
+        follower_kind="learned",
+        leader_actor=leader_actor if leader_kind == "learned" else None,
+        follower_actor=follower_actor,
+        scripted_leader=ScriptedLeaderPolicy(leader_style, arena_half=cfg.arena_half) if leader_kind == "scripted" else None,
+        ideal_broadcast=cfg.ideal_broadcast,
+    )
+    cand_anchor_ev = None
+
+    for _attempt in range(max(1, int(max_cas_retries))):
+        # Phase 1: Inspect & snapshot current incumbent under lock
+        incumbent_sha = None
+        incumbent_policy = None
+        with _canonical_file_lock(path_str):
+            try:
+                os.stat(path_str)
+                file_exists = True
+            except FileNotFoundError:
+                file_exists = False
+
+            if not file_exists:
+                _atomic_save_payload(path_str, _build_payload({"promotion_mode": "created"}))
+                return {"updated": True, "reason": "created", "path": path_str, "new_score": float(score)}
+
+            raw_bytes = _read_file_bytes_exact(path_str)
+            incumbent_sha = hashlib.sha256(raw_bytes).hexdigest()
+            try:
+                inc_ckpt = _read_team_checkpoint(io.BytesIO(raw_bytes), map_location="cpu")
+                incumbent_policy = _materialize_ckpt_policy_zero_rng(
+                    inc_ckpt,
+                    device=dev,
+                    ideal_broadcast=cfg.ideal_broadcast,
+                    arena_half=cfg.arena_half,
+                    policy_id=f"incumbent_{incumbent_sha[:8]}",
+                )
+            except _OOM_TYPES:
+                raise
+            except CheckpointSchemaMismatchError:
+                if not allow_schema_upgrade:
+                    return {
+                        "updated": False,
+                        "reason": "schema_version_mismatch",
+                        "path": path_str,
+                        "new_score": float(score),
+                    }
+                _atomic_save_payload(path_str, _build_payload({"promotion_mode": "schema_upgraded"}))
+                return {"updated": True, "reason": "schema_upgraded", "path": path_str, "new_score": float(score)}
+            except Exception as exc:
+                if not _is_corruption_error(exc):
+                    raise
+                _atomic_save_payload(path_str, _build_payload({"promotion_mode": "recovered_corrupt"}))
+                return {"updated": True, "reason": "schema_changed_or_unreadable", "path": path_str, "new_score": float(score)}
+
+        # Phase 2: Evaluate anchor floor for BOTH sides & paired H2H outside lock
+        if cand_anchor_ev is None:
+            cand_anchor_ev = evaluate_canonical_team_score(
+                cand_policy, cfg=cfg, scales=scales, games_per_anchor=games_per_anchor, seed=seed, device=dev
+            )
+        inc_anchor_ev = evaluate_canonical_team_score(
+            incumbent_policy, cfg=cfg, scales=scales, games_per_anchor=games_per_anchor, seed=seed, device=dev
+        )
+        cand_awr = float(cand_anchor_ev["anchor_win_rate"])
+        inc_awr = float(inc_anchor_ev["anchor_win_rate"])
+
+        h2h_srs, h2h_wrs, h2h_margins = [], [], []
+        h2h_by_scale = {}
+        for s_idx, n in enumerate(scales):
+            r_h = evaluate_matchup(
+                cand_policy, incumbent_policy,
+                num_followers=int(n),
+                num_games=int(h2h_games_per_scale),
+                cfg=cfg,
+                device=dev,
+                seed=seed + 7700 + 37 * s_idx,
+                deterministic=True,
+                swap_sides=True,
+            )
+            h2h_srs.append(float(r_h["score_rate"]))
+            h2h_wrs.append(float(r_h["win_rate"]))
+            h2h_margins.append(float(r_h["mean_hp_margin"]))
+            h2h_by_scale[str(n)] = {
+                "win_rate": float(r_h["win_rate"]),
+                "score_rate": float(r_h["score_rate"]),
+                "ko_win_rate": float(r_h["ko_win_rate"]),
+                "mean_hp_margin": float(r_h["mean_hp_margin"]),
+            }
+
+        mean_h2h_sr = float(np.mean(h2h_srs))
+        mean_h2h_wr = float(np.mean(h2h_wrs))
+        mean_h2h_margin = float(np.mean(h2h_margins))
+
+        # Strict AND non-forgetting qualification
+        anchor_ok = (cand_awr >= float(min_anchor_floor)) and (cand_awr >= inc_awr - float(max_anchor_drop))
+        h2h_beats = (mean_h2h_sr > 0.50) or (
+            abs(mean_h2h_sr - 0.50) <= 1e-9 and mean_h2h_margin > 0.05 and cand_awr >= inc_awr
+        )
+        if not anchor_ok:
+            return {
+                "updated": False,
+                "reason": "anchor_floor_failed",
+                "path": path_str,
+                "cand_anchor_win_rate": cand_awr,
+                "incumbent_anchor_win_rate": inc_awr,
+                "h2h_score_rate": mean_h2h_sr,
+                "h2h_win_rate": mean_h2h_wr,
+                "h2h_hp_margin": mean_h2h_margin,
+                "h2h_by_scale": h2h_by_scale,
+            }
+        if not h2h_beats:
+            return {
+                "updated": False,
+                "reason": "h2h_not_improved",
+                "path": path_str,
+                "cand_anchor_win_rate": cand_awr,
+                "incumbent_anchor_win_rate": inc_awr,
+                "h2h_score_rate": mean_h2h_sr,
+                "h2h_win_rate": mean_h2h_wr,
+                "h2h_hp_margin": mean_h2h_margin,
+                "h2h_by_scale": h2h_by_scale,
+            }
+
+        # Phase 3: CAS commit under lock — verify incumbent bytes did NOT change while we evaluated!
+        with _canonical_file_lock(path_str):
+            try:
+                cur_bytes = _read_file_bytes_exact(path_str)
+                cur_sha = hashlib.sha256(cur_bytes).hexdigest()
+            except FileNotFoundError:
+                cur_sha = None
+            if cur_sha != incumbent_sha:
+                # Incumbent changed concurrently -> retry H2H against the NEW incumbent!
+                continue
+            _atomic_save_payload(
+                path_str,
+                _build_payload({
+                    "promotion_mode": "h2h_promoted",
+                    "replaced_incumbent_sha256": incumbent_sha,
+                    "h2h_score_rate": mean_h2h_sr,
+                    "h2h_win_rate": mean_h2h_wr,
+                    "h2h_hp_margin": mean_h2h_margin,
+                    "cand_anchor_win_rate": cand_awr,
+                    "incumbent_anchor_win_rate": inc_awr,
+                }),
+            )
+            return {
+                "updated": True,
+                "reason": "h2h_promoted",
+                "path": path_str,
+                "replaced_incumbent_sha256": incumbent_sha,
+                "cand_anchor_win_rate": cand_awr,
+                "incumbent_anchor_win_rate": inc_awr,
+                "h2h_score_rate": mean_h2h_sr,
+                "h2h_win_rate": mean_h2h_wr,
+                "h2h_hp_margin": mean_h2h_margin,
+                "h2h_by_scale": h2h_by_scale,
+            }
+
+    return {
+        "updated": False,
+        "reason": "concurrent_incumbent_changed",
+        "path": path_str,
+        "new_score": float(score),
     }
 
 
@@ -715,6 +1021,12 @@ class TeamMAPPOTrainer:
         """Recreate leader Adam optimizer cleanly (ensures zero supervised/stale momentum enters PPO)."""
         new_lr = float(self.base_leader_lr if lr is None else lr)
         self.leader_opt = optim.Adam(self.leader_actor.parameters(), lr=new_lr, eps=1e-5)
+
+    def set_leader_lr(self, lr: float):
+        """Idempotently set leader optimizer LR."""
+        target_lr = float(lr)
+        for pg in self.leader_opt.param_groups:
+            pg["lr"] = target_lr
 
     def set_follower_lr_scale(self, scale: float):
         """Idempotently set follower optimizer LR relative to base_follower_lr."""

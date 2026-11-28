@@ -20,8 +20,8 @@ ROLE_ATTACKER = 1
 ROLE_HEALER = 2
 
 # Observation & network layout schema version
-OBS_VERSION = 3
-OBS_LAYOUT = "v3_2d_hier_et_gossip_ptr_vantage_fov_collision"
+OBS_VERSION = 4
+OBS_LAYOUT = "v4_40m_hier_et_gossip_ptr_vantage_fov_collision_league"
 
 # Fixed feature dimensions (completely decoupled from follower count N and vantage count K)
 NUM_SQUADS = 2
@@ -77,23 +77,61 @@ def canonical_best_model_path(models_dir: str | Path | None = None) -> str:
     return str(root / "best_team_mappo.pt")
 
 
+def canonical_league_pool_dir(models_dir: str | Path | None = None) -> str:
+    """Return the curated persistent league opponent pool directory."""
+    if models_dir is None:
+        env_dir = os.getenv("CANONICAL_MODELS_DIR", "").strip()
+        root = Path(env_dir) if env_dir else (REPO_ROOT / "models")
+    else:
+        root = Path(models_dir)
+    return str(root / "league_pool")
+
+
 def deterministic_vantage_fallback_points(
     count: int,
     arena_half: float,
     vantage_radius: float,
 ) -> Tuple[Tuple[float, float], ...]:
-    """Build a deterministic C_2-symmetric vantage layout of `count` points inside arena bounds."""
-    lim = float(arena_half) - float(vantage_radius)
+    """Build a deterministic C_2-symmetric vantage layout of `count` points inside arena bounds.
+
+    Scales proportionally with `arena_half` (both large 40m arenas and compact arenas) and
+    includes a 15°-rotated regular hexagon fallback for K=6 tight arenas.
+    """
+    ah = float(arena_half)
+    lim = ah - float(vantage_radius)
     min_sep = 2.0 * float(vantage_radius) + 1.0
-    # Choose canonical right-half representatives with generous spacing
-    rx = min(lim, max(4.5 * (lim / 8.4 if lim < 8.4 else 1.0), min_sep))
-    ry = min(lim, max(6.0 * (lim / 8.4 if lim < 8.4 else 1.0), min_sep))
+    # Primary column-pair symmetric layout scaled proportionally to arena_half
+    rx = min(lim, max(0.45 * ah, min_sep))
+    ry = min(lim, max(0.60 * ah, min_sep))
     fb_reps = ((rx, -ry), (rx, 0.0), (rx, ry))
     pts = [(0.0, 0.0)] if (count % 2 == 1) else []
     for px, py in fb_reps[: (count // 2)]:
         pts.append((px, py))
         pts.append((-px, -py))
-    return tuple(pts[:count])
+    cand = tuple(pts[:count])
+    if _vantage_layout_feasible(cand, ah, vantage_radius):
+        return cand
+
+    # Compact tight-arena C_2-symmetric ring fallback (e.g., 15°-rotated regular hexagon for K=6)
+    if count >= 2:
+        num_pairs = count // 2
+        has_center = (count % 2 == 1)
+        # Try radii starting at min_sep (exact side length of regular hexagon!) up to lim
+        for angle_deg in (15.0, 0.0, 30.0, 45.0):
+            base_rad = math.radians(angle_deg)
+            ring_r = min_sep if (num_pairs <= 3) else min(lim, min_sep / max(1e-6, 2.0 * math.sin(math.pi / (2.0 * num_pairs))))
+            ring_pts = [(0.0, 0.0)] if has_center else []
+            for p_i in range(num_pairs):
+                theta = base_rad + (math.pi * p_i) / float(num_pairs)
+                px = ring_r * math.cos(theta)
+                py = ring_r * math.sin(theta)
+                ring_pts.append((px, py))
+                ring_pts.append((-px, -py))
+            ring_cand = tuple(ring_pts[:count])
+            if _vantage_layout_feasible(ring_cand, ah, vantage_radius):
+                return ring_cand
+
+    return cand
 
 
 def _vantage_layout_feasible(
@@ -117,10 +155,10 @@ def _vantage_layout_feasible(
 
 @dataclass(frozen=True)
 class BattleConfig:
-    # Arena & timing
-    arena_half: float = 10.0
+    # Arena & timing (v4: 40m x 40m large battlefield, 45s match)
+    arena_half: float = 20.0
     dt: float = 0.1
-    max_steps: int = 250
+    max_steps: int = 450
     leader_cmd_interval: int = 10
 
     # Unit stats & rigid collision radii
@@ -148,16 +186,16 @@ class BattleConfig:
 
     skill_cooldown: int = 3
 
-    # Strict local vision, strategic vantage points & event-triggered multi-hop gossip
-    vision_radius: float = 7.0
-    leader_vision_radius: float = 8.5
-    comm_radius: float = 6.5
+    # Strict local vision, strategic vantage points & event-triggered multi-hop gossip (scaled for 40m x 40m)
+    vision_radius: float = 8.5
+    leader_vision_radius: float = 10.5
+    comm_radius: float = 8.0
 
-    vantage_min_count: int = 2
-    vantage_max_count: int = 5
-    vantage_radius: float = 1.6
-    vantage_leader_comm_radius: float = 12.0
-    vantage_leader_vision_radius: float = 13.5
+    vantage_min_count: int = 3
+    vantage_max_count: int = 6
+    vantage_radius: float = 2.2
+    vantage_leader_comm_radius: float = 16.0
+    vantage_leader_vision_radius: float = 17.0
     vantage_comm_cost_scale: float = 0.35
 
     ideal_broadcast: bool = False

@@ -160,7 +160,8 @@ class BatchedTeamBattleEnv:
 
         self._team_signs = torch.tensor([1.0, -1.0], dtype=torch.float32, device=self.device)
         self._default_wp_world = torch.zeros(2, NUM_SQUADS, 2, dtype=torch.float32, device=self.device)
-        base_wp = torch.tensor(DEFAULT_CANONICAL_WAYPOINTS, dtype=torch.float32, device=self.device)
+        wp_scale = max(1.0, 0.20 * self.cfg.arena_half) / 2.0
+        base_wp = torch.tensor(DEFAULT_CANONICAL_WAYPOINTS, dtype=torch.float32, device=self.device) * wp_scale
         self._default_wp_world[0] = base_wp
         self._default_wp_world[1] = -base_wp
 
@@ -361,15 +362,15 @@ class BatchedTeamBattleEnv:
         If random rejection fails its retry budget for an env, replaces the ENTIRE map for that env
         with a provably feasible deterministic symmetric layout.
         """
-        lim = self.cfg.arena_half - self.cfg.vantage_radius
-        min_sep = 2.0 * self.cfg.vantage_radius + 1.0
-        # Strategic midfield band (scaled proportionally if custom arena_half != 10.0)
-        scale = lim / 8.4 if lim < 8.4 else 1.0
-        x_lo = min(lim * 0.5, max(0.8 * scale, 0.55 * min_sep))
-        x_hi = min(lim, 6.5 * scale)
+        ah = float(self.cfg.arena_half)
+        lim = ah - float(self.cfg.vantage_radius)
+        min_sep = 2.0 * float(self.cfg.vantage_radius) + 1.0
+        # Strategic midfield band scaled proportionally across the entire arena (supports 40m+ & compact arenas)
+        x_lo = min(lim * 0.45, max(0.08 * ah, 0.55 * min_sep))
+        x_hi = min(lim, 0.72 * ah)
         if x_lo > x_hi:
             x_lo = 0.0
-        y_hi = min(lim, 7.5 * scale)
+        y_hi = min(lim, 0.78 * ah)
 
         vp_pos = torch.zeros((k, MAX_VANTAGE_POINTS, 2), dtype=torch.float32)
         vp_mask = torch.zeros((k, MAX_VANTAGE_POINTS), dtype=torch.bool)
@@ -493,17 +494,25 @@ class BatchedTeamBattleEnv:
         # Sample random vantage points strictly for `ids` (committed atomically after spawn feasibility passes)
         vp_p, vp_m = self._sample_vantage_points(k, gen, symmetric=symmetric)
 
-        # Structured jittered grid spawn so even N=20 (21v21) starts cleanly non-overlapping!
+        # Scale-adaptive structured jittered grid spawn so both compact arenas and 40m x 40m 21v21 start non-overlapping!
         blue_pos = torch.zeros(k, A, 2, dtype=torch.float32, device=self.device)
-        lim_l = self.cfg.arena_half - self.cfg.leader_radius
-        lim_f = self.cfg.arena_half - self.cfg.follower_radius
+        ah = float(self.cfg.arena_half)
+        lim_l = ah - float(self.cfg.leader_radius)
+        lim_f = ah - float(self.cfg.follower_radius)
+        spacing = max(1.15, 2.5 * float(self.cfg.follower_radius) + 0.15)
 
-        blue_pos[:, 0, 0] = -min(lim_l - 0.5, 8.2) + (_rand((k,)) - 0.5) * 0.6
-        blue_pos[:, 0, 1] = (_rand((k,)) - 0.5) * 1.6
+        l_x_mag = min(max(0.2, lim_l - 0.5), 0.82 * ah)
+        l_x_jit = min(0.6, 0.06 * ah)
+        l_y_jit = min(2.4, 0.16 * ah)
+        blue_pos[:, 0, 0] = -l_x_mag + (_rand((k,)) - 0.5) * l_x_jit
+        blue_pos[:, 0, 1] = (_rand((k,)) - 0.5) * l_y_jit
 
-        # Place followers on 2 squad grids (Alpha y>0, Bravo y<0) with >= 1.1 spacing + mild jitter
+        # Place followers on 2 squad grids (Alpha y>0, Bravo y<0) with positive squad center amplitude even on tiny arenas
         sq0_idx = [i for i in range(1, A) if int(self.squads[i].item()) == 0]
         sq1_idx = [i for i in range(1, A) if int(self.squads[i].item()) == 1]
+        x_front_mag = min(max(0.3, lim_f - 0.6), 0.54 * ah)
+        y_squad_mag = max(0.5 * spacing, min(max(0.5 * spacing, lim_f - 0.5), 0.28 * ah))
+        f_jit = min(0.20, max(0.05, 0.15 * spacing))
 
         def _place_squad(member_ids, y_sign: float, out_buf: torch.Tensor):
             cols = max(1, int(math.ceil(len(member_ids) / 4.0)))
@@ -512,11 +521,11 @@ class BatchedTeamBattleEnv:
                 c_i = m_i // rows
                 r_i = m_i % rows
                 # Attackers slightly ahead, healers slightly back via column ordering
-                x_base = -5.2 - c_i * 1.15
-                y_offset = (r_i - 0.5 * (rows - 1)) * 1.15
-                y_base = y_sign * 3.0 + y_offset
-                out_buf[:, a_idx, 0] = x_base + (_rand((k,)) - 0.5) * 0.20
-                out_buf[:, a_idx, 1] = y_base + (_rand((k,)) - 0.5) * 0.20
+                x_base = -x_front_mag - c_i * spacing
+                y_offset = (r_i - 0.5 * (rows - 1)) * spacing
+                y_base = y_sign * y_squad_mag + y_offset
+                out_buf[:, a_idx, 0] = x_base + (_rand((k,)) - 0.5) * f_jit
+                out_buf[:, a_idx, 1] = y_base + (_rand((k,)) - 0.5) * f_jit
 
         _place_squad(sq0_idx, 1.0, blue_pos)
         _place_squad(sq1_idx, -1.0, blue_pos)
@@ -527,8 +536,8 @@ class BatchedTeamBattleEnv:
             red_pos = -blue_pos
         else:
             red_pos = torch.zeros(k, A, 2, dtype=torch.float32, device=self.device)
-            red_pos[:, 0, 0] = min(lim_l - 0.5, 8.2) + (_rand((k,)) - 0.5) * 0.6
-            red_pos[:, 0, 1] = (_rand((k,)) - 0.5) * 1.6
+            red_pos[:, 0, 0] = l_x_mag + (_rand((k,)) - 0.5) * l_x_jit
+            red_pos[:, 0, 1] = (_rand((k,)) - 0.5) * l_y_jit
             _place_squad(sq0_idx, 1.0, red_pos)
             _place_squad(sq1_idx, -1.0, red_pos)
             red_pos[:, 1:, 0] = -red_pos[:, 1:, 0]
