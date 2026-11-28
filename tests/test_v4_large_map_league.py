@@ -664,11 +664,18 @@ class V4LargeMapLeagueTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_league_pool_entries(p_nan_sc)
 
-            # _fsync_dir & _safe_unlink_managed_record propagate real EIO
+            # _fsync_dir & _safe_unlink_managed_record propagate real EIO / ENOTDIR (using os.lstat)
+            from mas_battle import league as lg_mod
             with patch.object(m_mod.os, "fsync", side_effect=OSError(errno.EIO, "I/O error")):
                 with self.assertRaises(OSError) as ctx_eio:
                     m_mod._fsync_dir(str(tp))
                 self.assertEqual(ctx_eio.exception.errno, errno.EIO)
+            fake_sha = "a" * 64
+            fake_rec = {"entry_id": "m0", "sha256": fake_sha, "filename": f"m0_{fake_sha[:12]}.pt"}
+            with patch.object(lg_mod.os, "lstat", side_effect=OSError(errno.EIO, "I/O error")):
+                with self.assertRaises(OSError) as ctx_ls:
+                    lg_mod._safe_unlink_managed_record(tp, fake_rec)
+                self.assertEqual(ctx_ls.exception.errno, errno.EIO)
 
 
 if __name__ == "__main__":

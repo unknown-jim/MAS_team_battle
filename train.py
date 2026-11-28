@@ -1578,7 +1578,7 @@ def run_training(
                 base_protocol_signature=base_sig,
             )
             gen0_sha = str(g0_rec["sha256"])
-        pool.add_snapshot(
+        current_main_id = pool.add_snapshot(
             gen0_id, trainer.follower_actor,
             leader_actor=trainer.leader_actor, leader_kind="learned",
             leader_style=active_scripted_style, initial_elo=learner_elo,
@@ -1595,7 +1595,6 @@ def run_training(
         s4_best_f = {k: v.detach().cpu().clone() for k, v in trainer.follower_actor.state_dict().items()}
         s4_best_l = {k: v.detach().cpu().clone() for k, v in trainer.leader_actor.state_dict().items()}
         s4_best_ev = ev_gen0
-        current_main_id = gen0_id
 
         for rel_gen in range(1, int(league_generations) + 1):
             gen_num = base_gen + rel_gen

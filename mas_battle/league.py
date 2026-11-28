@@ -21,6 +21,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 from typing import Dict, List, Optional, Tuple
 
@@ -274,7 +275,11 @@ def _safe_unlink_managed_record(pool_path: Path, rec: dict):
     if fn != _expected_managed_filename(eid, sha):
         return
     target = pool_path / fn
-    if target.is_symlink() or not target.is_file():
+    try:
+        st = os.lstat(str(target))
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         return
     try:
         actual_sha = hashlib.sha256(_read_file_bytes_exact(str(target))).hexdigest()
