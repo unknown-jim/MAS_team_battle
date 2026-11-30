@@ -6,6 +6,7 @@ from relative displacements (zero hardcoded vision-radius multipliers, zero glob
 
 from __future__ import annotations
 
+import math
 from typing import Tuple
 
 import torch
@@ -32,15 +33,16 @@ class ScriptedLeaderPolicy:
     ):
         if style not in ("balanced", "aggressive", "defensive"):
             raise ValueError(f"Unknown leader style: {style}")
-        if isinstance(max_cache_age, bool) or not isinstance(max_cache_age, int) or max_cache_age < 1:
-            raise ValueError(f"max_cache_age must be an int >= 1, got {max_cache_age!r}")
+        if isinstance(max_cache_age, bool) or not isinstance(max_cache_age, int) or max_cache_age < 1 or max_cache_age > 1_000_000:
+            raise ValueError(f"max_cache_age must be an int in [1, 1_000_000], got {max_cache_age!r}")
         if (
             isinstance(scripted_leader_ttl, bool)
             or not isinstance(scripted_leader_ttl, (int, float))
+            or not math.isfinite(float(scripted_leader_ttl))
             or not (0.0 < float(scripted_leader_ttl) <= float(max_cache_age))
         ):
             raise ValueError(
-                f"scripted_leader_ttl ({scripted_leader_ttl!r}) must be in (0, max_cache_age={max_cache_age}]"
+                f"scripted_leader_ttl ({scripted_leader_ttl!r}) must be finite in (0, max_cache_age={max_cache_age}]"
             )
         self.style = style
         self.arena_half = float(arena_half)
@@ -60,10 +62,12 @@ class ScriptedLeaderPolicy:
         device = l_self.device
         ah = self.arena_half
 
-        # Heuristic freshness filter (never mutates obs masks): keep direct sightings OR age <= scripted_leader_ttl
-        ttl_norm_thresh = float(self.scripted_leader_ttl) / float(self.max_cache_age) + 1e-6
-        l_ally_m = l_ally_m_raw & ((l_ally[..., 11] > 0.5) | (l_ally[..., 10] <= ttl_norm_thresh))
-        l_enemy_m = l_enemy_m_raw & ((l_enemy[..., 11] > 0.5) | (l_enemy[..., 10] <= ttl_norm_thresh))
+        # Exact integer-tick freshness filter (never mutates obs masks; exact for max_cache_age <= 1_000_000)
+        ttl_tick_cutoff = int(math.floor(self.scripted_leader_ttl))
+        ally_age_ticks = torch.round(l_ally[..., 10].to(torch.float64) * float(self.max_cache_age)).to(torch.long)
+        enemy_age_ticks = torch.round(l_enemy[..., 10].to(torch.float64) * float(self.max_cache_age)).to(torch.long)
+        l_ally_m = l_ally_m_raw & ((l_ally[..., 11] > 0.5) | (ally_age_ticks <= ttl_tick_cutoff))
+        l_enemy_m = l_enemy_m_raw & ((l_enemy[..., 11] > 0.5) | (enemy_age_ticks <= ttl_tick_cutoff))
 
         l_pos = l_self[:, 0:2] * ah  # canonical coords in [-ah, ah]
 

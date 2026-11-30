@@ -11,8 +11,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from unittest.mock import patch
+
 import torch
 
+import evaluate as eval_mod
 from evaluate import evaluate_checkpoint_suite
 from mas_battle.config import (
     BattleConfig,
@@ -42,16 +45,20 @@ from mas_battle.networks import (
     FollowerHybridActor,
     LeaderActor,
     _masked_mean_max,
+    _pack_float64_bits,
+    _unpack_float64_bits,
     _weighted_masked_mean_max,
 )
 from mas_battle.scripted import ScriptedLeaderPolicy
 from mas_battle.self_play import (
     JointTeamPolicy,
     PFSPOpponentPool,
+    _policy_weight_digest_short,
     compute_base_protocol_signature,
     compute_canonical_eval_signature,
     evaluate_matchup,
 )
+from train import collect_on_policy_rollout, run_training
 
 
 def _step_zeros(env: BatchedTeamBattleEnv, theta_norm: float | torch.Tensor = 0.0, wp: torch.Tensor | None = None):
@@ -73,12 +80,14 @@ def _clear_and_resense(env: BatchedTeamBattleEnv):
     env.bel_ally_hp.zero_()
     env.bel_ally_alive.zero_()
     env.bel_ally_tick.fill_(-1)
+    env.bel_ally_from_uplink.zero_()
     env.direct_ally_seen.zero_()
     env.bel_enemy_pos.zero_()
     env.bel_enemy_vel.zero_()
     env.bel_enemy_hp.zero_()
     env.bel_enemy_alive.zero_()
     env.bel_enemy_tick.fill_(-1)
+    env.bel_enemy_from_uplink.zero_()
     env.direct_enemy_seen.zero_()
     env.bcast_ally_tick.fill_(-1)
     env.bcast_ally_alive.zero_()
@@ -296,10 +305,15 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
         self.assertFalse(bool(env.bel_enemy_alive[0, 0, 0, 1].item()))
         self.assertEqual(int(env.bel_enemy_tick[0, 0, 0, 1].item()), 2)
 
-        # Replay F2's stale alive tick=0 again on tick 3->4 -> STILL rejected!
+        # Force F2 to genuinely transmit stale alive tick=0 on tick 3->4 (P2-1: prove F2 actually sent!)
+        self.assertTrue(bool(env.prev_comm_adj[0, 0, 0, 2].item()))  # F2 -> L link exists (6m <= 8m)
+        env.bcast_enemy_tick[0, 0, 1, 1] = -1  # mark F2's stale tick=0 as unsent so F2 triggers uplink
+        env.comm_cd[0, 0, 2] = 0
         obs4, _, _, _ = _step_zeros(env, theta_norm=1.0)
+        self.assertEqual(int(env.bcast_enemy_tick[0, 0, 1, 1].item()), 0)  # Verified F2 ACTUALLY sent tick=0!
         self.assertFalse(bool(obs4["leader_enemy_mask"][0, 0, 1].item()))
         self.assertFalse(bool(env.bel_enemy_alive[0, 0, 0, 1].item()))
+        self.assertEqual(int(env.bel_enemy_tick[0, 0, 0, 1].item()), 2)
 
         # Ghost inside Leader FOV radius (P0-2): teleport Leader's cached pos of E2 right next to Leader (-10, 0)
         # while real E2 is at (18, 0) outside FOV -> is_direct_sight (ch 11) MUST STILL be 0.0!
@@ -369,22 +383,51 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
         self.assertTrue(bool(obs_up["leader_enemy_mask"][0, 0, 2].item()))
         self.assertEqual(float(obs_up["leader_enemy_feats"][0, 0, 2, 11].item()), 0.0)
 
-        # Exact C_2 mirror equivariance across 25 ticks with active multi-hop uplink of BOTH allies and enemies
-        env_c2 = BatchedTeamBattleEnv(num_followers=6, num_envs=3, config=cfg, device="cpu", auto_reset=False)
-        obs = env_c2.reset(seed=77, symmetric=True)
+        # Exact C_2 mirror equivariance across 15 ticks with POSITIVE multi-hop enemy+ally uplink (P2-2)
+        env_c2 = BatchedTeamBattleEnv(num_followers=6, num_envs=2, config=cfg, device="cpu", auto_reset=False)
+        env_c2.reset(seed=77, symmetric=True)
+        # Position teams symmetrically around midfield so scouts see enemies & multi-hop relay to both Leaders!
+        env_c2.vantage_mask.zero_()
+        env_c2.vantage_pos[:, 0] = torch.tensor([0.0, 0.0])
+        env_c2.vantage_mask[:, 0] = True
+        blue_pts = [
+            [-14.0, 0.0],   # L
+            [-8.0, 0.0],    # F1 (relay 6m from L)
+            [-2.0, 0.0],    # F2 (scout 6m from F1, sees Red F2 at +2,0 -> dist 4m!)
+            [-12.0, 4.0],
+            [-12.0, -4.0],
+            [-8.0, 5.0],
+            [-8.0, -5.0],
+        ]
+        for idx_p, (px, py) in enumerate(blue_pts):
+            env_c2.pos[:, 0, idx_p] = torch.tensor([px, py])
+            env_c2.pos[:, 1, idx_p] = torch.tensor([-px, -py])
+        env_c2.vel.zero_()
+        env_c2.bcast_pos.copy_(env_c2.pos)
+        env_c2.bcast_vel.zero_()
+        env_c2.prev_comm_adj.copy_(env_c2._compute_comm_adj(env_c2.pos, env_c2.alive, env_c2._leader_on_vantage(env_c2.pos, env_c2.alive)))
+        _clear_and_resense(env_c2)
+        obs = env_c2.get_observations()
         pol = JointTeamPolicy.scripted("balanced", arena_half=cfg.arena_half)
-        for _ in range(25):
+        saw_relayed_enemy = False
+        for _ in range(15):
             a0 = pol.act(obs, team=0, deterministic=True)
             a1 = pol.act(obs, team=1, deterministic=True)
-            obs, rew, _, _ = env_c2.step(
+            obs, rew, _, info_c2 = env_c2.step(
                 torch.stack([a0["follower_move"], a1["follower_move"]], dim=1),
                 torch.stack([a0["follower_theta"], a1["follower_theta"]], dim=1),
                 torch.stack([a0["follower_skill"], a1["follower_skill"]], dim=1),
                 torch.stack([a0["leader_move"], a1["leader_move"]], dim=1),
                 torch.stack([a0["leader_wp"], a1["leader_wp"]], dim=1),
             )
-            # Discrete masks, ticks, direct bits, and bcast trackers must be EXACTLY equal across Team 0 vs Team 1
-            for t_attr in ("bel_ally_tick", "bel_enemy_tick", "bel_ally_alive", "bel_enemy_alive", "direct_ally_seen", "direct_enemy_seen", "bcast_ally_tick", "bcast_enemy_tick"):
+            if float(info_c2["leader_relayed_enemy_count"].sum().item()) > 0.0:
+                saw_relayed_enemy = True
+            # Discrete masks, ticks, direct bits, uplink bits, and bcast trackers must be EXACTLY equal across Team 0 vs Team 1
+            for t_attr in (
+                "bel_ally_tick", "bel_enemy_tick", "bel_ally_alive", "bel_enemy_alive",
+                "bel_ally_from_uplink", "bel_enemy_from_uplink",
+                "direct_ally_seen", "direct_enemy_seen", "bcast_ally_tick", "bcast_enemy_tick",
+            ):
                 ten = getattr(env_c2, t_attr)
                 self.assertTrue(torch.equal(ten[:, 0], ten[:, 1]), f"C_2 discrete mismatch in {t_attr}")
             for obs_k in ("leader_ally_mask", "leader_enemy_mask", "skill_mask", "skill_cand_ids"):
@@ -392,6 +435,7 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
             for obs_f in ("leader_self", "leader_ally_feats", "leader_enemy_feats", "follower_self", "ally_ctx", "enemy_ctx"):
                 self.assertLess((obs[obs_f][:, 0] - obs[obs_f][:, 1]).abs().max().item(), 1e-5, f"C_2 float mismatch in {obs_f}")
             self.assertLess((rew[:, 0] - rew[:, 1]).abs().max().item(), 1e-5)
+        self.assertTrue(saw_relayed_enemy, "C_2 test must exercise positive relayed enemy uplink!")
 
     def test_ideal_broadcast_uplink_uses_prev_tick_direct_fov_only_and_no_global_leak(self):
         """P1-4: ideal_broadcast merges strictly alive followers' previous-tick direct FOV sightings (zero global leak)."""
@@ -454,12 +498,29 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
         p_tiny.sum().backward()
         self.assertTrue(torch.isfinite(w_tiny.grad).all().item())
 
-        # Empty mask & exact zero weights: exact finite zero forward + finite backward
+        # Empty mask & exact zero weights + M == 0 autograd + FP16 no overflow (P2-5)
         w_zero = torch.zeros(1, 2, requires_grad=True)
         p_empty = _weighted_masked_mean_max(feats, torch.zeros(1, 2, dtype=torch.bool), w_zero)
         self.assertTrue(torch.equal(p_empty, torch.zeros_like(p_empty)))
         p_empty.sum().backward()
         self.assertTrue(torch.isfinite(w_zero.grad).all().item())
+
+        f_m0 = torch.zeros(2, 0, 4, requires_grad=True)
+        m_m0 = torch.zeros(2, 0, dtype=torch.bool)
+        w_m0 = torch.zeros(2, 0, requires_grad=True)
+        p_m0 = _weighted_masked_mean_max(f_m0, m_m0, w_m0)
+        self.assertEqual(tuple(p_m0.shape), (2, 8))
+        p_m0.sum().backward()
+        self.assertIsNotNone(f_m0.grad)
+        self.assertIsNotNone(w_m0.grad)
+
+        f_fp16 = feats.to(torch.float16).detach().requires_grad_(True)
+        w_fp16 = torch.tensor([[1.0, 0.01]], dtype=torch.float16, requires_grad=True)
+        p_fp16 = _weighted_masked_mean_max(f_fp16, mask, w_fp16)
+        self.assertTrue(torch.isfinite(p_fp16).all().item())
+        p_fp16.sum().backward()
+        self.assertTrue(torch.isfinite(f_fp16.grad).all().item())
+        self.assertTrue(torch.isfinite(w_fp16.grad).all().item())
 
         # 2) LeaderActor gradients: pure-direct -> ZERO ttl_head grad; relayed ally / enemy -> non-zero finite grad!
         torch.manual_seed(11)
@@ -523,7 +584,7 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
                 self.assertLess((a_t - b_t).abs().max().item(), 1e-6)
             actor.ttl_head[-1].bias.copy_(old_bias)
 
-        # 3) Exact PPO act() vs evaluate_actions() logp parity on mixed cmd_active batch
+        # 3) Exact PPO act() vs evaluate_actions() logp parity on mixed cmd_active batch (bitwise torch.equal!)
         cmd_active = torch.tensor([True, False, True, False])
         with torch.no_grad():
             act_out = actor.act(l_self, af_rel, am, ef_rel, em, vf, vm, cmd_active, deterministic=False)
@@ -532,9 +593,9 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
                 act_out["pre_move"], act_out["pre_wp"], cmd_active,
             )
         for k in ("logp_move", "logp_wp", "logp"):
-            self.assertLess((act_out[k] - ev_out[k]).abs().max().item(), 1e-6, f"logp mismatch in {k}")
+            self.assertTrue(torch.equal(act_out[k], ev_out[k]), f"Exact logp mismatch in {k}")
         ratio = torch.exp(ev_out["logp"] - act_out["logp"])
-        self.assertLess((ratio - 1.0).abs().max().item(), 1e-6)
+        self.assertTrue(torch.equal(ratio, torch.ones_like(ratio)))
         self.assertTrue(((act_out["eff_ttl_ally"] >= 5.0) & (act_out["eff_ttl_ally"] <= 80.0)).all().item())
         self.assertTrue(((act_out["eff_ttl_enemy"] >= 5.0) & (act_out["eff_ttl_enemy"] <= 80.0)).all().item())
 
@@ -581,6 +642,122 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
         self.assertGreater(float(mv36[0, 0].item()), 0.0)
         self.assertGreater(float(wp36[0, 0, 0].item()), 0.0)
 
+        # P1-6 counterexamples: (max=80, ttl=34.99999, age=35) and (max=1_000_000, ttl=35.0, age=36) MUST filter!
+        pol_frac = ScriptedLeaderPolicy("balanced", arena_half=cfg.arena_half, max_cache_age=80, scripted_leader_ttl=34.99999)
+        mv_frac, wp_frac = pol_frac.act(obs35, team=0)
+        self.assertGreater(float(mv_frac[0, 0].item()), 0.0)
+        self.assertGreater(float(wp_frac[0, 0, 0].item()), 0.0)
+
+        cfg_big = BattleConfig(max_cache_age=1_000_000, scripted_leader_ttl=35.0)
+        env_big = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg_big, device="cpu", auto_reset=False)
+        env_big.reset(seed=62, symmetric=False)
+        env_big.vantage_mask.zero_()
+        env_big.vantage_pos[0, 0] = torch.tensor([-11.0, 6.0])
+        env_big.vantage_mask[0, 0] = True
+        env_big.pos[0, 0, 0] = torch.tensor([-12.0, 0.0])
+        for i in range(1, 5):
+            env_big.pos[0, 0, i] = torch.tensor([-14.0, -4.0 + 2.0 * i])
+        for k in range(5):
+            env_big.pos[0, 1, k] = torch.tensor([18.0, -10.0 + 4.0 * k])
+        _clear_and_resense(env_big)
+        env_big.step_count[0] = 40
+        env_big.bel_enemy_pos[0, 0, 0, 0] = torch.tensor([-9.0, 0.0])
+        env_big.bel_enemy_hp[0, 0, 0, 0] = 1.0
+        env_big.bel_enemy_alive[0, 0, 0, 0] = True
+        env_big.direct_enemy_seen[0, 0, 0, 0] = False
+        env_big.bel_enemy_tick[0, 0, 0, 0] = 4  # age=36 > 35!
+        pol_big = ScriptedLeaderPolicy("balanced", arena_half=cfg_big.arena_half, max_cache_age=1_000_000, scripted_leader_ttl=35.0)
+        mv_big36, wp_big36 = pol_big.act(env_big.get_observations(), team=0)
+        self.assertGreater(float(mv_big36[0, 0].item()), 0.0)
+        self.assertGreater(float(wp_big36[0, 0, 0].item()), 0.0)
+
+    def test_receive_tick_expiry_cutoff_uplink_denominators_and_local_cache_separation(self):
+        """P1-4 + P1-5 + P2-3:
+        - Record expiring on arrival (t_prev=3 -> t_next=4, tick=0, max=3) is NOT written & NOT counted as delivered.
+        - Identical 5-unit team where only Leader receives new intel reports leader_uplink_delivery_rate==1.0
+          and team_uplink_delivery_rate==0.2 in BOTH Gossip and Ideal!
+        - Target seen ONLY by Leader and then leaving Leader FOV counts as cached_local (NOT relayed!).
+        """
+        cfg_g = BattleConfig(max_cache_age=3, min_adaptive_ttl=1.0, scripted_leader_ttl=2.0, comm_cooldown=0)
+        env_g = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg_g, device="cpu", auto_reset=False)
+        env_g.reset(seed=71, symmetric=False)
+        env_g.vantage_mask.zero_()
+        env_g.vantage_pos[0, 0] = torch.tensor([18.0, 18.0])
+        env_g.vantage_mask[0, 0] = True
+        env_g.pos[0, 0, 0] = torch.tensor([-12.0, 0.0])
+        env_g.pos[0, 0, 1] = torch.tensor([-6.0, 0.0])    # 6m from L
+        env_g.pos[0, 0, 2] = torch.tensor([-18.0, 16.0])
+        env_g.pos[0, 0, 3] = torch.tensor([-18.0, -16.0])
+        env_g.pos[0, 0, 4] = torch.tensor([-16.0, -16.0])
+        for k in range(5):
+            env_g.pos[0, 1, k] = torch.tensor([18.0, -12.0 + 4.0 * k])
+        env_g.pos[0, 1, 1] = torch.tensor([1.0, 0.0])  # F1 sees E1 at t=0
+        env_g.vel.zero_()
+        env_g.bcast_pos.copy_(env_g.pos)
+        env_g.bcast_vel.zero_()
+        env_g.prev_comm_adj.copy_(env_g._compute_comm_adj(env_g.pos, env_g.alive, env_g._leader_on_vantage(env_g.pos, env_g.alive)))
+        _clear_and_resense(env_g)
+
+        # Move E1 out of all FOVs, jump step_count to 3 (so at t_next=4, tick=0 has age=4 > max_cache_age=3!)
+        env_g.pos[0, 1, 1] = torch.tensor([18.0, 0.0])
+        env_g.step_count[0] = 3
+        # Force F1 to trigger via displacement
+        env_g.bcast_pos[0, 0, 1] = torch.tensor([0.0, 0.0])
+        obs_exp, _, _, info_exp = _step_zeros(env_g, theta_norm=1.0)
+        self.assertEqual(int(env_g.bel_enemy_tick[0, 0, 0, 1].item()), -1)  # NOT written!
+        self.assertFalse(bool(obs_exp["leader_enemy_mask"][0, 0, 1].item()))
+        self.assertEqual(float(info_exp["leader_uplink_delivery_rate"][0, 0].item()), 0.0)
+        self.assertEqual(float(info_exp["team_uplink_delivery_rate"][0, 0].item()), 0.0)
+
+        # P1-5: Identical 5-unit setup where ONLY Leader receives E1 from F1 -> BOTH Gossip & Ideal report 1.0 leader / 0.2 team!
+        for ideal_flag in (False, True):
+            cfg_cmp = BattleConfig(ideal_broadcast=ideal_flag, max_cache_age=20, min_adaptive_ttl=2.0, scripted_leader_ttl=10.0)
+            ec = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg_cmp, device="cpu", auto_reset=False)
+            ec.reset(seed=72, symmetric=False)
+            ec.vantage_mask.zero_()
+            ec.vantage_pos[0, 0] = torch.tensor([18.0, 18.0])
+            ec.vantage_mask[0, 0] = True
+            ec.pos[0, 0, 0] = torch.tensor([-12.0, 0.0])
+            ec.pos[0, 0, 1] = torch.tensor([-6.0, 0.0])
+            ec.pos[0, 0, 2] = torch.tensor([-18.0, 16.0])
+            ec.pos[0, 0, 3] = torch.tensor([-18.0, -16.0])
+            ec.pos[0, 0, 4] = torch.tensor([-16.0, -16.0])
+            for k in range(5):
+                ec.pos[0, 1, k] = torch.tensor([18.0, -12.0 + 4.0 * k])
+            ec.pos[0, 1, 1] = torch.tensor([1.0, 0.0])
+            ec.vel.zero_()
+            ec.bcast_pos.copy_(ec.pos)
+            ec.bcast_vel.zero_()
+            ec.prev_comm_adj.copy_(ec._compute_comm_adj(ec.pos, ec.alive, ec._leader_on_vantage(ec.pos, ec.alive)))
+            _clear_and_resense(ec)
+            # Suppress other followers so ONLY F1 sends to Leader (no follower-to-follower receive)
+            th = torch.zeros(1, 2, 4)
+            th[0, 0, 0] = 1.0
+            _, _, _, inf = _step_zeros(ec, theta_norm=th)
+            self.assertAlmostEqual(float(inf["leader_uplink_delivery_rate"][0, 0].item()), 1.0, places=5)
+            self.assertAlmostEqual(float(inf["team_uplink_delivery_rate"][0, 0].item()), 0.2, places=5)
+
+        # P2-3: Enemy seen ONLY by Leader at t=0 then moves outside FOV -> cached_local==1, relayed==0!
+        cfg_loc = BattleConfig(max_cache_age=20, min_adaptive_ttl=2.0, scripted_leader_ttl=10.0)
+        el = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg_loc, device="cpu", auto_reset=False)
+        el.reset(seed=73, symmetric=False)
+        el.vantage_mask.zero_()
+        el.vantage_pos[0, 0] = torch.tensor([18.0, 18.0])
+        el.vantage_mask[0, 0] = True
+        el.pos[0, 0, 0] = torch.tensor([0.0, 0.0])
+        for i in range(1, 5):
+            el.pos[0, 0, i] = torch.tensor([-18.0, -14.0 + 4.0 * i])
+        for k in range(5):
+            el.pos[0, 1, k] = torch.tensor([18.0, -12.0 + 4.0 * k])
+        el.pos[0, 1, 1] = torch.tensor([5.0, 0.0])  # ONLY Leader sees E1 at t=0!
+        el.vel.zero_()
+        _clear_and_resense(el)
+        el.pos[0, 1, 1] = torch.tensor([18.0, 0.0])  # leaves Leader FOV before step
+        _, _, _, inf_l = _step_zeros(el, theta_norm=0.0)
+        self.assertEqual(float(inf_l["leader_direct_enemy_count"][0, 0].item()), 0.0)
+        self.assertEqual(float(inf_l["leader_relayed_enemy_count"][0, 0].item()), 0.0)
+        self.assertEqual(float(inf_l["leader_cached_local_enemy_count"][0, 0].item()), 1.0)
+
     def test_custom_ttl_contract_roundtrip_mismatch_rejection_signatures_and_v4_protection(self):
         """P0-4 + P1-9 + P2-3: Full round-trip with custom (40, 7.0), strict conflict rejection with zero
         weight/RNG mutation, signature sensitivity, TTL telemetry, and frozen v4 protection.
@@ -611,7 +788,29 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
 
         trainer = TeamMAPPOTrainer(cfg_custom, device="cpu")
         self.assertEqual(int(trainer.leader_actor._max_cache_age.item()), 40)
-        self.assertEqual(float(trainer.leader_actor._min_adaptive_ttl.item()), 7.0)
+        self.assertEqual(_unpack_float64_bits(int(trainer.leader_actor._min_adaptive_ttl_bits.item())), 7.0)
+        # P2-6: Module.float() must NEVER corrupt exact int64 TTL bit buffer!
+        trainer.leader_actor.float()
+        self.assertEqual(trainer.leader_actor._min_adaptive_ttl_bits.dtype, torch.int64)
+        self.assertEqual(_unpack_float64_bits(int(trainer.leader_actor._min_adaptive_ttl_bits.item())), 7.0)
+
+        # P2-4: Pure-scripted opponent weight digest reflects scripted_leader_ttl!
+        sp_15 = JointTeamPolicy.scripted("balanced", policy_id="same_id", max_cache_age=40, scripted_leader_ttl=15.0)
+        sp_16 = JointTeamPolicy.scripted("balanced", policy_id="same_id", max_cache_age=40, scripted_leader_ttl=16.0)
+        self.assertNotEqual(_policy_weight_digest_short(sp_15), _policy_weight_digest_short(sp_16))
+
+        # P1-7: collect_on_policy_rollout returns training-side TTL percentiles, edge_frac, and relayed age stats
+        env_roll = BatchedTeamBattleEnv(num_followers=4, num_envs=2, config=cfg_custom, device="cpu", auto_reset=False)
+        _, rstats = collect_on_policy_rollout(
+            env_roll, trainer, sp_15, rollout_steps=6, leader_kind="learned",
+            scripted_leader=ScriptedLeaderPolicy("balanced", max_cache_age=40, scripted_leader_ttl=15.0),
+            seed=99, reset_env=True,
+        )
+        self.assertIsNotNone(rstats["leader_ttl_ally_stats"])
+        self.assertIsNotNone(rstats["leader_ttl_enemy_stats"])
+        for k_s in ("mean", "std", "p10", "p50", "p90", "edge_frac", "count"):
+            self.assertIn(k_s, rstats["leader_ttl_ally_stats"])
+            self.assertIn(k_s, rstats["leader_ttl_enemy_stats"])
 
         with TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
@@ -623,38 +822,85 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
                 str(ckpt_p), trainer.follower_actor,
                 leader_actor=trainer.leader_actor, leader_kind="learned",
                 score=1.5, eval_signature="sig_c",
+                scripted_leader_ttl=cfg_custom.scripted_leader_ttl,
             )
             save_canonical_team_checkpoint(
                 str(canon_p), trainer.follower_actor,
                 leader_actor=trainer.leader_actor, leader_kind="learned",
-                score=1.5, eval_signature="sig_c", base_protocol_signature=b_c1,
+                score=2.0, eval_signature="sig_c", base_protocol_signature=b_c1,
+                scripted_leader_ttl=cfg_custom.scripted_leader_ttl,
             )
             save_league_pool_entry(
                 pool_p, "gen0_custom", trainer.follower_actor,
                 leader_actor=trainer.leader_actor, leader_kind="learned",
                 score=1.5, eval_signature="sig_c", base_protocol_signature=b_c1,
+                scripted_leader_ttl=cfg_custom.scripted_leader_ttl,
             )
 
-            # Round-trip load across all paths
+            # P0-2: Valid differing-TTL v5 canonical model MUST NOT be overwritten by low-score default-TTL candidate!
+            tr_def = TeamMAPPOTrainer(cfg_default, device="cpu")
+            canon_sha_before = hashlib.sha256(canon_p.read_bytes()).hexdigest()
+            res_diff_ttl = save_canonical_team_checkpoint(
+                str(canon_p), tr_def.follower_actor,
+                leader_actor=tr_def.leader_actor, leader_kind="learned",
+                score=0.1, eval_signature="sig_def", base_protocol_signature=b_df,
+                allow_schema_upgrade=False,
+                scripted_leader_ttl=cfg_default.scripted_leader_ttl,
+            )
+            self.assertFalse(res_diff_ttl["updated"])
+            self.assertEqual(res_diff_ttl["reason"], "schema_version_mismatch")
+            self.assertEqual(hashlib.sha256(canon_p.read_bytes()).hexdigest(), canon_sha_before)
+
+            # P1-1: League pool MUST reject saving heterogeneous TTL entry into existing pool without modifying disk!
+            pool_files_before = sorted(p.name for p in pool_p.iterdir() if p.suffix == ".pt")
+            with self.assertRaises(CheckpointSchemaMismatchError):
+                save_league_pool_entry(
+                    pool_p, "gen1_default_bad", tr_def.follower_actor,
+                    leader_actor=tr_def.leader_actor, leader_kind="learned",
+                    score=1.8, eval_signature="sig_def", base_protocol_signature=b_df,
+                    scripted_leader_ttl=cfg_default.scripted_leader_ttl,
+                )
+            self.assertEqual(sorted(p.name for p in pool_p.iterdir() if p.suffix == ".pt"), pool_files_before)
+
+            # Round-trip load across all paths (preserving full 3-tuple 40, 7.0, 15.0!)
             pol_rt = JointTeamPolicy.from_checkpoint(
                 str(ckpt_p), device="cpu",
-                expected_max_cache_age=40, expected_min_adaptive_ttl=7.0,
+                expected_max_cache_age=40, expected_min_adaptive_ttl=7.0, expected_scripted_leader_ttl=15.0,
             )
             self.assertEqual(int(pol_rt.leader_actor._max_cache_age.item()), 40)
-            self.assertEqual(float(pol_rt.leader_actor._min_adaptive_ttl.item()), 7.0)
+            self.assertEqual(_unpack_float64_bits(int(pol_rt.leader_actor._min_adaptive_ttl_bits.item())), 7.0)
 
             pfsp = PFSPOpponentPool(32, 4, max_cache_age=40, min_adaptive_ttl=7.0, scripted_leader_ttl=15.0)
             loaded = load_league_pool_into_pfsp(pool_p, pfsp)
             self.assertEqual(len(loaded), 1)
             mat_p = pfsp.materialize([e for e in pfsp.entries if not e.is_anchor][0], device="cpu")
-            self.assertEqual(float(mat_p.leader_actor._min_adaptive_ttl.item()), 7.0)
+            self.assertEqual(_unpack_float64_bits(int(mat_p.leader_actor._min_adaptive_ttl_bits.item())), 7.0)
 
-            # evaluate_checkpoint_suite auto-infers (40, 7.0) when cfg=None AND accepts explicit cfg_custom
-            ev_auto = evaluate_checkpoint_suite(
-                str(ckpt_p), scales=(4,), games_per_anchor=2,
-                ablation_scale=4, ablation_games=2, device="cpu",
-                cfg=None, pool_dir=str(pool_p), pool_games=2,
-            )
+            # P0-1 + P1-3: evaluate_checkpoint_suite(cfg=None) reads ckpt ONCE and restores exact scripted_leader_ttl=15.0!
+            seen_cfgs = []
+            real_read = eval_mod._read_file_bytes_exact
+            read_calls = []
+
+            def _counting_read(p_s):
+                read_calls.append(p_s)
+                return real_read(p_s)
+
+            real_eval_m = eval_mod.evaluate_matchup
+
+            def _spy_eval_m(*args, **kwargs):
+                if kwargs.get("cfg") is not None:
+                    seen_cfgs.append(kwargs["cfg"])
+                return real_eval_m(*args, **kwargs)
+
+            with patch.object(eval_mod, "_read_file_bytes_exact", side_effect=_counting_read), \
+                 patch.object(eval_mod, "evaluate_matchup", side_effect=_spy_eval_m):
+                ev_auto = evaluate_checkpoint_suite(
+                    str(ckpt_p), scales=(4,), games_per_anchor=2,
+                    ablation_scale=4, ablation_games=2, device="cpu",
+                    cfg=None, pool_dir=str(pool_p), pool_games=2,
+                )
+            self.assertEqual(read_calls.count(str(ckpt_p)), 1)  # Single read for main ckpt!
+            self.assertTrue(all(c.scripted_leader_ttl == 15.0 for c in seen_cfgs))
             self.assertIsNotNone(ev_auto["scales"][0]["mean_leader_ttl_ally"])
             self.assertIsNotNone(ev_auto["scales"][0]["mean_leader_ttl_enemy"])
             self.assertGreaterEqual(ev_auto["scales"][0]["mean_leader_ttl_ally"], 7.0)
@@ -669,35 +915,73 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
             self.assertIsNone(ev_scr["mean_leader_ttl_ally"])
             self.assertIsNone(ev_scr["mean_leader_ttl_enemy"])
 
-            # Conflict rejection BEFORE loading any actor weights (zero actor mutation + zero CPU RNG mutation!)
+            # P0-1 + P1-2 + P2-6: Conflict rejection on min_ttl (6.0), scripted_leader_ttl (16.0), float max (40.99),
+            # tampered dict obs_version/obs_layout/dim, and run_training cold start — ALL with ZERO weight & RNG mutation!
+            cfg_conflict_scripted = BattleConfig(
+                hidden_dim=32, num_heads=4, max_steps=20,
+                max_cache_age=40, min_adaptive_ttl=7.0, scripted_leader_ttl=16.0,
+            )
             tr_bad = TeamMAPPOTrainer(cfg_conflict_min, device="cpu")
+            tr_bad_s = TeamMAPPOTrainer(cfg_conflict_scripted, device="cpu")
             f_before = {k: v.clone() for k, v in tr_bad.follower_actor.state_dict().items()}
             l_before = {k: v.clone() for k, v in tr_bad.leader_actor.state_dict().items()}
+            fs_before = {k: v.clone() for k, v in tr_bad_s.follower_actor.state_dict().items()}
+            ls_before = {k: v.clone() for k, v in tr_bad_s.leader_actor.state_dict().items()}
             rng_before = torch.get_rng_state()
 
             with self.assertRaises(CheckpointSchemaMismatchError):
                 load_team_checkpoint_for_training(str(ckpt_p), cfg_conflict_min, tr_bad.follower_actor, tr_bad.leader_actor)
             with self.assertRaises(CheckpointSchemaMismatchError):
+                load_team_checkpoint_for_training(str(ckpt_p), cfg_conflict_scripted, tr_bad_s.follower_actor, tr_bad_s.leader_actor)
+            with self.assertRaises(CheckpointSchemaMismatchError):
                 JointTeamPolicy.from_checkpoint(str(ckpt_p), device="cpu", expected_max_cache_age=40, expected_min_adaptive_ttl=6.0)
+            with self.assertRaises(CheckpointSchemaMismatchError):
+                JointTeamPolicy.from_checkpoint(str(ckpt_p), device="cpu", expected_max_cache_age=40, expected_min_adaptive_ttl=7.0, expected_scripted_leader_ttl=16.0)
+            with self.assertRaises(ValueError):
+                JointTeamPolicy.from_checkpoint(str(ckpt_p), device="cpu", expected_max_cache_age=40.99)
             with self.assertRaises(CheckpointSchemaMismatchError):
                 evaluate_checkpoint_suite(
                     str(ckpt_p), scales=(4,), games_per_anchor=2, ablation_scale=4, ablation_games=2,
                     device="cpu", cfg=cfg_conflict_min,
                 )
-            pfsp_bad = PFSPOpponentPool(32, 4, max_cache_age=40, min_adaptive_ttl=6.0)
-            with self.assertRaises(ValueError):
+            with self.assertRaises(CheckpointSchemaMismatchError):
+                evaluate_checkpoint_suite(
+                    str(ckpt_p), scales=(4,), games_per_anchor=2, ablation_scale=4, ablation_games=2,
+                    device="cpu", cfg=cfg_conflict_scripted,
+                )
+            with self.assertRaises(CheckpointSchemaMismatchError):
+                run_training(
+                    stage="3", scales=(4,), num_envs=2, rollout_steps=4, stage3_iters=1,
+                    device="cpu", out_dir=str(tmp_p / "bad_run"), cfg=cfg_conflict_scripted,
+                    init_checkpoint=str(ckpt_p), pool_dir="",
+                )
+            pfsp_bad = PFSPOpponentPool(32, 4, max_cache_age=40, min_adaptive_ttl=6.0, scripted_leader_ttl=15.0)
+            pfsp_bad_s = PFSPOpponentPool(32, 4, max_cache_age=40, min_adaptive_ttl=7.0, scripted_leader_ttl=16.0)
+            with self.assertRaises(CheckpointSchemaMismatchError):
                 load_league_pool_into_pfsp(pool_p, pfsp_bad)
-            # Zero weight mutation & zero CPU RNG mutation on rejection!
+            with self.assertRaises(CheckpointSchemaMismatchError):
+                load_league_pool_into_pfsp(pool_p, pfsp_bad_s)
+            # P1-2: from_checkpoint_dict rejects tampered obs_version / obs_layout / leader_entity_feat_dim!
+            raw_dict = torch.load(ckpt_p, map_location="cpu", weights_only=True)
+            for bad_k, bad_v in (("obs_version", 4), ("obs_layout", "wrong_layout"), ("leader_entity_feat_dim", 999)):
+                mut_d = dict(raw_dict)
+                mut_d[bad_k] = bad_v
+                with self.assertRaises(CheckpointSchemaMismatchError):
+                    JointTeamPolicy.from_checkpoint_dict(mut_d, device="cpu")
+
+            # Zero weight mutation & zero CPU RNG mutation on ALL rejections!
             for k in f_before:
                 self.assertTrue(torch.equal(f_before[k], tr_bad.follower_actor.state_dict()[k]))
+                self.assertTrue(torch.equal(fs_before[k], tr_bad_s.follower_actor.state_dict()[k]))
             for k in l_before:
                 self.assertTrue(torch.equal(l_before[k], tr_bad.leader_actor.state_dict()[k]))
+                self.assertTrue(torch.equal(ls_before[k], tr_bad_s.leader_actor.state_dict()[k]))
             self.assertTrue(torch.equal(rng_before, torch.get_rng_state()))
 
-            # Tamper ONLY _min_adaptive_ttl buffer in serialized file -> rejected everywhere!
+            # Tamper ONLY _min_adaptive_ttl_bits buffer in serialized file -> rejected everywhere!
             tampered_p = tmp_p / "tampered_min_ttl.pt"
             raw_c = torch.load(ckpt_p, map_location="cpu", weights_only=True)
-            raw_c["leader"]["_min_adaptive_ttl"] = torch.tensor(6.0, dtype=torch.float64)
+            raw_c["leader"]["_min_adaptive_ttl_bits"] = torch.tensor(_pack_float64_bits(6.0), dtype=torch.int64)
             torch.save(raw_c, tampered_p)
             with self.assertRaises(CheckpointSchemaMismatchError):
                 _read_team_checkpoint(str(tampered_p))

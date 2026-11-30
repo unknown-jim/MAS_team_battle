@@ -203,6 +203,7 @@ class BatchedTeamBattleEnv:
         self.bel_ally_hp = torch.zeros(E, 2, A, N, dtype=torch.float32, device=self.device)
         self.bel_ally_alive = torch.zeros(E, 2, A, N, dtype=torch.bool, device=self.device)
         self.bel_ally_tick = torch.full((E, 2, A, N), -1, dtype=torch.long, device=self.device)
+        self.bel_ally_from_uplink = torch.zeros(E, 2, A, N, dtype=torch.bool, device=self.device)
         self.direct_ally_seen = torch.zeros(E, 2, A, N, dtype=torch.bool, device=self.device)
 
         self.bel_enemy_pos = torch.zeros(E, 2, A, A, 2, dtype=torch.float32, device=self.device)
@@ -210,6 +211,7 @@ class BatchedTeamBattleEnv:
         self.bel_enemy_hp = torch.zeros(E, 2, A, A, dtype=torch.float32, device=self.device)
         self.bel_enemy_alive = torch.zeros(E, 2, A, A, dtype=torch.bool, device=self.device)
         self.bel_enemy_tick = torch.full((E, 2, A, A), -1, dtype=torch.long, device=self.device)
+        self.bel_enemy_from_uplink = torch.zeros(E, 2, A, A, dtype=torch.bool, device=self.device)
         self.direct_enemy_seen = torch.zeros(E, 2, A, A, dtype=torch.bool, device=self.device)
 
         # Per-follower last-actually-broadcast uplink belief state (never faked at reset)
@@ -618,6 +620,7 @@ class BatchedTeamBattleEnv:
         self.bel_ally_hp[ids] = 0.0
         self.bel_ally_alive[ids] = False
         self.bel_ally_tick[ids] = -1
+        self.bel_ally_from_uplink[ids] = False
         self.direct_ally_seen[ids] = False
 
         self.bel_enemy_pos[ids] = 0.0
@@ -625,6 +628,7 @@ class BatchedTeamBattleEnv:
         self.bel_enemy_hp[ids] = 0.0
         self.bel_enemy_alive[ids] = False
         self.bel_enemy_tick[ids] = -1
+        self.bel_enemy_from_uplink[ids] = False
         self.direct_enemy_seen[ids] = False
 
         self.bcast_ally_tick[ids] = -1
@@ -697,6 +701,9 @@ class BatchedTeamBattleEnv:
         self.bel_ally_tick[ids] = torch.where(
             seen_a, tick_s.view(k, 1, 1, 1).expand(k, 2, A, N), self.bel_ally_tick[ids]
         )
+        self.bel_ally_from_uplink[ids] = torch.where(
+            seen_a, torch.zeros_like(seen_a), self.bel_ally_from_uplink[ids]
+        )
 
         # 2) Direct enemy sightings (targets = opposite team 0..A-1; dead enemies inside FOV are confirmed dead!)
         opp_tgt_pos = pos_s.flip(dims=[1])          # (k, 2, A, 2)
@@ -722,6 +729,9 @@ class BatchedTeamBattleEnv:
         self.bel_enemy_tick[ids] = torch.where(
             seen_e, tick_s.view(k, 1, 1, 1).expand(k, 2, A, A), self.bel_enemy_tick[ids]
         )
+        self.bel_enemy_from_uplink[ids] = torch.where(
+            seen_e, torch.zeros_like(seen_e), self.bel_enemy_from_uplink[ids]
+        )
 
     @staticmethod
     def _merge_gossip_belief_table(
@@ -732,14 +742,15 @@ class BatchedTeamBattleEnv:
         snap_tick: torch.Tensor,     # (E, 2, A, M) int64
         rx_tx_mask: torch.Tensor,    # (E, 2, A, N) bool: rx in 0..A-1 hears follower f in 0..N-1
         alive_rx: torch.Tensor,      # (E, 2, A) bool
-        t_prev: torch.Tensor,        # (E,) int64
+        t_next: torch.Tensor,        # (E,) int64 receive tick (records expiring on arrival are excluded!)
         max_cache_age: int,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Memory-lean 1-hop/tick max-timestamp CRDT belief merge (never materializes 6-channel payload cubes)."""
         E, _, A, M, _ = snap_pos.shape
         N = rx_tx_mask.shape[-1]
         s_tick = snap_tick[:, :, 1:, :]  # (E, 2, N, M)
-        s_valid = (s_tick >= 0) & ((t_prev.view(E, 1, 1, 1) - s_tick) <= int(max_cache_age))
+        # Filter strictly by RECEIVE-tick age (t_next - s_tick <= max_cache_age) so expired-on-arrival records are never written/counted
+        s_valid = (s_tick >= 0) & ((t_next.view(E, 1, 1, 1) - s_tick) <= int(max_cache_age))
         neg_one = torch.full_like(s_tick, -1)
         s_tick_clean = torch.where(s_valid, s_tick, neg_one)
 
@@ -775,7 +786,7 @@ class BatchedTeamBattleEnv:
         snap_tick: torch.Tensor,         # (E, 2, A, M) int64
         prev_direct_seen: torch.Tensor,  # (E, 2, A, M) bool
         alive_next: torch.Tensor,        # (E, 2, A) bool
-        t_prev: torch.Tensor,            # (E,) int64
+        t_next: torch.Tensor,            # (E,) int64 receive tick
         max_cache_age: int,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Ideal-broadcast uplink ablation: alive Leader merges strictly previous-tick direct follower sightings."""
@@ -785,7 +796,7 @@ class BatchedTeamBattleEnv:
             alive_next[:, :, 1:].unsqueeze(-1)
             & prev_direct_seen[:, :, 1:, :]
             & (f_tick >= 0)
-            & ((t_prev.view(E, 1, 1, 1) - f_tick) <= int(max_cache_age))
+            & ((t_next.view(E, 1, 1, 1) - f_tick) <= int(max_cache_age))
         )
         cand_tick = torch.where(f_ok, f_tick, torch.full_like(f_tick, -1))
         best_tick, best_f = cand_tick.max(dim=2)  # (E, 2, M)
@@ -1538,26 +1549,30 @@ class BatchedTeamBattleEnv:
             # Uplink (ideal ablation): alive Leader directly merges alive followers' previous-tick direct FOV sightings
             la_p, la_v, la_h, la_al, la_tk, imp_la = self._merge_ideal_leader_uplink(
                 snap_ba_pos, snap_ba_vel, snap_ba_hp, snap_ba_alive, snap_ba_tick,
-                snap_direct_a, alive_next, t_prev, self.cfg.max_cache_age,
+                snap_direct_a, alive_next, t_next, self.cfg.max_cache_age,
             )
             le_p, le_v, le_h, le_al, le_tk, imp_le = self._merge_ideal_leader_uplink(
                 snap_be_pos, snap_be_vel, snap_be_hp, snap_be_alive, snap_be_tick,
-                snap_direct_e, alive_next, t_prev, self.cfg.max_cache_age,
+                snap_direct_e, alive_next, t_next, self.cfg.max_cache_age,
             )
             self.bel_ally_pos[:, :, 0] = la_p
             self.bel_ally_vel[:, :, 0] = la_v
             self.bel_ally_hp[:, :, 0] = la_h
             self.bel_ally_alive[:, :, 0] = la_al
             self.bel_ally_tick[:, :, 0] = la_tk
+            self.bel_ally_from_uplink[:, :, 0] = torch.where(imp_la, torch.ones_like(imp_la), self.bel_ally_from_uplink[:, :, 0])
             self.bel_enemy_pos[:, :, 0] = le_p
             self.bel_enemy_vel[:, :, 0] = le_v
             self.bel_enemy_hp[:, :, 0] = le_h
             self.bel_enemy_alive[:, :, 0] = le_al
             self.bel_enemy_tick[:, :, 0] = le_tk
+            self.bel_enemy_from_uplink[:, :, 0] = torch.where(imp_le, torch.ones_like(imp_le), self.bel_enemy_from_uplink[:, :, 0])
 
             comm_attempt_rate = torch.zeros(E, 2, device=self.device)
             comm_delivery_rate = torch.zeros(E, 2, device=self.device)
-            uplink_delivery_rate = (imp_la.any(dim=-1) | imp_le.any(dim=-1)).to(torch.float32)
+            leader_uplink_delivery_rate = (imp_la.any(dim=-1) | imp_le.any(dim=-1)).to(torch.float32)
+            team_uplink_delivery_rate = leader_uplink_delivery_rate / alive_all_count
+            uplink_delivery_rate = leader_uplink_delivery_rate
         else:
             snap_seq = self.known_cmd_seq.clone()
             snap_tick = self.known_cmd_issued_tick.clone()
@@ -1654,27 +1669,31 @@ class BatchedTeamBattleEnv:
             up_rx_tx = comm_adj[:, :, :, 1:] & triggered_f.unsqueeze(2)  # (E, 2, A, N)
             na_p, na_v, na_h, na_al, na_tk, imp_a = self._merge_gossip_belief_table(
                 snap_ba_pos, snap_ba_vel, snap_ba_hp, snap_ba_alive, snap_ba_tick,
-                up_rx_tx, alive_next, t_prev, self.cfg.max_cache_age,
+                up_rx_tx, alive_next, t_next, self.cfg.max_cache_age,
             )
             ne_p, ne_v, ne_h, ne_al, ne_tk, imp_e = self._merge_gossip_belief_table(
                 snap_be_pos, snap_be_vel, snap_be_hp, snap_be_alive, snap_be_tick,
-                up_rx_tx, alive_next, t_prev, self.cfg.max_cache_age,
+                up_rx_tx, alive_next, t_next, self.cfg.max_cache_age,
             )
             self.bel_ally_pos.copy_(na_p)
             self.bel_ally_vel.copy_(na_v)
             self.bel_ally_hp.copy_(na_h)
             self.bel_ally_alive.copy_(na_al)
             self.bel_ally_tick.copy_(na_tk)
+            self.bel_ally_from_uplink.copy_(torch.where(imp_a, torch.ones_like(imp_a), self.bel_ally_from_uplink))
             self.bel_enemy_pos.copy_(ne_p)
             self.bel_enemy_vel.copy_(ne_v)
             self.bel_enemy_hp.copy_(ne_h)
             self.bel_enemy_alive.copy_(ne_al)
             self.bel_enemy_tick.copy_(ne_tk)
+            self.bel_enemy_from_uplink.copy_(torch.where(imp_e, torch.ones_like(imp_e), self.bel_enemy_from_uplink))
 
             comm_attempt_rate = triggered_f.to(torch.float32).sum(dim=-1) / alive_f_count
             comm_delivery_rate = improved.to(torch.float32).sum(dim=-1) / alive_f_count
             rx_any_up = imp_a.any(dim=-1) | imp_e.any(dim=-1)  # (E, 2, A)
-            uplink_delivery_rate = rx_any_up.to(torch.float32).sum(dim=-1) / alive_all_count
+            leader_uplink_delivery_rate = rx_any_up[:, :, 0].to(torch.float32)
+            team_uplink_delivery_rate = rx_any_up.to(torch.float32).sum(dim=-1) / alive_all_count
+            uplink_delivery_rate = leader_uplink_delivery_rate
 
         self.prev_comm_adj.copy_(comm_adj)
 
@@ -1682,21 +1701,25 @@ class BatchedTeamBattleEnv:
         self._refresh_direct_beliefs()
 
         # Leader uplink visibility diagnostics at t_next (strictly before any auto_reset!)
+        # Separates direct sightings, genuine network-relayed slots (from_uplink), and local non-direct cache
         l_al_now = alive_next[:, :, 0].unsqueeze(-1)  # (E, 2, 1)
         la_age_now = (t_next.view(E, 1, 1) - self.bel_ally_tick[:, :, 0]).clamp(min=0)
         la_val_now = l_al_now & (self.bel_ally_tick[:, :, 0] >= 0) & self.bel_ally_alive[:, :, 0] & (la_age_now <= int(self.cfg.max_cache_age))
         la_dir_now = la_val_now & self.direct_ally_seen[:, :, 0]
-        la_rel_now = la_val_now & (~la_dir_now)
+        la_rel_now = la_val_now & (~la_dir_now) & self.bel_ally_from_uplink[:, :, 0]
+        la_cached_now = la_val_now & (~la_dir_now)
 
         le_age_now = (t_next.view(E, 1, 1) - self.bel_enemy_tick[:, :, 0]).clamp(min=0)
         le_val_now = l_al_now & (self.bel_enemy_tick[:, :, 0] >= 0) & self.bel_enemy_alive[:, :, 0] & (le_age_now <= int(self.cfg.max_cache_age))
         le_dir_now = le_val_now & self.direct_enemy_seen[:, :, 0]
-        le_rel_now = le_val_now & (~le_dir_now)
+        le_rel_now = le_val_now & (~le_dir_now) & self.bel_enemy_from_uplink[:, :, 0]
+        le_cached_now = le_val_now & (~le_dir_now)
 
-        leader_direct_enemy_count = le_dir_now.to(torch.float32).sum(dim=-1)    # (E, 2)
-        leader_relayed_enemy_count = le_rel_now.to(torch.float32).sum(dim=-1)   # (E, 2)
-        leader_direct_ally_count = la_dir_now.to(torch.float32).sum(dim=-1)     # (E, 2)
-        leader_relayed_ally_count = la_rel_now.to(torch.float32).sum(dim=-1)    # (E, 2)
+        leader_direct_enemy_count = le_dir_now.to(torch.float32).sum(dim=-1)        # (E, 2)
+        leader_relayed_enemy_count = le_rel_now.to(torch.float32).sum(dim=-1)       # (E, 2) strictly network-uplinked!
+        leader_cached_local_enemy_count = (le_cached_now & (~le_rel_now)).to(torch.float32).sum(dim=-1)
+        leader_direct_ally_count = la_dir_now.to(torch.float32).sum(dim=-1)         # (E, 2)
+        leader_relayed_ally_count = la_rel_now.to(torch.float32).sum(dim=-1)        # (E, 2) strictly network-uplinked!
         leader_relayed_slot_count = leader_relayed_enemy_count + leader_relayed_ally_count
         leader_relayed_age_sum = (
             (le_age_now.to(torch.float32) * le_rel_now.to(torch.float32)).sum(dim=-1)
@@ -1771,8 +1794,11 @@ class BatchedTeamBattleEnv:
             "comm_attempt_rate": comm_attempt_rate,
             "comm_delivery_rate": comm_delivery_rate,
             "uplink_delivery_rate": uplink_delivery_rate,
+            "leader_uplink_delivery_rate": leader_uplink_delivery_rate,
+            "team_uplink_delivery_rate": team_uplink_delivery_rate,
             "leader_direct_enemy_count": leader_direct_enemy_count,
             "leader_relayed_enemy_count": leader_relayed_enemy_count,
+            "leader_cached_local_enemy_count": leader_cached_local_enemy_count,
             "leader_direct_ally_count": leader_direct_ally_count,
             "leader_relayed_ally_count": leader_relayed_ally_count,
             "leader_relayed_slot_count": leader_relayed_slot_count,
@@ -1825,7 +1851,7 @@ class BatchedTeamBattleEnv:
             & (le_age <= int(self.cfg.max_cache_age))
         )
         le_dir = le_val & self.direct_enemy_seen[e, :, 0]
-        le_rel = le_val & (~le_dir)
+        le_rel = le_val & (~le_dir) & self.bel_enemy_from_uplink[e, :, 0]
         return {
             "step": step_e,
             "arena_half": float(self.cfg.arena_half),

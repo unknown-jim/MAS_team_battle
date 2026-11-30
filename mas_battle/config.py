@@ -292,8 +292,8 @@ class BattleConfig:
                 f"skill ranges (attack={self.attack_range}, heal={self.heal_range}) "
                 f"must not exceed follower vision_radius ({self.vision_radius})"
             )
-        if isinstance(self.max_cache_age, bool) or not isinstance(self.max_cache_age, int) or self.max_cache_age < 1:
-            raise ValueError(f"max_cache_age must be an int >= 1, got {self.max_cache_age!r}")
+        if isinstance(self.max_cache_age, bool) or not isinstance(self.max_cache_age, int) or self.max_cache_age < 1 or self.max_cache_age > 1_000_000:
+            raise ValueError(f"max_cache_age must be an int in [1, 1_000_000], got {self.max_cache_age!r}")
         if (
             isinstance(self.min_adaptive_ttl, bool)
             or not isinstance(self.min_adaptive_ttl, numbers.Real)

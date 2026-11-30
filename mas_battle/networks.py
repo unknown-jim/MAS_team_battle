@@ -14,6 +14,7 @@ All three networks are completely decoupled from follower count N:
 from __future__ import annotations
 
 import math
+import struct
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -78,6 +79,15 @@ def _masked_mean_max(feats: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     return torch.cat([mean_p, max_p], dim=-1)
 
 
+def _pack_float64_bits(val: float) -> int:
+    """Pack a finite Python float as an exact signed int64 IEEE-754 bit pattern (immune to Module.float()/half())."""
+    return int(struct.unpack("<q", struct.pack("<d", float(val)))[0])
+
+
+def _unpack_float64_bits(bits: int) -> float:
+    return float(struct.unpack("<d", struct.pack("<q", int(bits)))[0])
+
+
 def _weighted_masked_mean_max(
     feats: torch.Tensor,
     mask: torch.Tensor,
@@ -86,8 +96,8 @@ def _weighted_masked_mean_max(
     """Differentiable freshness-weighted mean + log-shifted max pooling over dim=-2.
 
     Preserves exact `_masked_mean_max` when all valid weights == 1.0, smoothly decays to zero
-    when all weights -> 0 (approaching empty set), and prevents low-weight signed/negative
-    features from dominating max pooling.
+    when all weights -> 0 (approaching empty set), prevents low-weight signed/negative features
+    from dominating max pooling, stays autograd-connected on M == 0, and avoids FP16 overflow.
 
     Args:
         feats:   (..., M, D) bounded (Tanh) entity embeddings
@@ -97,20 +107,24 @@ def _weighted_masked_mean_max(
         pooled:  (..., 2 * D)
     """
     if feats.shape[-2] == 0:
-        return torch.zeros(*feats.shape[:-2], feats.shape[-1] * 2, device=feats.device, dtype=feats.dtype)
+        z = feats.sum(dim=-2) + (weights.to(feats.dtype).sum(dim=-1, keepdim=True) * 0.0)
+        return torch.cat([z, z], dim=-1)
     w_eff = torch.where(mask, weights.to(feats.dtype).clamp(0.0, 1.0), torch.zeros_like(weights, dtype=feats.dtype))
     w_unsq = w_eff.unsqueeze(-1)
     w_sum = w_eff.sum(dim=-1, keepdim=True).clamp(min=1.0)
     mean_p = (feats * w_unsq).sum(dim=-2) / w_sum
 
     g = w_eff.max(dim=-1, keepdim=True).values  # (..., 1)
-    has_pos = g > 1e-8
-    active = mask & (w_eff > 1e-12)
-    g_safe = torch.where(has_pos, g.clamp(min=1e-12), torch.ones_like(g))
-    w_safe = torch.where(active, w_eff.clamp(min=1e-12), g_safe.expand_as(w_eff))
+    eps_floor = 1e-4 if feats.dtype == torch.float16 else 1e-12
+    pos_thresh = 1e-4 if feats.dtype == torch.float16 else 1e-8
+    has_pos = g > pos_thresh
+    active = mask & (w_eff > eps_floor)
+    g_safe = torch.where(has_pos, g.clamp(min=eps_floor), torch.ones_like(g))
+    w_safe = torch.where(active, w_eff.clamp(min=eps_floor), g_safe.expand_as(w_eff))
     log_ratio = torch.log(w_safe / g_safe).unsqueeze(-1)  # (..., M, 1), <= 0
     shifted = feats + log_ratio
-    neg_inf = torch.full_like(feats, -1e9)
+    neg_sentinel = float(torch.finfo(feats.dtype).min) * 0.5
+    neg_inf = torch.full_like(feats, neg_sentinel)
     max_raw = torch.where(active.unsqueeze(-1), shifted, neg_inf).max(dim=-2).values
     max_raw_safe = torch.where(has_pos, max_raw, torch.zeros_like(max_raw))
     max_p = g * max_raw_safe
@@ -386,8 +400,8 @@ class LeaderActor(nn.Module):
         super().__init__()
         if isinstance(hidden_dim, bool) or not isinstance(hidden_dim, int) or hidden_dim <= 0 or (hidden_dim % 2 != 0):
             raise ValueError(f"hidden_dim must be a positive even integer, got {hidden_dim!r}")
-        if isinstance(max_cache_age, bool) or not isinstance(max_cache_age, int) or max_cache_age < 1:
-            raise ValueError(f"max_cache_age must be an int >= 1, got {max_cache_age!r}")
+        if isinstance(max_cache_age, bool) or not isinstance(max_cache_age, int) or max_cache_age < 1 or max_cache_age > 1_000_000:
+            raise ValueError(f"max_cache_age must be an int in [1, 1_000_000], got {max_cache_age!r}")
         if (
             isinstance(min_adaptive_ttl, bool)
             or not isinstance(min_adaptive_ttl, (int, float))
@@ -405,7 +419,11 @@ class LeaderActor(nn.Module):
         self.register_buffer("_max_vp", torch.tensor(MAX_VANTAGE_POINTS, dtype=torch.int64))
         self.register_buffer("_leader_entity_dim", torch.tensor(LEADER_ENTITY_FEAT_DIM, dtype=torch.int64))
         self.register_buffer("_max_cache_age", torch.tensor(self.max_cache_age, dtype=torch.int64))
-        self.register_buffer("_min_adaptive_ttl", torch.tensor(self.min_adaptive_ttl, dtype=torch.float64))
+        # Exact IEEE-754 float64 bit pattern in int64 -> immune to .float() / .half() / .bfloat16() casts!
+        self.register_buffer(
+            "_min_adaptive_ttl_bits",
+            torch.tensor(_pack_float64_bits(self.min_adaptive_ttl), dtype=torch.int64),
+        )
         D = self.hidden_dim
 
         self.self_enc = nn.Sequential(nn.Linear(LEADER_SELF_DIM, D), nn.LayerNorm(D), nn.Tanh())
@@ -450,6 +468,16 @@ class LeaderActor(nn.Module):
         with torch.no_grad():
             self.wp_mean.bias.copy_(torch.tensor([0.2, 0.3, 0.2, -0.3]))
 
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        if not self._max_cache_age.is_meta and not self._min_adaptive_ttl_bits.is_meta:
+            self.max_cache_age = int(self._max_cache_age.item())
+            self.min_adaptive_ttl = _unpack_float64_bits(int(self._min_adaptive_ttl_bits.item()))
+
     def _encode(
         self,
         leader_self: torch.Tensor,            # (B, 15)
@@ -467,8 +495,8 @@ class LeaderActor(nn.Module):
         # Differentiable adaptive TTL per batch item (in ticks, bounded to [min_adaptive_ttl, max_cache_age])
         ttl_logits = self.ttl_head(torch.cat([h_self, h_v], dim=-1))  # (B, 2)
         ttl_frac = torch.sigmoid(ttl_logits)
-        max_ttl = self._max_cache_age.to(dtype=leader_self.dtype)
-        min_ttl = self._min_adaptive_ttl.to(dtype=leader_self.dtype)
+        max_ttl = float(self.max_cache_age)
+        min_ttl = float(self.min_adaptive_ttl)
         eff_ttl = min_ttl + ttl_frac * (max_ttl - min_ttl)  # (B, 2)
         eff_ttl_ally = eff_ttl[:, 0]
         eff_ttl_enemy = eff_ttl[:, 1]

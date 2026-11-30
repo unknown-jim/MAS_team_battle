@@ -49,6 +49,7 @@ from mas_battle.league import (
 )
 from mas_battle.mappo import (
     TeamMAPPOTrainer,
+    _read_team_checkpoint,
     compute_team_gae,
     inspect_canonical_checkpoint,
     load_team_checkpoint_for_training,
@@ -109,6 +110,9 @@ def collect_on_policy_rollout(
     cov_sum = 0.0
     heal_sum = 0.0
     dmg_sum = 0.0
+    ttl_ally_chunks: List[np.ndarray] = []
+    ttl_enemy_chunks: List[np.ndarray] = []
+    relayed_age_chunks: List[np.ndarray] = []
 
     trainer.follower_actor.eval()
     trainer.leader_actor.eval()
@@ -146,12 +150,25 @@ def collect_on_policy_rollout(
             l_pre_wp = l_out["pre_wp"]
             l_lp_move = l_out["logp_move"]
             l_lp_wp = l_out["logp_wp"]
+            l_al_now = obs["leader_alive"][:, learner_team]
+            if l_al_now.any():
+                ttl_ally_chunks.append(l_out["eff_ttl_ally"][l_al_now].detach().cpu().numpy())
+                ttl_enemy_chunks.append(l_out["eff_ttl_enemy"][l_al_now].detach().cpu().numpy())
         else:
             l_move, l_wp = scripted_leader.act(obs, learner_team)
             l_pre_move = torch.zeros(E, 2, device=device)
             l_pre_wp = torch.zeros(E, 4, device=device)
             l_lp_move = torch.zeros(E, device=device)
             l_lp_wp = torch.zeros(E, device=device)
+
+        # Collect decision-tick non-direct cached slot age distribution for alive Leader (P1-7 diagnostics)
+        l_al_mask = obs["leader_alive"][:, learner_team].unsqueeze(-1)
+        la_rel_m = l_al_mask & obs["leader_ally_mask"][:, learner_team] & (obs["leader_ally_feats"][:, learner_team, :, 11] <= 0.5)
+        le_rel_m = l_al_mask & obs["leader_enemy_mask"][:, learner_team] & (obs["leader_enemy_feats"][:, learner_team, :, 11] <= 0.5)
+        if la_rel_m.any():
+            relayed_age_chunks.append((obs["leader_ally_feats"][:, learner_team, :, 10][la_rel_m] * float(env.cfg.max_cache_age)).detach().cpu().numpy())
+        if le_rel_m.any():
+            relayed_age_chunks.append((obs["leader_enemy_feats"][:, learner_team, :, 10][le_rel_m] * float(env.cfg.max_cache_age)).detach().cpu().numpy())
 
         # Opponent action
         opp_out = opponent.act(obs, opp_team, deterministic=False)
@@ -234,6 +251,26 @@ def collect_on_policy_rollout(
         obs = next_obs
 
     batch = {k: torch.stack(v, dim=0) for k, v in buf.items()}
+
+    def _summarize_ttl(chunks: List[np.ndarray]) -> Optional[dict]:
+        if not chunks:
+            return None
+        arr = np.concatenate(chunks, axis=0)
+        lo = float(env.cfg.min_adaptive_ttl)
+        hi = float(env.cfg.max_cache_age)
+        band = 0.05 * (hi - lo)
+        edge_frac = float(np.mean((arr <= lo + band) | (arr >= hi - band)))
+        return {
+            "mean": float(np.mean(arr)),
+            "std": float(np.std(arr)),
+            "p10": float(np.percentile(arr, 10)),
+            "p50": float(np.percentile(arr, 50)),
+            "p90": float(np.percentile(arr, 90)),
+            "edge_frac": edge_frac,
+            "count": int(arr.size),
+        }
+
+    rel_age_arr = np.concatenate(relayed_age_chunks, axis=0) if relayed_age_chunks else None
     rollout_stats = {
         "episodes": float(ep_count),
         "wins": float(wins),
@@ -244,6 +281,11 @@ def collect_on_policy_rollout(
         "cmd_coverage": cov_sum / max(1, T),
         "healing_per_step": heal_sum / max(1, T),
         "damage_per_step": dmg_sum / max(1, T),
+        "leader_ttl_ally_stats": _summarize_ttl(ttl_ally_chunks),
+        "leader_ttl_enemy_stats": _summarize_ttl(ttl_enemy_chunks),
+        "relayed_age_p50": float(np.percentile(rel_age_arr, 50)) if rel_age_arr is not None else None,
+        "relayed_age_p90": float(np.percentile(rel_age_arr, 90)) if rel_age_arr is not None else None,
+        "relayed_slot_count": int(rel_age_arr.size) if rel_age_arr is not None else 0,
     }
     return batch, rollout_stats
 
@@ -723,9 +765,38 @@ def run_training(
     Actor-only warm start. Loads strictly validated Follower (and Leader if `leader_kind=='learned'`)
     weights into fresh optimizers & freshly initialized TeamSetValue critic.
     """
-    set_global_seed(seed)
     dev = torch.device(device)
     battle_cfg = cfg if cfg is not None else BattleConfig(ideal_broadcast=ideal_broadcast, hidden_dim=hidden_dim)
+
+    if stage == "all":
+        stages_to_run = (1, 2, 3, 4) if int(league_generations) > 0 else (1, 2, 3)
+    else:
+        stages_to_run = (int(stage),)
+    if 4 in stages_to_run and int(league_generations) <= 0:
+        league_generations = 1
+    stage_iter_map = {1: int(stage1_iters), 2: int(stage2_iters), 3: int(stage3_iters), 4: int(league_main_iters)}
+
+    # P2-6: Validate init_checkpoint contract BEFORE seeding or creating trainer so cold-start rejection has ZERO CPU RNG side-effects!
+    if init_checkpoint:
+        pre_ckpt = _read_team_checkpoint(
+            str(init_checkpoint),
+            map_location="cpu",
+            expected_max_cache_age=battle_cfg.max_cache_age,
+            expected_min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
+            expected_scripted_leader_ttl=battle_cfg.scripted_leader_ttl,
+        )
+        if pre_ckpt.get("hidden_dim") != int(battle_cfg.hidden_dim) or pre_ckpt.get("num_heads") != int(battle_cfg.num_heads):
+            raise ValueError(
+                f"Checkpoint architecture (hidden_dim={pre_ckpt.get('hidden_dim')}, num_heads={pre_ckpt.get('num_heads')}) "
+                f"does not match training config (hidden_dim={battle_cfg.hidden_dim}, num_heads={battle_cfg.num_heads})"
+            )
+        if pre_ckpt.get("leader_kind") == "learned" and any(s < 3 for s in stages_to_run):
+            raise ValueError(
+                "A learned-leader init_checkpoint can only warm-start --stage 3 or --stage 4 "
+                "(Stages 1/2 use a scripted leader and would invalidate the learned-leader handoff contract)."
+            )
+
+    set_global_seed(seed)
     trainer = TeamMAPPOTrainer(battle_cfg, device=dev)
     pool = PFSPOpponentPool(
         battle_cfg.hidden_dim,
@@ -736,14 +807,6 @@ def run_training(
         min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
         scripted_leader_ttl=battle_cfg.scripted_leader_ttl,
     )
-
-    if stage == "all":
-        stages_to_run = (1, 2, 3, 4) if int(league_generations) > 0 else (1, 2, 3)
-    else:
-        stages_to_run = (int(stage),)
-    if 4 in stages_to_run and int(league_generations) <= 0:
-        league_generations = 1
-    stage_iter_map = {1: int(stage1_iters), 2: int(stage2_iters), 3: int(stage3_iters), 4: int(league_main_iters)}
 
     # Resolve default persistent pool_dir: Stage 4 defaults to canonical models/league_pool (pass "" to disable)
     if pool_dir is None:
@@ -1304,6 +1367,9 @@ def run_training(
                     score=float(ev0["score"]),
                     eval_signature=str(ev0["eval_signature"]),
                     metrics=rec0,
+                    max_cache_age=battle_cfg.max_cache_age,
+                    min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
+                    scripted_leader_ttl=battle_cfg.scripted_leader_ttl,
                 )
 
         # Per-eval-window PPO diagnostic accumulators:
@@ -1452,6 +1518,11 @@ def run_training(
                     "leader_move_kl": float(np.mean(win_l_move_kls)) if win_l_move_kls else None,
                     "leader_wp_kl": float(np.mean(win_l_wp_kls)) if win_l_wp_kls else None,
                     "leader_early_stop_rate": float(np.mean(win_l_es)) if win_l_es else None,
+                    "rollout_ttl_ally_stats": rstats.get("leader_ttl_ally_stats"),
+                    "rollout_ttl_enemy_stats": rstats.get("leader_ttl_enemy_stats"),
+                    "rollout_relayed_age_p50": rstats.get("relayed_age_p50"),
+                    "rollout_relayed_age_p90": rstats.get("relayed_age_p90"),
+                    "rollout_relayed_slot_count": int(rstats.get("relayed_slot_count", 0)),
                     "elapsed_sec": float(time.time() - t0),
                 }
                 win_f_kls.clear()
@@ -1504,6 +1575,7 @@ def run_training(
                         metrics=rec,
                         max_cache_age=battle_cfg.max_cache_age,
                         min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
+                        scripted_leader_ttl=battle_cfg.scripted_leader_ttl,
                     )
 
     # Always preserve Stage 3's own peak checkpoint and H2H comparison (even if Stage 2 won overall canonical)
@@ -1526,6 +1598,9 @@ def run_training(
                 "best_iter": int(s3_best_info["iter"]),
                 "best_stage_iter": int(s3_best_info["stage_iter"]),
             },
+            max_cache_age=battle_cfg.max_cache_age,
+            min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
+            scripted_leader_ttl=battle_cfg.scripted_leader_ttl,
         )
         if s2_ref_policy is not None:
             s3_best_pol = JointTeamPolicy(
@@ -1592,6 +1667,9 @@ def run_training(
                 elo=learner_elo, anchor_win_rate=float(ev_gen0["anchor_win_rate"]),
                 score=float(ev_gen0["score"]), eval_signature=str(ev_gen0["eval_signature"]),
                 base_protocol_signature=base_sig,
+                max_cache_age=battle_cfg.max_cache_age,
+                min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
+                scripted_leader_ttl=battle_cfg.scripted_leader_ttl,
             )
             gen0_sha = str(g0_rec["sha256"])
         current_main_id = pool.add_snapshot(
@@ -1790,6 +1868,9 @@ def run_training(
                         score=float(exp_anchor_ev["score"]),
                         eval_signature=str(exp_anchor_ev["eval_signature"]),
                         base_protocol_signature=base_sig,
+                        max_cache_age=battle_cfg.max_cache_age,
+                        min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
+                        scripted_leader_ttl=battle_cfg.scripted_leader_ttl,
                     )
                     exp_sha = str(exp_rec["sha256"])
                 active_exp_id = pool.add_snapshot(
@@ -1898,6 +1979,11 @@ def run_training(
                         "mean_hp_margin": float(ev_m["mean_hp_margin"]),
                         "comm_attempt_rate": float(ev_m["mean_comm_attempt_rate"]),
                         "cmd_coverage": float(ev_m["mean_cmd_coverage"]),
+                        "rollout_ttl_ally_stats": m_rstats.get("leader_ttl_ally_stats"),
+                        "rollout_ttl_enemy_stats": m_rstats.get("leader_ttl_enemy_stats"),
+                        "rollout_relayed_age_p50": m_rstats.get("relayed_age_p50"),
+                        "rollout_relayed_age_p90": m_rstats.get("relayed_age_p90"),
+                        "rollout_relayed_slot_count": int(m_rstats.get("relayed_slot_count", 0)),
                         "elapsed_sec": float(time.time() - t0),
                     }
                     history.append(rec_m)
@@ -1971,6 +2057,9 @@ def run_training(
                         score=float(gen_best_ev["score"]),
                         eval_signature=str(gen_best_ev["eval_signature"]),
                         base_protocol_signature=base_sig,
+                        max_cache_age=battle_cfg.max_cache_age,
+                        min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
+                        scripted_leader_ttl=battle_cfg.scripted_leader_ttl,
                     )
                     m_sha = str(m_rec["sha256"])
                 current_main_id = pool.add_snapshot(
@@ -2022,6 +2111,9 @@ def run_training(
             score=float(s4_best_ev["score"]),
             eval_signature=str(s4_best_ev["eval_signature"]),
             metrics={"anchor_win_rate": float(s4_best_ev["anchor_win_rate"]), "league_score_rate": s4_best_ev.get("league_score_rate")},
+            max_cache_age=battle_cfg.max_cache_age,
+            min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
+            scripted_leader_ttl=battle_cfg.scripted_leader_ttl,
         )
         curation_res = None
         if effective_pool_dir:
@@ -2104,6 +2196,7 @@ def run_training(
                 allow_schema_upgrade=bool(allow_schema_upgrade),
                 max_cache_age=battle_cfg.max_cache_age,
                 min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
+                scripted_leader_ttl=battle_cfg.scripted_leader_ttl,
             )
         print(f"Canonical checkpoint result: {canon_res}", flush=True)
 

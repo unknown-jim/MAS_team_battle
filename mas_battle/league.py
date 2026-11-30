@@ -29,6 +29,7 @@ import torch
 
 from .config import OBS_LAYOUT, OBS_VERSION
 from .mappo import (
+    CheckpointSchemaMismatchError,
     _canonical_file_lock,
     _checkpoint_schema,
     _fsync_dir,
@@ -37,6 +38,7 @@ from .mappo import (
     _serialize_and_validate_checkpoint_payload,
     _to_builtin_primitive,
     _valid_arch_dims,
+    _valid_ttl_contract,
     _validate_actor_buffers,
     _validate_checkpoint_payload_bytes,
 )
@@ -228,8 +230,31 @@ def _verify_existing_pool_entries_locked(pool_path: Path) -> List[Tuple[dict, di
             raise ValueError(f"League entry {eid!r} leader_style mismatch between manifest and payload")
         if ckpt.get("hidden_dim") != rec.get("hidden_dim") or ckpt.get("num_heads") != rec.get("num_heads"):
             raise ValueError(f"League entry {eid!r} architecture dims mismatch between manifest and payload")
-        if ckpt.get("max_cache_age") != rec.get("max_cache_age") or float(ckpt.get("min_adaptive_ttl")) != float(rec.get("min_adaptive_ttl")):
+        rec_mca = rec.get("max_cache_age")
+        rec_min = rec.get("min_adaptive_ttl")
+        rec_sttl = rec.get("scripted_leader_ttl")
+        if rec_sttl is None or not _valid_ttl_contract(rec_mca, rec_min, rec_sttl):
+            raise ValueError(
+                f"League entry {eid!r} has invalid manifest TTL contract: ({rec_mca!r}, {rec_min!r}, {rec_sttl!r})"
+            )
+        if (
+            ckpt.get("max_cache_age") != rec_mca
+            or float(ckpt.get("min_adaptive_ttl")) != float(rec_min)
+            or float(ckpt.get("scripted_leader_ttl")) != float(rec_sttl)
+        ):
             raise ValueError(f"League entry {eid!r} TTL contract mismatch between manifest and payload")
+        if staged:
+            ref_rec = staged[0][0]
+            if (
+                int(rec_mca) != int(ref_rec["max_cache_age"])
+                or float(rec_min) != float(ref_rec["min_adaptive_ttl"])
+                or float(rec_sttl) != float(ref_rec["scripted_leader_ttl"])
+            ):
+                raise CheckpointSchemaMismatchError(
+                    f"Heterogeneous TTL contracts inside league pool at {pool_path}: "
+                    f"{eid!r} has ({rec_mca}, {rec_min}, {rec_sttl}) != "
+                    f"({ref_rec['max_cache_age']}, {ref_rec['min_adaptive_ttl']}, {ref_rec['scripted_leader_ttl']})"
+                )
         if ckpt.get("league_role") != rec.get("role"):
             raise ValueError(
                 f"League entry {eid!r} role mismatch: manifest={rec.get('role')!r} vs payload={ckpt.get('league_role')!r}"
@@ -316,6 +341,7 @@ def save_league_pool_entry(
     metrics: Optional[dict] = None,
     max_cache_age: Optional[int] = None,
     min_adaptive_ttl: Optional[float] = None,
+    scripted_leader_ttl: Optional[float] = None,
 ) -> dict:
     """Atomically archive an immutable content-addressed snapshot into `pool_dir`."""
     eid = _validate_entry_id(entry_id)
@@ -347,7 +373,9 @@ def save_league_pool_entry(
     ):
         raise ValueError(f"League entry league_score_rate must be finite or None, got {league_score_rate!r}")
 
-    eff_max_age, eff_min_ttl = _resolve_ttl_contract(leader_actor, leader_kind, max_cache_age, min_adaptive_ttl)
+    eff_max_age, eff_min_ttl, eff_scripted_ttl = _resolve_ttl_contract(
+        leader_actor, leader_kind, max_cache_age, min_adaptive_ttl, scripted_leader_ttl
+    )
     f_state_cpu = {k: v.detach().cpu().clone() for k, v in follower_actor.state_dict().items()}
     l_state_cpu = (
         {k: v.detach().cpu().clone() for k, v in leader_actor.state_dict().items()}
@@ -376,6 +404,7 @@ def save_league_pool_entry(
             leader_actor=leader_actor,
             max_cache_age=eff_max_age,
             min_adaptive_ttl=eff_min_ttl,
+            scripted_leader_ttl=eff_scripted_ttl,
         ),
         "leader_style": str(leader_style),
         "follower": f_state_cpu,
@@ -407,6 +436,7 @@ def save_league_pool_entry(
         "num_heads": int(follower_actor.num_heads),
         "max_cache_age": int(eff_max_age),
         "min_adaptive_ttl": float(eff_min_ttl),
+        "scripted_leader_ttl": float(eff_scripted_ttl),
         "elo": float(elo),
         "anchor_win_rate": float(anchor_win_rate),
         "league_score_rate": None if league_score_rate is None else float(league_score_rate),
@@ -421,6 +451,20 @@ def save_league_pool_entry(
         # Strictly verify existing manifest AND every existing referenced snapshot BEFORE any write or unlink!
         prev_pairs = _verify_existing_pool_entries_locked(pool_path)
         prev_entries = [rec for rec, _ in prev_pairs]
+
+        # P1-1: Refuse mixing heterogeneous TTL 3-tuples inside the same league pool BEFORE writing any file!
+        if prev_entries:
+            ref = prev_entries[0]
+            if (
+                int(eff_max_age) != int(ref["max_cache_age"])
+                or float(eff_min_ttl) != float(ref["min_adaptive_ttl"])
+                or float(eff_scripted_ttl) != float(ref["scripted_leader_ttl"])
+            ):
+                raise CheckpointSchemaMismatchError(
+                    f"Cannot save league entry {eid!r} with TTL contract "
+                    f"({eff_max_age}, {eff_min_ttl!r}, {eff_scripted_ttl!r}) into pool {pool_path} "
+                    f"whose existing entries use ({ref['max_cache_age']}, {ref['min_adaptive_ttl']!r}, {ref['scripted_leader_ttl']!r})"
+                )
 
         # 1) Write immutable content-addressed file FIRST; refuse symlinks and 12-hex collisions!
         ckpt_file = pool_path / filename
@@ -507,10 +551,15 @@ def load_league_pool_into_pfsp(
             )
         c_max_age = int(ckpt["max_cache_age"])
         c_min_ttl = float(ckpt["min_adaptive_ttl"])
-        if c_max_age != pfsp_pool.max_cache_age or c_min_ttl != pfsp_pool.min_adaptive_ttl:
-            raise ValueError(
-                f"League pool entry {rec['entry_id']!r} TTL contract ({c_max_age}, {c_min_ttl!r}) "
-                f"does not match PFSP pool ({pfsp_pool.max_cache_age}, {pfsp_pool.min_adaptive_ttl!r})"
+        c_scripted_ttl = float(ckpt["scripted_leader_ttl"])
+        if (
+            c_max_age != pfsp_pool.max_cache_age
+            or c_min_ttl != pfsp_pool.min_adaptive_ttl
+            or c_scripted_ttl != pfsp_pool.scripted_leader_ttl
+        ):
+            raise CheckpointSchemaMismatchError(
+                f"League pool entry {rec['entry_id']!r} TTL contract ({c_max_age}, {c_min_ttl!r}, {c_scripted_ttl!r}) "
+                f"does not match PFSP pool ({pfsp_pool.max_cache_age}, {pfsp_pool.min_adaptive_ttl!r}, {pfsp_pool.scripted_leader_ttl!r})"
             )
         l_kind = str(ckpt["leader_kind"])
         expected_schema = pfsp_pool._expected_snapshot_schema(l_kind)
