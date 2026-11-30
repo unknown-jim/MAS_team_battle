@@ -184,18 +184,21 @@ def _is_corruption_error(exc: BaseException) -> bool:
     return False
 
 
-@contextmanager
-def _default_dtype_fp32():
-    """Temporarily force PyTorch default dtype to float32 so validation probes never inherit FP16/BF16."""
-    prev = torch.get_default_dtype()
-    if prev == torch.float32:
-        yield
-        return
-    torch.set_default_dtype(torch.float32)
-    try:
-        yield
-    finally:
-        torch.set_default_dtype(prev)
+def _infer_state_dict_float_dtype(weights: object, *, min_fp32: bool = False) -> torch.dtype:
+    """Infer target floating dtype directly from a state_dict (100% thread-local; never mutates global default dtype)."""
+    if isinstance(weights, dict):
+        dtypes = {t.dtype for t in weights.values() if isinstance(t, torch.Tensor) and t.is_floating_point()}
+        if torch.float64 in dtypes:
+            return torch.float64
+        if min_fp32 or torch.float32 in dtypes:
+            return torch.float32
+        if torch.bfloat16 in dtypes:
+            return torch.bfloat16
+        if torch.float16 in dtypes:
+            return torch.float16
+        if dtypes:
+            return next(iter(dtypes))
+    return torch.float32
 
 
 def _state_dict_precheck(weights: object, template_module: nn.Module) -> bool:
@@ -226,9 +229,11 @@ def _probe_load_state_dict_finite(weights: dict, probe: nn.Module) -> bool:
     except _OOM_TYPES:
         raise
     except RuntimeError as exc:
-        if any(tok in str(exc).lower() for tok in ("memory", "alloc")):
-            raise
-        return False
+        # Only genuine PyTorch state_dict structural load errors indicate corrupt weights;
+        # ALL other RuntimeErrors (allocator OOM, backend/worker faults, CUDA errors) MUST propagate!
+        if "error(s) in loading state_dict" in str(exc).lower():
+            return False
+        raise
     except (ValueError, TypeError):
         return False
     return True
@@ -398,7 +403,7 @@ def _validate_actor_state_dicts_zero_rng(
         min_adaptive_ttl=float(min_adaptive_ttl),
         scripted_leader_ttl=float(eff_sttl),
     )
-    with _default_dtype_fp32(), torch.device("meta"):
+    with torch.device("meta"):
         tmp_f = FollowerHybridActor(hidden_dim=hidden_dim, num_heads=num_heads, init_weights=False)
         tmp_l = (
             LeaderActor(
@@ -411,8 +416,13 @@ def _validate_actor_state_dicts_zero_rng(
             if leader_kind == "learned"
             else None
         )
-    f_probe = tmp_f.to_empty(device="cpu")
-    l_probe = tmp_l.to_empty(device="cpu") if tmp_l is not None else None
+    # Thread-local FP32+ probe cast (never mutates process-global torch.set_default_dtype!)
+    f_probe = tmp_f.to_empty(device="cpu").to(dtype=_infer_state_dict_float_dtype(f_state, min_fp32=True))
+    l_probe = (
+        tmp_l.to_empty(device="cpu").to(dtype=_infer_state_dict_float_dtype(l_state, min_fp32=True))
+        if tmp_l is not None
+        else None
+    )
     # P1-2: Precheck BOTH state_dicts completely BEFORE calling load_state_dict on EITHER probe
     # (so e.g. a NaN leader weight causes ZERO follower load_state_dict calls!)
     if not _state_dict_precheck(f_state, f_probe):
@@ -1117,7 +1127,7 @@ def _materialize_ckpt_policy_zero_rng(
 
     with torch.device("meta"):
         tmp_f = FollowerHybridActor(hidden_dim=int(h), num_heads=int(nh), init_weights=False)
-    f_actor = tmp_f.to_empty(device="cpu")
+    f_actor = tmp_f.to_empty(device="cpu").to(dtype=_infer_state_dict_float_dtype(ckpt["follower"]))
     f_actor.load_state_dict(ckpt["follower"], strict=True)
     f_actor = f_actor.to(device)
     f_actor.eval()
@@ -1133,7 +1143,7 @@ def _materialize_ckpt_policy_zero_rng(
                 scripted_leader_ttl=ckpt_scripted_ttl,
                 init_weights=False,
             )
-        l_actor = tmp_l.to_empty(device="cpu")
+        l_actor = tmp_l.to_empty(device="cpu").to(dtype=_infer_state_dict_float_dtype(ckpt["leader"]))
         l_actor.load_state_dict(ckpt["leader"], strict=True)
         l_actor = l_actor.to(device)
         l_actor.eval()

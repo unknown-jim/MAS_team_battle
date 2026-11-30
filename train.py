@@ -847,33 +847,32 @@ def run_training(
 
     preloaded_pool_pairs: List[Tuple[dict, dict]] = []
     if effective_pool_dir:
-        try:
-            preloaded_pool_pairs = read_league_pool_entries(effective_pool_dir)
-        except CheckpointSchemaMismatchError:
-            # Bare CLI (`pool_dir is None`) when repo's default pool still holds a frozen older-obs_version
-            # archive (e.g. v4): isolate Stage 4 to out_root/league_pool without touching the frozen legacy pool!
-            # Explicit `--pool-dir` ALWAYS raises strictly.
-            isolated_legacy = False
-            if not pool_dir_explicit:
-                m_file = Path(effective_pool_dir) / "manifest.json"
-                if m_file.is_file() and not m_file.is_symlink():
-                    try:
-                        m_raw = json.loads(m_file.read_text(encoding="utf-8"))
+        # Bare CLI (`pool_dir is None`) read-only pre-check BEFORE touching any lock file in a
+        # potentially read-only repo directory: if default repo pool holds a frozen older obs_version
+        # archive (e.g. v4), isolate Stage 4 to out_root/league_pool without locking or modifying it!
+        # Explicit `--pool-dir` ALWAYS validates directly and raises strictly.
+        if not pool_dir_explicit:
+            m_file = Path(effective_pool_dir) / "manifest.json"
+            if m_file.is_file() and not m_file.is_symlink():
+                legacy_obs = None
+                try:
+                    m_raw = json.loads(m_file.read_text(encoding="utf-8"))
+                    if isinstance(m_raw, dict):
                         m_obs = m_raw.get("obs_version")
                         if isinstance(m_obs, int) and not isinstance(m_obs, bool) and m_obs < int(OBS_VERSION):
-                            legacy_dir = effective_pool_dir
-                            effective_pool_dir = str(out_root / "league_pool")
-                            preloaded_pool_pairs = read_league_pool_entries(effective_pool_dir)
-                            isolated_legacy = True
-                            print(
-                                f"[LeaguePool] Default repo pool {legacy_dir} holds frozen legacy obs_version={m_obs} "
-                                f"(< {OBS_VERSION}); isolating Stage 4 pool to {effective_pool_dir}",
-                                flush=True,
-                            )
-                    except (OSError, ValueError, TypeError):
-                        pass
-            if not isolated_legacy:
-                raise
+                            legacy_obs = m_obs
+                except (OSError, ValueError, TypeError):
+                    legacy_obs = None
+                if legacy_obs is not None:
+                    legacy_dir = effective_pool_dir
+                    effective_pool_dir = str(out_root / "league_pool")
+                    print(
+                        f"[LeaguePool] Default repo pool {legacy_dir} holds frozen legacy obs_version={legacy_obs} "
+                        f"(< {OBS_VERSION}); isolating Stage 4 pool to {effective_pool_dir}",
+                        flush=True,
+                    )
+        # Validate effective_pool_dir directly so any error in the isolated dir propagates unmodified!
+        preloaded_pool_pairs = read_league_pool_entries(effective_pool_dir)
         for rec_p, ckpt_p in preloaded_pool_pairs:
             if int(ckpt_p["hidden_dim"]) != int(battle_cfg.hidden_dim) or int(ckpt_p["num_heads"]) != int(battle_cfg.num_heads):
                 raise ValueError(
@@ -890,6 +889,8 @@ def run_training(
                     f"({ckpt_p['max_cache_age']}, {ckpt_p['min_adaptive_ttl']!r}, {ckpt_p['scripted_leader_ttl']!r}) "
                     f"does not match training config ({battle_cfg.max_cache_age}, {battle_cfg.min_adaptive_ttl!r}, {battle_cfg.scripted_leader_ttl!r})"
                 )
+        rec_p = None
+        ckpt_p = None
 
     set_global_seed(seed)
     trainer = TeamMAPPOTrainer(battle_cfg, device=dev)

@@ -7,6 +7,7 @@ custom TTL checkpoint/pool/eval contract, and frozen v4 protection.
 from __future__ import annotations
 
 import hashlib
+import math
 import numpy as np
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -427,10 +428,14 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
             ):
                 ten = getattr(env_c2, t_attr)
                 self.assertTrue(torch.equal(ten[:, 0], ten[:, 1]), f"[{tag}] C_2 discrete mismatch in {t_attr}")
-            for obs_k in ("leader_ally_mask", "leader_enemy_mask", "skill_mask", "skill_cand_ids"):
-                self.assertTrue(torch.equal(obs_cur[obs_k][:, 0], obs_cur[obs_k][:, 1]), f"[{tag}] C_2 obs discrete mismatch in {obs_k}")
-            for obs_f in ("leader_self", "leader_ally_feats", "leader_enemy_feats", "follower_self", "ally_ctx", "enemy_ctx", "skill_cand_feats"):
-                self.assertLess((obs_cur[obs_f][:, 0] - obs_cur[obs_f][:, 1]).abs().max().item(), 1e-5, f"[{tag}] C_2 float mismatch in {obs_f}")
+            # Assert EVERY observation key (including critic_* & vantage & alive masks!)
+            for obs_k, obs_v in obs_cur.items():
+                if not isinstance(obs_v, torch.Tensor) or obs_v.ndim < 2 or obs_v.shape[1] != 2:
+                    continue
+                if obs_v.is_floating_point():
+                    self.assertLess((obs_v[:, 0] - obs_v[:, 1]).abs().max().item(), 1e-5, f"[{tag}] C_2 float mismatch in {obs_k}")
+                else:
+                    self.assertTrue(torch.equal(obs_v[:, 0], obs_v[:, 1]), f"[{tag}] C_2 discrete mismatch in {obs_k}")
             if rew_cur is not None:
                 self.assertLess((rew_cur[:, 0] - rew_cur[:, 1]).abs().max().item(), 1e-5, f"[{tag}] C_2 reward mismatch")
 
@@ -934,6 +939,8 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256(canon_p.read_bytes()).hexdigest(), canon_sha_before)
 
             # Same check with FP16 candidate under BOTH default FP32 AND torch.set_default_dtype(torch.float16)!
+            # Also verify R4 P1: actual materialized actors under global FP16 preserve FP32 70000.0 (never inf)!
+            import mas_battle.mappo as mappo_mod
             f_fp16_cand = FollowerHybridActor(hidden_dim=32, num_heads=4).half()
             l_fp16_cand = LeaderActor(hidden_dim=32, max_cache_age=40, min_adaptive_ttl=7.0, scripted_leader_ttl=16.0).half()
             for def_dt in (torch.float32, torch.float16):
@@ -946,6 +953,17 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
                         score=0.1, eval_signature="sig_fp16", base_protocol_signature=b_df,
                         allow_schema_upgrade=False,
                     )
+                    # Materialize 70000.0 FP32 canonical across all 3 public loaders under def_dt
+                    p_a = JointTeamPolicy.from_checkpoint(str(canon_p), device="cpu")
+                    p_b = JointTeamPolicy.from_checkpoint_dict(raw_persisted_canon, device="cpu")
+                    p_c = mappo_mod._materialize_ckpt_policy_zero_rng(
+                        raw_persisted_canon, device=torch.device("cpu"),
+                        ideal_broadcast=False, arena_half=cfg_custom.arena_half, policy_id="fp16_env_test",
+                    )
+                    for pol_m in (p_a, p_b, p_c):
+                        p_val = dict(pol_m.follower_actor.named_parameters())[p0_name].detach().view(-1)[0].item()
+                        self.assertEqual(float(p_val), 70000.0)
+                        self.assertTrue(math.isfinite(p_val))
                 finally:
                     torch.set_default_dtype(prev_dt)
                 self.assertFalse(res_diff_fp16["updated"])
@@ -978,8 +996,8 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
             self.assertEqual(res_leg_h2h["reason"], "schema_version_mismatch")
             self.assertEqual(hashlib.sha256(legacy_r2_p.read_bytes()).hexdigest(), legacy_sha)
 
-            # R3 P0-C: Allocator RuntimeError during existing canonical validation MUST re-raise with ZERO overwrite!
-            import mas_battle.mappo as mappo_mod
+            # R3/R4 P0-C: Non-corruption RuntimeErrors (allocator OOM OR backend fault inside load_state_dict)
+            # MUST propagate with ZERO overwrite!
             real_val_sd = mappo_mod._validate_actor_state_dicts_zero_rng
             val_call_n = {"n": 0}
 
@@ -990,6 +1008,25 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
                 return real_val_sd(*args, **kwargs)
 
             with patch.object(mappo_mod, "_validate_actor_state_dicts_zero_rng", side_effect=_oom_on_existing):
+                with self.assertRaises(RuntimeError):
+                    save_canonical_team_checkpoint(
+                        str(canon_p), trainer.follower_actor,
+                        leader_actor=trainer.leader_actor, leader_kind="learned",
+                        score=0.1, eval_signature="sig_c", base_protocol_signature=b_c1,
+                        allow_schema_upgrade=False,
+                    )
+            self.assertEqual(hashlib.sha256(canon_p.read_bytes()).hexdigest(), canon_sha_before)
+
+            real_lsd_fault = torch.nn.Module.load_state_dict
+            lsd_n = {"n": 0}
+
+            def _backend_fault_on_existing_probe(self_m, *args, **kwargs):
+                lsd_n["n"] += 1
+                if lsd_n["n"] == 3:  # 1,2 = candidate follower+leader probes; 3 = existing follower probe
+                    raise RuntimeError("backend worker terminated")
+                return real_lsd_fault(self_m, *args, **kwargs)
+
+            with patch.object(torch.nn.Module, "load_state_dict", _backend_fault_on_existing_probe):
                 with self.assertRaises(RuntimeError):
                     save_canonical_team_checkpoint(
                         str(canon_p), trainer.follower_actor,
@@ -1115,6 +1152,16 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
                 run_training(
                     stage="all", scales=(4,), num_envs=2, rollout_steps=4, stage1_iters=1, stage2_iters=1, stage3_iters=1,
                     league_generations=1, device="cpu", out_dir=str(tmp_p / "bad_elo_run"),
+                    cfg=cfg_custom, pool_dir=str(bad_elo_pool),
+                )
+            # Also explicit anchor_win_rate=None in manifest rejected BEFORE seeding with ZERO RNG mutation!
+            m_bad["entries"][0]["elo"] = 1000.0
+            m_bad["entries"][0]["anchor_win_rate"] = None
+            (bad_elo_pool / "manifest.json").write_text(_json.dumps(m_bad), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                run_training(
+                    stage="all", scales=(4,), num_envs=2, rollout_steps=4, stage1_iters=1, stage2_iters=1, stage3_iters=1,
+                    league_generations=1, device="cpu", out_dir=str(tmp_p / "bad_awr_run"),
                     cfg=cfg_custom, pool_dir=str(bad_elo_pool),
                 )
             self.assertTrue(torch.equal(rng_nan_before, torch.get_rng_state()))

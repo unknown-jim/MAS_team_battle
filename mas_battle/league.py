@@ -292,7 +292,7 @@ def _verify_existing_pool_entries_locked(pool_path: Path) -> List[Tuple[dict, di
             or not math.isfinite(float(raw_elo))
         ):
             raise ValueError(f"League entry {eid!r} has invalid elo in manifest: {raw_elo!r}")
-        if "anchor_win_rate" in rec and rec["anchor_win_rate"] is not None:
+        if "anchor_win_rate" in rec:
             raw_awr = rec["anchor_win_rate"]
             if isinstance(raw_awr, bool) or not isinstance(raw_awr, (int, float)) or not math.isfinite(float(raw_awr)):
                 raise ValueError(f"League entry {eid!r} has invalid anchor_win_rate in manifest: {raw_awr!r}")
