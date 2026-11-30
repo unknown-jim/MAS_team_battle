@@ -149,7 +149,7 @@ def _validate_manifest_structure(manifest: object, pool_path: Path) -> List[dict
             f"Unsupported league manifest_version at {pool_path}: got {mv!r}, expected {MANIFEST_VERSION}"
         )
     if manifest.get("obs_version") != int(OBS_VERSION) or manifest.get("obs_layout") != str(OBS_LAYOUT):
-        raise ValueError(
+        raise CheckpointSchemaMismatchError(
             f"Incompatible league manifest schema at {pool_path}: "
             f"obs_version={manifest.get('obs_version')!r}, obs_layout={manifest.get('obs_layout')!r}"
         )
@@ -285,6 +285,21 @@ def _verify_existing_pool_entries_locked(pool_path: Path) -> List[Tuple[dict, di
             raise ValueError(
                 f"League entry {eid!r} canonical_score mismatch: manifest={rec_sc!r} vs payload={ckpt_sc!r}"
             )
+        raw_elo = rec.get("elo", 1000.0)
+        if (
+            isinstance(raw_elo, bool)
+            or not isinstance(raw_elo, (int, float))
+            or not math.isfinite(float(raw_elo))
+        ):
+            raise ValueError(f"League entry {eid!r} has invalid elo in manifest: {raw_elo!r}")
+        if "anchor_win_rate" in rec and rec["anchor_win_rate"] is not None:
+            raw_awr = rec["anchor_win_rate"]
+            if isinstance(raw_awr, bool) or not isinstance(raw_awr, (int, float)) or not math.isfinite(float(raw_awr)):
+                raise ValueError(f"League entry {eid!r} has invalid anchor_win_rate in manifest: {raw_awr!r}")
+        if "league_score_rate" in rec and rec["league_score_rate"] is not None:
+            raw_lsr = rec["league_score_rate"]
+            if isinstance(raw_lsr, bool) or not isinstance(raw_lsr, (int, float)) or not math.isfinite(float(raw_lsr)):
+                raise ValueError(f"League entry {eid!r} has invalid league_score_rate in manifest: {raw_lsr!r}")
         staged.append((dict(rec), ckpt))
     return staged
 
@@ -514,6 +529,10 @@ def read_league_pool_entries(pool_dir: str | Path) -> List[Tuple[dict, dict]]:
     If `pool_dir` or `manifest.json` does not exist (and is not a symlink), returns an empty list.
     """
     pool_path = Path(pool_dir)
+    if pool_path.is_symlink() and not pool_path.is_dir():
+        raise ValueError(f"League pool path is not a directory: {pool_path}")
+    if pool_path.exists() and not pool_path.is_dir():
+        raise ValueError(f"League pool path is not a directory: {pool_path}")
     m_path = pool_path / "manifest.json"
     if m_path.is_symlink():
         raise ValueError(f"Refusing symlinked league manifest at {m_path}")

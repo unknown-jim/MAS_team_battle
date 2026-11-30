@@ -14,9 +14,11 @@ All three networks are completely decoupled from follower count N:
 from __future__ import annotations
 
 import math
+import numbers
 import struct
 from typing import Dict, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -402,11 +404,11 @@ class LeaderActor(nn.Module):
         super().__init__()
         if isinstance(hidden_dim, bool) or not isinstance(hidden_dim, int) or hidden_dim <= 0 or (hidden_dim % 2 != 0):
             raise ValueError(f"hidden_dim must be a positive even integer, got {hidden_dim!r}")
-        if isinstance(max_cache_age, bool) or not isinstance(max_cache_age, int) or max_cache_age < 1 or max_cache_age > 1_000_000:
+        if isinstance(max_cache_age, (bool, np.bool_)) or not isinstance(max_cache_age, numbers.Integral) or int(max_cache_age) < 1 or int(max_cache_age) > 1_000_000:
             raise ValueError(f"max_cache_age must be an int in [1, 1_000_000], got {max_cache_age!r}")
         if (
-            isinstance(min_adaptive_ttl, bool)
-            or not isinstance(min_adaptive_ttl, (int, float))
+            isinstance(min_adaptive_ttl, (bool, np.bool_))
+            or not isinstance(min_adaptive_ttl, numbers.Real)
             or not math.isfinite(float(min_adaptive_ttl))
             or not (0.0 < float(min_adaptive_ttl) < float(max_cache_age))
         ):
@@ -420,8 +422,8 @@ class LeaderActor(nn.Module):
             else scripted_leader_ttl
         )
         if (
-            isinstance(eff_sttl, bool)
-            or not isinstance(eff_sttl, (int, float))
+            isinstance(eff_sttl, (bool, np.bool_))
+            or not isinstance(eff_sttl, numbers.Real)
             or not math.isfinite(float(eff_sttl))
             or not (0.0 < float(eff_sttl) <= float(max_cache_age))
         ):

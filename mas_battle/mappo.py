@@ -184,7 +184,22 @@ def _is_corruption_error(exc: BaseException) -> bool:
     return False
 
 
-def _module_weights_loadable(weights: object, template_module: nn.Module) -> bool:
+@contextmanager
+def _default_dtype_fp32():
+    """Temporarily force PyTorch default dtype to float32 so validation probes never inherit FP16/BF16."""
+    prev = torch.get_default_dtype()
+    if prev == torch.float32:
+        yield
+        return
+    torch.set_default_dtype(torch.float32)
+    try:
+        yield
+    finally:
+        torch.set_default_dtype(prev)
+
+
+def _state_dict_precheck(weights: object, template_module: nn.Module) -> bool:
+    """Pure-dict structural & finiteness precheck with ZERO load_state_dict() calls."""
     expected = template_module.state_dict()
     if not isinstance(weights, dict) or weights.keys() != expected.keys():
         return False
@@ -199,8 +214,11 @@ def _module_weights_loadable(weights: object, template_module: nn.Module) -> boo
             return False
         if (tensor.is_floating_point() or tensor.is_complex()) and not bool(torch.isfinite(tensor).all().item()):
             return False
+    return True
+
+
+def _probe_load_state_dict_finite(weights: dict, probe: nn.Module) -> bool:
     try:
-        probe = copy.deepcopy(template_module).to("cpu")
         probe.load_state_dict(weights, strict=True)
         for p_tensor in probe.state_dict().values():
             if (p_tensor.is_floating_point() or p_tensor.is_complex()) and not bool(torch.isfinite(p_tensor).all().item()):
@@ -214,6 +232,13 @@ def _module_weights_loadable(weights: object, template_module: nn.Module) -> boo
     except (ValueError, TypeError):
         return False
     return True
+
+
+def _module_weights_loadable(weights: object, template_module: nn.Module) -> bool:
+    if not _state_dict_precheck(weights, template_module):
+        return False
+    probe = copy.deepcopy(template_module).to("cpu")
+    return _probe_load_state_dict_finite(weights, probe)
 
 
 def _atomic_save_bytes(path_str: str, raw_bytes: bytes):
@@ -373,23 +398,31 @@ def _validate_actor_state_dicts_zero_rng(
         min_adaptive_ttl=float(min_adaptive_ttl),
         scripted_leader_ttl=float(eff_sttl),
     )
-    with torch.device("meta"):
+    with _default_dtype_fp32(), torch.device("meta"):
         tmp_f = FollowerHybridActor(hidden_dim=hidden_dim, num_heads=num_heads, init_weights=False)
-    f_probe = tmp_f.to_empty(device="cpu")
-    if not _module_weights_loadable(f_state, f_probe):
-        raise ValueError("Checkpoint follower weights failed strict validation (missing/shape/non-finite)")
-    if leader_kind == "learned":
-        with torch.device("meta"):
-            tmp_l = LeaderActor(
+        tmp_l = (
+            LeaderActor(
                 hidden_dim=hidden_dim,
                 max_cache_age=int(max_cache_age),
                 min_adaptive_ttl=float(min_adaptive_ttl),
                 scripted_leader_ttl=float(eff_sttl),
                 init_weights=False,
             )
-        l_probe = tmp_l.to_empty(device="cpu")
-        if not _module_weights_loadable(l_state, l_probe):
-            raise ValueError("Checkpoint leader weights failed strict validation (missing/shape/non-finite)")
+            if leader_kind == "learned"
+            else None
+        )
+    f_probe = tmp_f.to_empty(device="cpu")
+    l_probe = tmp_l.to_empty(device="cpu") if tmp_l is not None else None
+    # P1-2: Precheck BOTH state_dicts completely BEFORE calling load_state_dict on EITHER probe
+    # (so e.g. a NaN leader weight causes ZERO follower load_state_dict calls!)
+    if not _state_dict_precheck(f_state, f_probe):
+        raise ValueError("Checkpoint follower weights failed strict validation (missing/shape/non-finite)")
+    if l_probe is not None and not _state_dict_precheck(l_state, l_probe):
+        raise ValueError("Checkpoint leader weights failed strict validation (missing/shape/non-finite)")
+    if not _module_weights_loadable(f_state, f_probe):
+        raise ValueError("Checkpoint follower weights failed strict validation (missing/shape/non-finite)")
+    if l_probe is not None and not _module_weights_loadable(l_state, l_probe):
+        raise ValueError("Checkpoint leader weights failed strict validation (missing/shape/non-finite)")
 
 
 def _validate_checkpoint_payload_bytes(
@@ -514,6 +547,26 @@ def _validate_actor_buffers(
         v_max = leader_state.get("_max_cache_age")
         v_min_bits = leader_state.get("_min_adaptive_ttl_bits")
         v_sttl_bits = leader_state.get("_scripted_leader_ttl_bits")
+        if "_scripted_leader_ttl_bits" not in leader_state:
+            # Valid legacy v5 (pre-_scripted_leader_ttl_bits) checkpoints carried scripted_leader_ttl
+            # in header only; classify as schema mismatch rather than file corruption so existing
+            # canonical files are NEVER silently overwritten when allow_schema_upgrade=False!
+            if (
+                isinstance(v_max, torch.Tensor)
+                and not v_max.is_meta
+                and v_max.layout == torch.strided
+                and v_max.shape == ()
+                and v_max.dtype == torch.int64
+                and isinstance(v_min_bits, torch.Tensor)
+                and not v_min_bits.is_meta
+                and v_min_bits.layout == torch.strided
+                and v_min_bits.shape == ()
+                and v_min_bits.dtype == torch.int64
+                and _valid_ttl_contract(int(v_max.item()), _unpack_float64_bits(int(v_min_bits.item())))
+            ):
+                raise CheckpointSchemaMismatchError(
+                    "Legacy v5 leader state_dict is missing _scripted_leader_ttl_bits buffer"
+                )
         for b_name, b_val in (
             ("_max_cache_age", v_max),
             ("_min_adaptive_ttl_bits", v_min_bits),
@@ -822,6 +875,7 @@ def save_canonical_team_checkpoint(
                 ex_h = existing.get("hidden_dim")
                 ex_nh = existing.get("num_heads")
                 actors_ok = False
+                existing_schema_mismatch = False
                 if _valid_arch_dims(ex_h, ex_nh):
                     try:
                         _validate_actor_state_dicts_zero_rng(
@@ -837,7 +891,12 @@ def save_canonical_team_checkpoint(
                         actors_ok = True
                     except _OOM_TYPES:
                         raise
-                    except Exception:
+                    except CheckpointSchemaMismatchError:
+                        existing_schema_mismatch = True
+                        actors_ok = False
+                    except Exception as val_exc:
+                        if not _is_corruption_error(val_exc):
+                            raise
                         actors_ok = False
 
                 raw_prev = existing.get("canonical_score")
@@ -856,7 +915,17 @@ def save_canonical_team_checkpoint(
                         "max_cache_age", "min_adaptive_ttl", "scripted_leader_ttl",
                     )
                 )
-                if existing_valid and not same_protocol:
+                if existing_schema_mismatch:
+                    if not allow_schema_upgrade:
+                        return {
+                            "updated": False,
+                            "reason": "schema_version_mismatch",
+                            "path": path_str,
+                            "new_score": score_val,
+                            "previous_score": float(raw_prev) if valid_prev else None,
+                        }
+                    reason = "schema_upgraded"
+                elif existing_valid and not same_protocol:
                     # P0-2: Valid checkpoint with a differing TTL/protocol contract must NEVER be treated as corrupt!
                     if not allow_schema_upgrade:
                         return {

@@ -37,6 +37,7 @@ from mas_battle.config import (
     LEADER_ENTITY_FEAT_DIM,
     LEADER_SELF_DIM,
     MAX_VANTAGE_POINTS,
+    OBS_VERSION,
     VANTAGE_FEAT_DIM,
     canonical_best_model_path,
     canonical_league_pool_dir,
@@ -82,6 +83,31 @@ def set_global_seed(seed: int):
         torch.cuda.manual_seed_all(seed)
 
 
+def _summarize_ttl_samples(
+    chunks: List[np.ndarray],
+    min_adaptive_ttl: float,
+    max_cache_age: int,
+) -> Optional[dict]:
+    if not chunks:
+        return None
+    arr = np.concatenate(chunks, axis=0)
+    if arr.size == 0:
+        return None
+    lo = float(min_adaptive_ttl)
+    hi = float(max_cache_age)
+    band = 0.05 * (hi - lo)
+    edge_frac = float(np.mean((arr <= lo + band) | (arr >= hi - band)))
+    return {
+        "mean": float(np.mean(arr)),
+        "std": float(np.std(arr)),
+        "p10": float(np.percentile(arr, 10)),
+        "p50": float(np.percentile(arr, 50)),
+        "p90": float(np.percentile(arr, 90)),
+        "edge_frac": edge_frac,
+        "count": int(arr.size),
+    }
+
+
 @torch.no_grad()
 def collect_on_policy_rollout(
     env: BatchedTeamBattleEnv,
@@ -94,7 +120,8 @@ def collect_on_policy_rollout(
     learner_team: int = 0,
     seed: Optional[int] = None,
     reset_env: bool = False,
-) -> Tuple[Dict[str, torch.Tensor], Dict[str, float]]:
+    return_ttl_raw: bool = False,
+) -> Tuple[Dict[str, torch.Tensor], Dict[str, object]]:
     """Collect a strictly on-policy rollout for `learner_team` using `auto_reset=False`.
 
     When `reset_env=False` (default), continues from the environment's current ongoing
@@ -267,24 +294,8 @@ def collect_on_policy_rollout(
 
     batch = {k: torch.stack(v, dim=0) for k, v in buf.items()}
 
-    def _summarize_ttl(chunks: List[np.ndarray]) -> Optional[dict]:
-        if not chunks:
-            return None
-        arr = np.concatenate(chunks, axis=0)
-        lo = float(env.cfg.min_adaptive_ttl)
-        hi = float(env.cfg.max_cache_age)
-        band = 0.05 * (hi - lo)
-        edge_frac = float(np.mean((arr <= lo + band) | (arr >= hi - band)))
-        return {
-            "mean": float(np.mean(arr)),
-            "std": float(np.std(arr)),
-            "p10": float(np.percentile(arr, 10)),
-            "p50": float(np.percentile(arr, 50)),
-            "p90": float(np.percentile(arr, 90)),
-            "edge_frac": edge_frac,
-            "count": int(arr.size),
-        }
-
+    ttl_ally_arr = np.concatenate(ttl_ally_chunks, axis=0) if ttl_ally_chunks else None
+    ttl_enemy_arr = np.concatenate(ttl_enemy_chunks, axis=0) if ttl_enemy_chunks else None
     rel_age_arr = np.concatenate(relayed_age_chunks, axis=0) if relayed_age_chunks else None
     rollout_stats = {
         "episodes": float(ep_count),
@@ -296,12 +307,16 @@ def collect_on_policy_rollout(
         "cmd_coverage": cov_sum / max(1, T),
         "healing_per_step": heal_sum / max(1, T),
         "damage_per_step": dmg_sum / max(1, T),
-        "leader_ttl_ally_stats": _summarize_ttl(ttl_ally_chunks),
-        "leader_ttl_enemy_stats": _summarize_ttl(ttl_enemy_chunks),
+        "leader_ttl_ally_stats": _summarize_ttl_samples(ttl_ally_chunks, env.cfg.min_adaptive_ttl, env.cfg.max_cache_age),
+        "leader_ttl_enemy_stats": _summarize_ttl_samples(ttl_enemy_chunks, env.cfg.min_adaptive_ttl, env.cfg.max_cache_age),
         "relayed_age_p50": float(np.percentile(rel_age_arr, 50)) if rel_age_arr is not None else None,
         "relayed_age_p90": float(np.percentile(rel_age_arr, 90)) if rel_age_arr is not None else None,
         "relayed_slot_count": int(rel_age_arr.size) if rel_age_arr is not None else 0,
     }
+    if return_ttl_raw:
+        rollout_stats["_raw_ttl_ally"] = ttl_ally_arr
+        rollout_stats["_raw_ttl_enemy"] = ttl_enemy_arr
+        rollout_stats["_raw_relayed_ages"] = rel_age_arr
     return batch, rollout_stats
 
 
@@ -791,7 +806,10 @@ def run_training(
         league_generations = 1
     stage_iter_map = {1: int(stage1_iters), 2: int(stage2_iters), 3: int(stage3_iters), 4: int(league_main_iters)}
 
+    out_root = Path(out_dir) if out_dir else Path("results") / f"run_seed{seed}_{int(time.time())}"
+
     # Resolve default persistent pool_dir BEFORE seeding so both pool and init_checkpoint are frozen & validated first!
+    pool_dir_explicit = pool_dir is not None
     if pool_dir is None:
         effective_pool_dir: Optional[str] = canonical_league_pool_dir() if (4 in stages_to_run) else None
     elif str(pool_dir).strip() == "":
@@ -810,6 +828,7 @@ def run_training(
             expected_min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
             expected_scripted_leader_ttl=battle_cfg.scripted_leader_ttl,
         )
+        del raw_init_bytes
         if frozen_init_ckpt.get("hidden_dim") != int(battle_cfg.hidden_dim) or frozen_init_ckpt.get("num_heads") != int(battle_cfg.num_heads):
             raise ValueError(
                 f"Checkpoint architecture (hidden_dim={frozen_init_ckpt.get('hidden_dim')}, num_heads={frozen_init_ckpt.get('num_heads')}) "
@@ -828,7 +847,33 @@ def run_training(
 
     preloaded_pool_pairs: List[Tuple[dict, dict]] = []
     if effective_pool_dir:
-        preloaded_pool_pairs = read_league_pool_entries(effective_pool_dir)
+        try:
+            preloaded_pool_pairs = read_league_pool_entries(effective_pool_dir)
+        except CheckpointSchemaMismatchError:
+            # Bare CLI (`pool_dir is None`) when repo's default pool still holds a frozen older-obs_version
+            # archive (e.g. v4): isolate Stage 4 to out_root/league_pool without touching the frozen legacy pool!
+            # Explicit `--pool-dir` ALWAYS raises strictly.
+            isolated_legacy = False
+            if not pool_dir_explicit:
+                m_file = Path(effective_pool_dir) / "manifest.json"
+                if m_file.is_file() and not m_file.is_symlink():
+                    try:
+                        m_raw = json.loads(m_file.read_text(encoding="utf-8"))
+                        m_obs = m_raw.get("obs_version")
+                        if isinstance(m_obs, int) and not isinstance(m_obs, bool) and m_obs < int(OBS_VERSION):
+                            legacy_dir = effective_pool_dir
+                            effective_pool_dir = str(out_root / "league_pool")
+                            preloaded_pool_pairs = read_league_pool_entries(effective_pool_dir)
+                            isolated_legacy = True
+                            print(
+                                f"[LeaguePool] Default repo pool {legacy_dir} holds frozen legacy obs_version={m_obs} "
+                                f"(< {OBS_VERSION}); isolating Stage 4 pool to {effective_pool_dir}",
+                                flush=True,
+                            )
+                    except (OSError, ValueError, TypeError):
+                        pass
+            if not isolated_legacy:
+                raise
         for rec_p, ckpt_p in preloaded_pool_pairs:
             if int(ckpt_p["hidden_dim"]) != int(battle_cfg.hidden_dim) or int(ckpt_p["num_heads"]) != int(battle_cfg.num_heads):
                 raise ValueError(
@@ -866,6 +911,9 @@ def run_training(
             f"{[e['entry_id'] for e in loaded_pool_entries]}",
             flush=True,
         )
+    # Release preloaded pool tensors immediately now that PFSP owns its clean clones
+    preloaded_pool_pairs.clear()
+    del preloaded_pool_pairs
 
     # Strict actor-only warm start from the ALREADY-FROZEN & validated checkpoint dict (never re-reads disk!)
     init_info = None
@@ -879,6 +927,8 @@ def run_training(
             trainer.leader_actor,
             source_label=str(init_checkpoint),
         )
+        # Release frozen init checkpoint tensors immediately now that trainer owns its loaded weights
+        frozen_init_ckpt = None
         active_scripted_style = str(init_info["leader_style"])
         leader_already_initialized = (init_info["leader_kind"] == "learned")
         print(
@@ -903,7 +953,6 @@ def run_training(
         envs[int(n)] = e_obj
     scale_list = [int(n) for n in scales]
 
-    out_root = Path(out_dir) if out_dir else Path("results") / f"run_seed{seed}_{int(time.time())}"
     out_root.mkdir(parents=True, exist_ok=True)
     canon_file = canonical_path or canonical_best_model_path()
 
@@ -1789,8 +1838,9 @@ def run_training(
                 for n in scale_list
             }
 
-            exp_last_rstats: Optional[dict] = None
-            exp_relayed_slot_total = 0
+            exp_ttl_ally_chunks: List[np.ndarray] = []
+            exp_ttl_enemy_chunks: List[np.ndarray] = []
+            exp_relayed_age_chunks: List[np.ndarray] = []
             for e_i in range(1, int(exploiter_iters) + 1):
                 n_cur = scale_list[((e_i - 1) // 2) % len(scale_list)]
                 st_cur = exp_scale_stats[str(n_cur)]
@@ -1825,9 +1875,14 @@ def run_training(
                     envs[n_cur], exp_trainer, opp_pol,
                     rollout_steps=rollout_steps, leader_kind="learned",
                     scripted_leader=scripted_leader, seed=seed * 9000 + gen_num * 500 + e_i, reset_env=e_reset,
+                    return_ttl_raw=True,
                 )
-                exp_last_rstats = e_rstats
-                exp_relayed_slot_total += int(e_rstats.get("relayed_slot_count", 0))
+                if e_rstats.get("_raw_ttl_ally") is not None:
+                    exp_ttl_ally_chunks.append(e_rstats["_raw_ttl_ally"])
+                if e_rstats.get("_raw_ttl_enemy") is not None:
+                    exp_ttl_enemy_chunks.append(e_rstats["_raw_ttl_enemy"])
+                if e_rstats.get("_raw_relayed_ages") is not None:
+                    exp_relayed_age_chunks.append(e_rstats["_raw_relayed_ages"])
                 step_count_delta = int(rollout_steps * num_envs)
                 ep_delta = int(e_rstats["episodes"])
                 st_cur["episodes"] += ep_delta
@@ -2116,6 +2171,9 @@ def run_training(
                 keep_ids=keep_mem_ids,
             )
 
+            exp_ttl_ally_gen = _summarize_ttl_samples(exp_ttl_ally_chunks, battle_cfg.min_adaptive_ttl, battle_cfg.max_cache_age)
+            exp_ttl_enemy_gen = _summarize_ttl_samples(exp_ttl_enemy_chunks, battle_cfg.min_adaptive_ttl, battle_cfg.max_cache_age)
+            exp_relayed_all = np.concatenate(exp_relayed_age_chunks, axis=0) if exp_relayed_age_chunks else None
             gen_reports.append({
                 "generation": int(gen_num),
                 "exploiter_admitted": bool(exp_admitted),
@@ -2129,11 +2187,11 @@ def run_training(
                     "truncated_tail_steps": exp_trunc_tail_steps,
                     "by_scale": exp_scale_stats,
                 },
-                "exploiter_ttl_ally_stats": exp_last_rstats.get("leader_ttl_ally_stats") if exp_last_rstats else None,
-                "exploiter_ttl_enemy_stats": exp_last_rstats.get("leader_ttl_enemy_stats") if exp_last_rstats else None,
-                "exploiter_relayed_age_p50": exp_last_rstats.get("relayed_age_p50") if exp_last_rstats else None,
-                "exploiter_relayed_age_p90": exp_last_rstats.get("relayed_age_p90") if exp_last_rstats else None,
-                "exploiter_relayed_slot_count": int(exp_relayed_slot_total),
+                "exploiter_ttl_ally_stats": exp_ttl_ally_gen,
+                "exploiter_ttl_enemy_stats": exp_ttl_enemy_gen,
+                "exploiter_relayed_age_p50": float(np.percentile(exp_relayed_all, 50)) if exp_relayed_all is not None else None,
+                "exploiter_relayed_age_p90": float(np.percentile(exp_relayed_all, 90)) if exp_relayed_all is not None else None,
+                "exploiter_relayed_slot_count": int(exp_relayed_all.size) if exp_relayed_all is not None else 0,
                 "main_improved": bool(gen_improved),
                 "main_best_iter": int(gen_best_iter),
                 "main_baseline_score": float(ev_gen_base["score"]),

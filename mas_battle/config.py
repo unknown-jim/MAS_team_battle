@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 from typing import Tuple
 
+import numpy as np
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -250,9 +251,30 @@ class BattleConfig:
     actor_microbatch_rows: int = 4096
 
     def __post_init__(self):
+        # Strictly validate & canonicalize all declared scalar fields by default type:
+        # - int fields reject booleans and non-integers (e.g. max_steps=3.5), canonicalizing np.integer -> int
+        # - float fields reject booleans and non-finite values, canonicalizing int/np.floating -> Python float
+        # - bool fields reject non-booleans, canonicalizing np.bool_ -> Python bool
         for f in fields(self):
             val = getattr(self, f.name)
-            if not isinstance(val, bool) and isinstance(val, numbers.Real):
+            default_val = f.default
+            if isinstance(default_val, bool):
+                if not isinstance(val, (bool, np.bool_)):
+                    raise ValueError(f"BattleConfig.{f.name} must be a bool, got {val!r}")
+                object.__setattr__(self, f.name, bool(val))
+            elif isinstance(default_val, int):
+                if isinstance(val, (bool, np.bool_)) or not isinstance(val, numbers.Integral):
+                    raise ValueError(f"BattleConfig.{f.name} must be an integer, got {val!r}")
+                object.__setattr__(self, f.name, int(val))
+            elif isinstance(default_val, float):
+                if (
+                    isinstance(val, (bool, np.bool_))
+                    or not isinstance(val, numbers.Real)
+                    or not math.isfinite(float(val))
+                ):
+                    raise ValueError(f"BattleConfig.{f.name} must be a finite real number, got {val!r}")
+                object.__setattr__(self, f.name, float(val))
+            elif not isinstance(val, (bool, np.bool_)) and isinstance(val, numbers.Real):
                 if not math.isfinite(float(val)):
                     raise ValueError(f"BattleConfig.{f.name} must be finite, got {val!r}")
         if isinstance(self.hidden_dim, bool) or not isinstance(self.hidden_dim, int) or self.hidden_dim <= 0 or (self.hidden_dim % 2 != 0):
@@ -325,16 +347,28 @@ class BattleConfig:
             val = getattr(self, f.name)
             default_val = f.default
             if isinstance(default_val, bool):
+                if not isinstance(val, (bool, np.bool_)):
+                    raise ValueError(f"BattleConfig.{f.name} must be a bool for signature, got {val!r}")
                 out[f.name] = bool(val)
             elif isinstance(default_val, int):
+                if isinstance(val, (bool, np.bool_)) or not isinstance(val, numbers.Integral):
+                    raise ValueError(f"BattleConfig.{f.name} must be an integer for signature, got {val!r}")
                 out[f.name] = int(val)
             elif isinstance(default_val, float):
+                if (
+                    isinstance(val, (bool, np.bool_))
+                    or not isinstance(val, numbers.Real)
+                    or not math.isfinite(float(val))
+                ):
+                    raise ValueError(f"BattleConfig.{f.name} must be a finite real for signature, got {val!r}")
                 out[f.name] = repr(float(val))
-            elif isinstance(val, bool):
+            elif isinstance(val, (bool, np.bool_)):
                 out[f.name] = bool(val)
             elif isinstance(val, numbers.Integral):
                 out[f.name] = int(val)
             elif isinstance(val, numbers.Real):
+                if not math.isfinite(float(val)):
+                    raise ValueError(f"BattleConfig.{f.name} must be finite for signature, got {val!r}")
                 out[f.name] = repr(float(val))
             else:
                 out[f.name] = val
