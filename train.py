@@ -44,6 +44,7 @@ from mas_battle.config import (
 )
 from mas_battle.env import BatchedTeamBattleEnv
 from mas_battle.league import (
+    MANIFEST_VERSION,
     curate_league_pool,
     load_league_pool_into_pfsp,
     read_league_pool_entries,
@@ -858,8 +859,16 @@ def run_training(
                 try:
                     m_raw = json.loads(m_file.read_text(encoding="utf-8"))
                     if isinstance(m_raw, dict):
+                        m_mv = m_raw.get("manifest_version")
                         m_obs = m_raw.get("obs_version")
-                        if isinstance(m_obs, int) and not isinstance(m_obs, bool) and m_obs < int(OBS_VERSION):
+                        if (
+                            isinstance(m_mv, int)
+                            and not isinstance(m_mv, bool)
+                            and m_mv == int(MANIFEST_VERSION)
+                            and isinstance(m_obs, int)
+                            and not isinstance(m_obs, bool)
+                            and m_obs < int(OBS_VERSION)
+                        ):
                             legacy_obs = m_obs
                 except (OSError, ValueError, TypeError):
                     legacy_obs = None

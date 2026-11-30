@@ -26,7 +26,6 @@ from .config import (
 from .env import BatchedTeamBattleEnv
 from .mappo import (
     CheckpointSchemaMismatchError,
-    _infer_state_dict_float_dtype,
     _is_finite_real,
     _is_strict_int,
     _module_weights_loadable,
@@ -214,7 +213,7 @@ class JointTeamPolicy:
 
         with torch.device("meta"):
             tmp_f = FollowerHybridActor(hidden_dim=int(h), num_heads=int(nh), init_weights=False)
-        f_actor = tmp_f.to_empty(device="cpu").to(dtype=_infer_state_dict_float_dtype(ckpt["follower"]))
+        f_actor = tmp_f.to_empty(device="cpu").to(dtype=torch.float32)
         f_actor.load_state_dict(ckpt["follower"], strict=True)
         f_actor = f_actor.to(dev)
         f_actor.eval()
@@ -230,7 +229,7 @@ class JointTeamPolicy:
                     scripted_leader_ttl=ckpt_scripted_ttl,
                     init_weights=False,
                 )
-            l_actor = tmp_l.to_empty(device="cpu").to(dtype=_infer_state_dict_float_dtype(ckpt["leader"]))
+            l_actor = tmp_l.to_empty(device="cpu").to(dtype=torch.float32)
             l_actor.load_state_dict(ckpt["leader"], strict=True)
             l_actor = l_actor.to(dev)
             l_actor.eval()
@@ -674,7 +673,7 @@ class PFSPOpponentPool:
         with torch.device("meta"):
             tmp_f = FollowerHybridActor(hidden_dim=self.hidden_dim, num_heads=self.num_heads, init_weights=False)
         assert entry.follower_state is not None
-        f_actor = tmp_f.to_empty(device="cpu").to(dtype=_infer_state_dict_float_dtype(entry.follower_state))
+        f_actor = tmp_f.to_empty(device="cpu").to(dtype=torch.float32)
         f_actor.load_state_dict(entry.follower_state, strict=True)
         f_actor = f_actor.to(dev)
         f_actor.eval()
@@ -691,7 +690,7 @@ class PFSPOpponentPool:
                     init_weights=False,
                 )
             assert entry.leader_state is not None
-            l_actor = tmp_l.to_empty(device="cpu").to(dtype=_infer_state_dict_float_dtype(entry.leader_state))
+            l_actor = tmp_l.to_empty(device="cpu").to(dtype=torch.float32)
             l_actor.load_state_dict(entry.leader_state, strict=True)
             l_actor = l_actor.to(dev)
             l_actor.eval()

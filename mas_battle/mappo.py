@@ -177,28 +177,10 @@ def _is_corruption_error(exc: BaseException) -> bool:
             "unexpected eof",
             "zip archive",
             "magic number",
-            "corrupt",
             "inline_container",
         )
         return any(m in msg for m in markers)
     return False
-
-
-def _infer_state_dict_float_dtype(weights: object, *, min_fp32: bool = False) -> torch.dtype:
-    """Infer target floating dtype directly from a state_dict (100% thread-local; never mutates global default dtype)."""
-    if isinstance(weights, dict):
-        dtypes = {t.dtype for t in weights.values() if isinstance(t, torch.Tensor) and t.is_floating_point()}
-        if torch.float64 in dtypes:
-            return torch.float64
-        if min_fp32 or torch.float32 in dtypes:
-            return torch.float32
-        if torch.bfloat16 in dtypes:
-            return torch.bfloat16
-        if torch.float16 in dtypes:
-            return torch.float16
-        if dtypes:
-            return next(iter(dtypes))
-    return torch.float32
 
 
 def _state_dict_precheck(weights: object, template_module: nn.Module) -> bool:
@@ -423,13 +405,9 @@ def _validate_actor_state_dicts_zero_rng(
             if leader_kind == "learned"
             else None
         )
-    # Thread-local FP32+ probe cast (never mutates process-global torch.set_default_dtype!)
-    f_probe = tmp_f.to_empty(device="cpu").to(dtype=_infer_state_dict_float_dtype(f_state, min_fp32=True))
-    l_probe = (
-        tmp_l.to_empty(device="cpu").to(dtype=_infer_state_dict_float_dtype(l_state, min_fp32=True))
-        if tmp_l is not None
-        else None
-    )
+    # Thread-local FP32 probe cast (never mutates process-global torch.set_default_dtype!)
+    f_probe = tmp_f.to_empty(device="cpu").to(dtype=torch.float32)
+    l_probe = tmp_l.to_empty(device="cpu").to(dtype=torch.float32) if tmp_l is not None else None
     # P1-2: Precheck BOTH state_dicts completely BEFORE calling load_state_dict on EITHER probe
     # (so e.g. a NaN leader weight causes ZERO follower load_state_dict calls!)
     if not _state_dict_precheck(f_state, f_probe):
@@ -484,7 +462,7 @@ def _weights_digest_sha256(follower_state: dict, leader_state: Optional[dict], l
         for k in sorted(st_dict.keys()):
             t = st_dict[k].detach().cpu().contiguous()
             h.update(f"{prefix}:{k}:{t.dtype}:{tuple(t.shape)}\n".encode("utf-8"))
-            h.update(t.numpy().tobytes())
+            h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
     return h.hexdigest()
 
 
@@ -911,9 +889,9 @@ def save_canonical_team_checkpoint(
                     except CheckpointSchemaMismatchError:
                         existing_schema_mismatch = True
                         actors_ok = False
-                    except Exception as val_exc:
-                        if not _is_corruption_error(val_exc):
-                            raise
+                    except (ValueError, TypeError, KeyError):
+                        # Only genuine schema/weight validation errors (missing/shape/non-finite) mark actors corrupt;
+                        # RuntimeErrors (allocator OOM, backend/device copy faults) MUST ALWAYS propagate!
                         actors_ok = False
 
                 raw_prev = existing.get("canonical_score")
@@ -1134,7 +1112,7 @@ def _materialize_ckpt_policy_zero_rng(
 
     with torch.device("meta"):
         tmp_f = FollowerHybridActor(hidden_dim=int(h), num_heads=int(nh), init_weights=False)
-    f_actor = tmp_f.to_empty(device="cpu").to(dtype=_infer_state_dict_float_dtype(ckpt["follower"]))
+    f_actor = tmp_f.to_empty(device="cpu").to(dtype=torch.float32)
     f_actor.load_state_dict(ckpt["follower"], strict=True)
     f_actor = f_actor.to(device)
     f_actor.eval()
@@ -1150,7 +1128,7 @@ def _materialize_ckpt_policy_zero_rng(
                 scripted_leader_ttl=ckpt_scripted_ttl,
                 init_weights=False,
             )
-        l_actor = tmp_l.to_empty(device="cpu").to(dtype=_infer_state_dict_float_dtype(ckpt["leader"]))
+        l_actor = tmp_l.to_empty(device="cpu").to(dtype=torch.float32)
         l_actor.load_state_dict(ckpt["leader"], strict=True)
         l_actor = l_actor.to(device)
         l_actor.eval()
@@ -1369,29 +1347,12 @@ def promote_canonical_via_h2h(
 
             raw_bytes = _read_file_bytes_exact(path_str)
             incumbent_sha = hashlib.sha256(raw_bytes).hexdigest()
+            inc_ckpt = None
             try:
-                inc_ckpt = _validate_checkpoint_payload_bytes(
-                    raw_bytes,
-                    expected_max_cache_age=eff_max_age,
-                    expected_min_adaptive_ttl=eff_min_ttl,
-                    expected_scripted_leader_ttl=eff_scripted_ttl,
-                )
-                inc_base_sig = str(inc_ckpt.get("base_protocol_signature") or "")
-                if inc_base_sig != expected_base_sig and not allow_protocol_migration:
-                    return {
-                        "updated": False,
-                        "reason": "base_protocol_mismatch",
-                        "path": path_str,
-                        "candidate_weights_sha256": cand_weights_sha,
-                        "expected_base_protocol_signature": expected_base_sig,
-                        "incumbent_base_protocol_signature": inc_base_sig,
-                    }
-                incumbent_policy = _materialize_ckpt_policy_zero_rng(
-                    inc_ckpt,
-                    device=dev,
-                    ideal_broadcast=cfg.ideal_broadcast,
-                    arena_half=cfg.arena_half,
-                    policy_id=f"incumbent_{incumbent_sha[:8]}",
+                # Stage 1: Archive decode + header schema check (archive RuntimeErrors may indicate corrupt zip/pickle)
+                inc_ckpt = _read_team_checkpoint(
+                    io.BytesIO(raw_bytes),
+                    map_location="cpu",
                     expected_max_cache_age=eff_max_age,
                     expected_min_adaptive_ttl=eff_min_ttl,
                     expected_scripted_leader_ttl=eff_scripted_ttl,
@@ -1420,9 +1381,62 @@ def promote_canonical_via_h2h(
                     "published_sha256": pub_sha,
                     "cand_anchor_win_rate": cand_awr,
                 }
-            except Exception as exc:
-                if not _is_corruption_error(exc):
+            except Exception as decode_exc:
+                if not _is_corruption_error(decode_exc):
                     raise
+                inc_ckpt = None
+
+            if inc_ckpt is not None:
+                inc_base_sig = str(inc_ckpt.get("base_protocol_signature") or "")
+                if inc_base_sig != expected_base_sig and not allow_protocol_migration:
+                    return {
+                        "updated": False,
+                        "reason": "base_protocol_mismatch",
+                        "path": path_str,
+                        "candidate_weights_sha256": cand_weights_sha,
+                        "expected_base_protocol_signature": expected_base_sig,
+                        "incumbent_base_protocol_signature": inc_base_sig,
+                    }
+                try:
+                    # Stage 2: Actor validation & materialization (RuntimeErrors ALWAYS propagate; NEVER overwrite!)
+                    incumbent_policy = _materialize_ckpt_policy_zero_rng(
+                        inc_ckpt,
+                        device=dev,
+                        ideal_broadcast=cfg.ideal_broadcast,
+                        arena_half=cfg.arena_half,
+                        policy_id=f"incumbent_{incumbent_sha[:8]}",
+                        expected_max_cache_age=eff_max_age,
+                        expected_min_adaptive_ttl=eff_min_ttl,
+                        expected_scripted_leader_ttl=eff_scripted_ttl,
+                    )
+                except _OOM_TYPES:
+                    raise
+                except CheckpointSchemaMismatchError:
+                    if not allow_schema_upgrade:
+                        return {
+                            "updated": False,
+                            "reason": "schema_version_mismatch",
+                            "path": path_str,
+                            "new_score": float(score),
+                            "candidate_weights_sha256": cand_weights_sha,
+                        }
+                    pub_bytes, pub_sha, _ = _build_validated_bytes(
+                        {"promotion_mode": "schema_upgraded", "cand_anchor_win_rate": cand_awr}
+                    )
+                    _atomic_save_bytes(path_str, pub_bytes)
+                    return {
+                        "updated": True,
+                        "reason": "schema_upgraded",
+                        "path": path_str,
+                        "new_score": float(score),
+                        "candidate_weights_sha256": cand_weights_sha,
+                        "published_sha256": pub_sha,
+                        "cand_anchor_win_rate": cand_awr,
+                    }
+                except (ValueError, TypeError, KeyError):
+                    incumbent_policy = None
+
+            if inc_ckpt is None or incumbent_policy is None:
                 pub_bytes, pub_sha, _ = _build_validated_bytes(
                     {"promotion_mode": "recovered_corrupt", "cand_anchor_win_rate": cand_awr}
                 )

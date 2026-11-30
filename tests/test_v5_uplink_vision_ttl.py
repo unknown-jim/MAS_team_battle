@@ -6,6 +6,7 @@ custom TTL checkpoint/pool/eval contract, and frozen v4 protection.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import math
 import numpy as np
@@ -428,10 +429,11 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
             ):
                 ten = getattr(env_c2, t_attr)
                 self.assertTrue(torch.equal(ten[:, 0], ten[:, 1]), f"[{tag}] C_2 discrete mismatch in {t_attr}")
-            # Assert EVERY observation key (including critic_* & vantage & alive masks!)
+            # Assert EVERY observation key's shape AND values (including critic_* & vantage & alive masks!)
             for obs_k, obs_v in obs_cur.items():
-                if not isinstance(obs_v, torch.Tensor) or obs_v.ndim < 2 or obs_v.shape[1] != 2:
-                    continue
+                self.assertIsInstance(obs_v, torch.Tensor, f"[{tag}] non-tensor obs {obs_k}")
+                self.assertGreaterEqual(obs_v.ndim, 2, f"[{tag}] obs {obs_k} ndim < 2: {obs_v.shape}")
+                self.assertEqual(obs_v.shape[1], 2, f"[{tag}] obs {obs_k} team dim != 2: {obs_v.shape}")
                 if obs_v.is_floating_point():
                     self.assertLess((obs_v[:, 0] - obs_v[:, 1]).abs().max().item(), 1e-5, f"[{tag}] C_2 float mismatch in {obs_k}")
                 else:
@@ -1017,13 +1019,39 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
                     )
             self.assertEqual(hashlib.sha256(canon_p.read_bytes()).hexdigest(), canon_sha_before)
 
+            # R5 P1: FP16 / BF16 / FP64 checkpoints load cleanly to FP32 AND execute real act(obs) across all loaders!
+            env_act_chk = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg_custom, device="cpu", auto_reset=False)
+            obs_act_chk = env_act_chk.reset(seed=7, symmetric=True)
+            for src_dt, dt_tag in ((torch.float16, "fp16"), (torch.bfloat16, "bf16"), (torch.float64, "fp64")):
+                f_cast = copy.deepcopy(trainer.follower_actor).to(dtype=src_dt)
+                l_cast = copy.deepcopy(trainer.leader_actor).to(dtype=src_dt)
+                cast_p = tmp_p / f"ckpt_{dt_tag}.pt"
+                save_stage_checkpoint(
+                    str(cast_p), f_cast, leader_actor=l_cast, leader_kind="learned",
+                    score=1.2, eval_signature="sig_c",
+                )
+                cast_d = torch.load(cast_p, map_location="cpu", weights_only=True)
+                p_from_f = JointTeamPolicy.from_checkpoint(str(cast_p), device="cpu")
+                p_from_d = JointTeamPolicy.from_checkpoint_dict(cast_d, device="cpu")
+                p_from_h = mappo_mod._materialize_ckpt_policy_zero_rng(
+                    cast_d, device=torch.device("cpu"),
+                    ideal_broadcast=False, arena_half=cfg_custom.arena_half, policy_id=f"h2h_{dt_tag}",
+                )
+                pfsp_cast = PFSPOpponentPool(32, 4, max_cache_age=40, min_adaptive_ttl=7.0, scripted_leader_ttl=15.0)
+                pfsp_cast.add_snapshot(f"snap_{dt_tag}", f_cast, leader_actor=l_cast, leader_kind="learned")
+                p_from_pfsp = pfsp_cast.materialize(pfsp_cast.entries[-1], device="cpu")
+                for pol_act in (p_from_f, p_from_d, p_from_h, p_from_pfsp):
+                    out_act = pol_act.act(obs_act_chk, team=0, deterministic=True)
+                    self.assertTrue(torch.isfinite(out_act["follower_move"]).all().item())
+                    self.assertTrue(torch.isfinite(out_act["leader_move"]).all().item())
+
             real_lsd_fault = torch.nn.Module.load_state_dict
             lsd_n = {"n": 0}
 
             def _backend_fault_on_existing_probe(self_m, *args, **kwargs):
                 lsd_n["n"] += 1
                 if lsd_n["n"] == 3:  # 1,2 = candidate follower+leader probes; 3 = existing follower probe
-                    raise RuntimeError("backend worker terminated")
+                    raise RuntimeError("While copying the parameter named \"x\" ... an exception occurred : ('backend worker terminated: corrupted device context',)")
                 return real_lsd_fault(self_m, *args, **kwargs)
 
             with patch.object(torch.nn.Module, "load_state_dict", _backend_fault_on_existing_probe):
