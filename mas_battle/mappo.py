@@ -309,8 +309,9 @@ def _resolve_ttl_contract(
     if leader_kind == "learned" and leader_actor is not None:
         l_max = int(leader_actor._max_cache_age.item())
         l_min = _unpack_float64_bits(int(leader_actor._min_adaptive_ttl_bits.item()))
-        if not _valid_ttl_contract(l_max, l_min):
-            raise ValueError(f"Invalid leader_actor TTL buffers: max={l_max!r}, min={l_min!r}")
+        l_sttl = _unpack_float64_bits(int(leader_actor._scripted_leader_ttl_bits.item()))
+        if not _valid_ttl_contract(l_max, l_min, l_sttl):
+            raise ValueError(f"Invalid leader_actor TTL buffers: max={l_max!r}, min={l_min!r}, scripted={l_sttl!r}")
         if max_cache_age is not None and max_cache_age != l_max:
             raise CheckpointSchemaMismatchError(
                 f"leader_actor max_cache_age ({l_max}) conflicts with explicit max_cache_age ({max_cache_age})"
@@ -319,11 +320,14 @@ def _resolve_ttl_contract(
             raise CheckpointSchemaMismatchError(
                 f"leader_actor min_adaptive_ttl ({l_min!r}) conflicts with explicit min_adaptive_ttl ({min_adaptive_ttl!r})"
             )
-        eff_max, eff_min = l_max, l_min
-    else:
-        eff_max = BattleConfig.max_cache_age if max_cache_age is None else max_cache_age
-        eff_min = BattleConfig.min_adaptive_ttl if min_adaptive_ttl is None else float(min_adaptive_ttl)
+        if scripted_leader_ttl is not None and float(scripted_leader_ttl) != l_sttl:
+            raise CheckpointSchemaMismatchError(
+                f"leader_actor scripted_leader_ttl ({l_sttl!r}) conflicts with explicit scripted_leader_ttl ({scripted_leader_ttl!r})"
+            )
+        return int(l_max), float(l_min), float(l_sttl)
 
+    eff_max = BattleConfig.max_cache_age if max_cache_age is None else max_cache_age
+    eff_min = BattleConfig.min_adaptive_ttl if min_adaptive_ttl is None else float(min_adaptive_ttl)
     eff_scripted = (
         min(float(BattleConfig.scripted_leader_ttl), float(eff_max))
         if scripted_leader_ttl is None
@@ -346,18 +350,28 @@ def _validate_actor_state_dicts_zero_rng(
     leader_kind: str,
     max_cache_age: int = BattleConfig.max_cache_age,
     min_adaptive_ttl: float = BattleConfig.min_adaptive_ttl,
+    scripted_leader_ttl: Optional[float] = None,
 ):
     """Strictly validate in-memory actor state_dicts (buffers, shapes, finiteness) with ZERO CPU RNG or torch.load."""
     if not _valid_arch_dims(hidden_dim, num_heads):
         raise ValueError(f"Invalid checkpoint architecture dims: hidden_dim={hidden_dim!r}, num_heads={num_heads!r}")
-    if not _valid_ttl_contract(max_cache_age, min_adaptive_ttl):
-        raise ValueError(f"Invalid checkpoint TTL contract: max_cache_age={max_cache_age!r}, min_adaptive_ttl={min_adaptive_ttl!r}")
+    eff_sttl = (
+        min(float(BattleConfig.scripted_leader_ttl), float(max_cache_age))
+        if (scripted_leader_ttl is None and _is_strict_int(max_cache_age) and max_cache_age >= 1)
+        else scripted_leader_ttl
+    )
+    if not _valid_ttl_contract(max_cache_age, min_adaptive_ttl, eff_sttl):
+        raise ValueError(
+            f"Invalid checkpoint TTL contract: max_cache_age={max_cache_age!r}, "
+            f"min_adaptive_ttl={min_adaptive_ttl!r}, scripted_leader_ttl={scripted_leader_ttl!r}"
+        )
     _validate_actor_buffers(
         f_state,
         l_state,
         leader_kind=leader_kind,
         max_cache_age=int(max_cache_age),
         min_adaptive_ttl=float(min_adaptive_ttl),
+        scripted_leader_ttl=float(eff_sttl),
     )
     with torch.device("meta"):
         tmp_f = FollowerHybridActor(hidden_dim=hidden_dim, num_heads=num_heads, init_weights=False)
@@ -370,6 +384,7 @@ def _validate_actor_state_dicts_zero_rng(
                 hidden_dim=hidden_dim,
                 max_cache_age=int(max_cache_age),
                 min_adaptive_ttl=float(min_adaptive_ttl),
+                scripted_leader_ttl=float(eff_sttl),
                 init_weights=False,
             )
         l_probe = tmp_l.to_empty(device="cpu")
@@ -404,6 +419,7 @@ def _validate_checkpoint_payload_bytes(
         leader_kind=str(ckpt["leader_kind"]),
         max_cache_age=int(ckpt["max_cache_age"]),
         min_adaptive_ttl=float(ckpt["min_adaptive_ttl"]),
+        scripted_leader_ttl=float(ckpt["scripted_leader_ttl"]),
     )
     return ckpt
 
@@ -477,11 +493,14 @@ def _validate_actor_buffers(
     leader_kind: str = "scripted",
     max_cache_age: Optional[int] = None,
     min_adaptive_ttl: Optional[float] = None,
+    scripted_leader_ttl: Optional[float] = None,
 ):
     if max_cache_age is not None and not _is_strict_int(max_cache_age):
         raise ValueError(f"max_cache_age must be an int, got {max_cache_age!r}")
     if min_adaptive_ttl is not None and not _is_finite_real(min_adaptive_ttl):
         raise ValueError(f"min_adaptive_ttl must be a finite real, got {min_adaptive_ttl!r}")
+    if scripted_leader_ttl is not None and not _is_finite_real(scripted_leader_ttl):
+        raise ValueError(f"scripted_leader_ttl must be a finite real, got {scripted_leader_ttl!r}")
     if not isinstance(follower_state, dict):
         raise ValueError("Missing follower state_dict")
     _check_scalar_int64_buffer(follower_state, "_obs_version", OBS_VERSION, "follower")
@@ -494,26 +513,28 @@ def _validate_actor_buffers(
         _check_scalar_int64_buffer(leader_state, "_leader_entity_dim", LEADER_ENTITY_FEAT_DIM, "leader")
         v_max = leader_state.get("_max_cache_age")
         v_min_bits = leader_state.get("_min_adaptive_ttl_bits")
-        if (
-            not isinstance(v_max, torch.Tensor)
-            or v_max.is_meta
-            or v_max.layout != torch.strided
-            or v_max.shape != ()
-            or v_max.dtype != torch.int64
+        v_sttl_bits = leader_state.get("_scripted_leader_ttl_bits")
+        for b_name, b_val in (
+            ("_max_cache_age", v_max),
+            ("_min_adaptive_ttl_bits", v_min_bits),
+            ("_scripted_leader_ttl_bits", v_sttl_bits),
         ):
-            raise ValueError("Invalid leader buffer _max_cache_age")
-        if (
-            not isinstance(v_min_bits, torch.Tensor)
-            or v_min_bits.is_meta
-            or v_min_bits.layout != torch.strided
-            or v_min_bits.shape != ()
-            or v_min_bits.dtype != torch.int64
-        ):
-            raise ValueError("Invalid leader buffer _min_adaptive_ttl_bits")
+            if (
+                not isinstance(b_val, torch.Tensor)
+                or b_val.is_meta
+                or b_val.layout != torch.strided
+                or b_val.shape != ()
+                or b_val.dtype != torch.int64
+            ):
+                raise ValueError(f"Invalid leader buffer {b_name}")
         buf_max = int(v_max.item())
         buf_min = _unpack_float64_bits(int(v_min_bits.item()))
-        if not _valid_ttl_contract(buf_max, buf_min):
-            raise ValueError(f"Invalid leader TTL buffers: max_cache_age={buf_max!r}, min_adaptive_ttl={buf_min!r}")
+        buf_sttl = _unpack_float64_bits(int(v_sttl_bits.item()))
+        if not _valid_ttl_contract(buf_max, buf_min, buf_sttl):
+            raise ValueError(
+                f"Invalid leader TTL buffers: max_cache_age={buf_max!r}, "
+                f"min_adaptive_ttl={buf_min!r}, scripted_leader_ttl={buf_sttl!r}"
+            )
         if max_cache_age is not None and buf_max != max_cache_age:
             raise CheckpointSchemaMismatchError(
                 f"Leader buffer _max_cache_age ({buf_max}) != expected ({max_cache_age})"
@@ -521,6 +542,10 @@ def _validate_actor_buffers(
         if min_adaptive_ttl is not None and int(v_min_bits.item()) != _pack_float64_bits(float(min_adaptive_ttl)):
             raise CheckpointSchemaMismatchError(
                 f"Leader buffer _min_adaptive_ttl_bits ({buf_min!r}) != expected ({min_adaptive_ttl!r})"
+            )
+        if scripted_leader_ttl is not None and int(v_sttl_bits.item()) != _pack_float64_bits(float(scripted_leader_ttl)):
+            raise CheckpointSchemaMismatchError(
+                f"Leader buffer _scripted_leader_ttl_bits ({buf_sttl!r}) != expected ({scripted_leader_ttl!r})"
             )
 
 
@@ -599,6 +624,7 @@ def _validate_team_checkpoint_dict(
         leader_kind=str(ckpt.get("leader_kind")),
         max_cache_age=int(ckpt_max_age),
         min_adaptive_ttl=float(ckpt_min_ttl),
+        scripted_leader_ttl=float(ckpt_scripted_ttl),
     )
     return ckpt
 
@@ -680,6 +706,7 @@ def save_canonical_team_checkpoint(
         leader_kind=leader_kind,
         max_cache_age=eff_max_age,
         min_adaptive_ttl=eff_min_ttl,
+        scripted_leader_ttl=eff_scripted_ttl,
     )
     if isinstance(score, (bool, np.bool_)) or not isinstance(score, (int, float, np.number)) or not math.isfinite(float(score)):
         raise ValueError(f"score must be a finite number, got {score!r}")
@@ -697,6 +724,7 @@ def save_canonical_team_checkpoint(
         leader_kind=leader_kind,
         max_cache_age=eff_max_age,
         min_adaptive_ttl=eff_min_ttl,
+        scripted_leader_ttl=eff_scripted_ttl,
     )
 
     # Unified qualification gate when min_anchor_floor is specified (rejects NaN / out-of-range / below-floor with ZERO writes!)
@@ -789,42 +817,28 @@ def save_canonical_team_checkpoint(
                     reason = "schema_changed_or_unreadable"
 
             if existing is not None:
+                # P0-2: Validate existing checkpoint using standard dtype-independent FP32 CPU probes
+                # (NEVER validate existing FP32 weights against a candidate's FP16/BF16 template!)
                 ex_h = existing.get("hidden_dim")
                 ex_nh = existing.get("num_heads")
-                valid_dims = _valid_arch_dims(ex_h, ex_nh)
-                f_ok = False
-                l_ok = False
-                if valid_dims:
-                    if ex_h == follower_actor.hidden_dim and ex_nh == follower_actor.num_heads:
-                        f_ok = _module_weights_loadable(existing.get("follower"), follower_actor)
-                    else:
-                        with torch.device("meta"):
-                            tmp_f = FollowerHybridActor(hidden_dim=ex_h, num_heads=ex_nh, init_weights=False)
-                        tmp_f = tmp_f.to_empty(device="cpu")
-                        f_ok = _module_weights_loadable(existing.get("follower"), tmp_f)
-
-                    if existing.get("leader_kind") == "learned":
-                        ex_max_age = int(existing["max_cache_age"])
-                        ex_min_ttl = float(existing["min_adaptive_ttl"])
-                        if (
-                            leader_actor is not None
-                            and ex_h == leader_actor.hidden_dim
-                            and ex_max_age == int(leader_actor._max_cache_age.item())
-                            and _pack_float64_bits(ex_min_ttl) == int(leader_actor._min_adaptive_ttl_bits.item())
-                        ):
-                            l_ok = _module_weights_loadable(existing.get("leader"), leader_actor)
-                        else:
-                            with torch.device("meta"):
-                                tmp_l = LeaderActor(
-                                    hidden_dim=ex_h,
-                                    max_cache_age=ex_max_age,
-                                    min_adaptive_ttl=ex_min_ttl,
-                                    init_weights=False,
-                                )
-                            tmp_l = tmp_l.to_empty(device="cpu")
-                            l_ok = _module_weights_loadable(existing.get("leader"), tmp_l)
-                    elif existing.get("leader_kind") == "scripted":
-                        l_ok = True
+                actors_ok = False
+                if _valid_arch_dims(ex_h, ex_nh):
+                    try:
+                        _validate_actor_state_dicts_zero_rng(
+                            existing.get("follower"),
+                            existing.get("leader"),
+                            hidden_dim=int(ex_h),
+                            num_heads=int(ex_nh),
+                            leader_kind=str(existing.get("leader_kind")),
+                            max_cache_age=int(existing["max_cache_age"]),
+                            min_adaptive_ttl=float(existing["min_adaptive_ttl"]),
+                            scripted_leader_ttl=float(existing["scripted_leader_ttl"]),
+                        )
+                        actors_ok = True
+                    except _OOM_TYPES:
+                        raise
+                    except Exception:
+                        actors_ok = False
 
                 raw_prev = existing.get("canonical_score")
                 valid_prev = (
@@ -832,7 +846,7 @@ def save_canonical_team_checkpoint(
                     and isinstance(raw_prev, (int, float, np.number))
                     and math.isfinite(float(raw_prev))
                 )
-                existing_valid = f_ok and l_ok and valid_prev
+                existing_valid = actors_ok and valid_prev
                 same_protocol = existing_valid and all(
                     existing.get(k) == expected_schema[k]
                     for k in (
@@ -933,6 +947,7 @@ def save_stage_checkpoint(
         leader_kind=leader_kind,
         max_cache_age=eff_max_age,
         min_adaptive_ttl=eff_min_ttl,
+        scripted_leader_ttl=eff_scripted_ttl,
     )
     if isinstance(score, (bool, np.bool_)) or not isinstance(score, (int, float, np.number)) or not math.isfinite(float(score)):
         raise ValueError(f"score must be a finite number, got {score!r}")
@@ -988,6 +1003,18 @@ def _materialize_ckpt_policy_zero_rng(
     from .scripted import ScriptedLeaderPolicy
     from .self_play import JointTeamPolicy
 
+    if (
+        expected_scripted_leader_ttl is not None
+        and scripted_leader_ttl is not None
+        and (
+            not _is_finite_real(expected_scripted_leader_ttl)
+            or not _is_finite_real(scripted_leader_ttl)
+            or float(expected_scripted_leader_ttl) != float(scripted_leader_ttl)
+        )
+    ):
+        raise CheckpointSchemaMismatchError(
+            f"Conflicting scripted_leader_ttl arguments: expected={expected_scripted_leader_ttl!r} vs alias={scripted_leader_ttl!r}"
+        )
     eff_exp_scripted = (
         expected_scripted_leader_ttl if expected_scripted_leader_ttl is not None else scripted_leader_ttl
     )
@@ -999,19 +1026,29 @@ def _materialize_ckpt_policy_zero_rng(
         source_label=str(policy_id),
     )
 
-    h = int(ckpt["hidden_dim"])
-    nh = int(ckpt["num_heads"])
+    h = ckpt.get("hidden_dim")
+    nh = ckpt.get("num_heads")
     l_kind = str(ckpt["leader_kind"])
     l_style = str(ckpt["leader_style"])
     ckpt_max_age = int(ckpt["max_cache_age"])
     ckpt_min_ttl = float(ckpt["min_adaptive_ttl"])
     ckpt_scripted_ttl = float(ckpt["scripted_leader_ttl"])
 
+    # P1-2: Validate BOTH actors in full BEFORE allocating/loading either returned actor!
+    _validate_actor_state_dicts_zero_rng(
+        ckpt.get("follower"),
+        ckpt.get("leader"),
+        hidden_dim=h,
+        num_heads=nh,
+        leader_kind=l_kind,
+        max_cache_age=ckpt_max_age,
+        min_adaptive_ttl=ckpt_min_ttl,
+        scripted_leader_ttl=ckpt_scripted_ttl,
+    )
+
     with torch.device("meta"):
-        tmp_f = FollowerHybridActor(hidden_dim=h, num_heads=nh, init_weights=False)
+        tmp_f = FollowerHybridActor(hidden_dim=int(h), num_heads=int(nh), init_weights=False)
     f_actor = tmp_f.to_empty(device="cpu")
-    if not _module_weights_loadable(ckpt.get("follower"), f_actor):
-        raise ValueError("Incumbent follower weights failed strict validation")
     f_actor.load_state_dict(ckpt["follower"], strict=True)
     f_actor = f_actor.to(device)
     f_actor.eval()
@@ -1021,14 +1058,13 @@ def _materialize_ckpt_policy_zero_rng(
     if l_kind == "learned":
         with torch.device("meta"):
             tmp_l = LeaderActor(
-                hidden_dim=h,
+                hidden_dim=int(h),
                 max_cache_age=ckpt_max_age,
                 min_adaptive_ttl=ckpt_min_ttl,
+                scripted_leader_ttl=ckpt_scripted_ttl,
                 init_weights=False,
             )
         l_actor = tmp_l.to_empty(device="cpu")
-        if not _module_weights_loadable(ckpt.get("leader"), l_actor):
-            raise ValueError("Incumbent leader weights failed strict validation")
         l_actor.load_state_dict(ckpt["leader"], strict=True)
         l_actor = l_actor.to(device)
         l_actor.eval()
@@ -1142,6 +1178,7 @@ def promote_canonical_via_h2h(
         leader_kind=leader_kind,
         max_cache_age=eff_max_age,
         min_adaptive_ttl=eff_min_ttl,
+        scripted_leader_ttl=eff_scripted_ttl,
     )
     cand_weights_sha = _weights_digest_sha256(f_state_cpu, l_state_cpu, leader_kind)
 
@@ -1439,6 +1476,85 @@ def promote_canonical_via_h2h(
     }
 
 
+def load_team_checkpoint_dict_for_training(
+    ckpt: dict,
+    cfg: BattleConfig,
+    follower_actor: FollowerHybridActor,
+    leader_actor: LeaderActor,
+    *,
+    source_label: str = "<ckpt>",
+) -> dict:
+    """Strictly validate and load actor weights from an already-read checkpoint dict (single-read, atomic)."""
+    _validate_team_checkpoint_dict(
+        ckpt,
+        expected_max_cache_age=cfg.max_cache_age,
+        expected_min_adaptive_ttl=cfg.min_adaptive_ttl,
+        expected_scripted_leader_ttl=cfg.scripted_leader_ttl,
+        source_label=source_label,
+    )
+    if (
+        int(leader_actor._max_cache_age.item()) != int(cfg.max_cache_age)
+        or int(leader_actor._min_adaptive_ttl_bits.item()) != _pack_float64_bits(float(cfg.min_adaptive_ttl))
+        or int(leader_actor._scripted_leader_ttl_bits.item()) != _pack_float64_bits(float(cfg.scripted_leader_ttl))
+    ):
+        raise CheckpointSchemaMismatchError(
+            "Target leader_actor TTL buffers do not match training cfg "
+            f"(actor=({int(leader_actor._max_cache_age.item())}, "
+            f"{_unpack_float64_bits(int(leader_actor._min_adaptive_ttl_bits.item()))!r}, "
+            f"{_unpack_float64_bits(int(leader_actor._scripted_leader_ttl_bits.item()))!r}) "
+            f"vs cfg=({cfg.max_cache_age}, {cfg.min_adaptive_ttl!r}, {cfg.scripted_leader_ttl!r}))"
+        )
+
+    h_dim = ckpt.get("hidden_dim")
+    n_heads = ckpt.get("num_heads")
+    if not _valid_arch_dims(h_dim, n_heads):
+        raise ValueError(f"Invalid checkpoint architecture dims: hidden_dim={h_dim!r}, num_heads={n_heads!r}")
+    if h_dim != int(cfg.hidden_dim) or n_heads != int(cfg.num_heads):
+        raise ValueError(
+            f"Checkpoint architecture (hidden_dim={h_dim}, num_heads={n_heads}) does not match "
+            f"training config (hidden_dim={cfg.hidden_dim}, num_heads={cfg.num_heads})"
+        )
+
+    leader_kind = str(ckpt["leader_kind"])
+    leader_style = str(ckpt["leader_style"])
+
+    # Validate ALL required weights BEFORE mutating either actor (atomic load-or-fail)
+    f_state = ckpt.get("follower")
+    if not _module_weights_loadable(f_state, follower_actor):
+        raise ValueError(f"Checkpoint follower weights failed strict validation: {source_label}")
+
+    l_state = None
+    if leader_kind == "learned":
+        l_state = ckpt.get("leader")
+        if not isinstance(l_state, dict) or not _module_weights_loadable(l_state, leader_actor):
+            raise ValueError(f"Checkpoint declares leader_kind='learned' but leader weights are missing or invalid: {source_label}")
+
+    raw_score = ckpt.get("canonical_score")
+    score_val = None
+    if isinstance(raw_score, (int, float, np.number)) and not isinstance(raw_score, (bool, np.bool_)):
+        try:
+            cand_score = float(raw_score)
+        except OverflowError:
+            cand_score = float("nan")
+        if math.isfinite(cand_score):
+            score_val = cand_score
+    result = {
+        "path": str(source_label),
+        "leader_kind": leader_kind,
+        "leader_style": leader_style,
+        "hidden_dim": int(h_dim),
+        "num_heads": int(n_heads),
+        "eval_signature": "" if ckpt.get("eval_signature") is None else str(ckpt.get("eval_signature")),
+        "canonical_score": score_val,
+    }
+
+    follower_actor.load_state_dict(f_state, strict=True)
+    if leader_kind == "learned" and l_state is not None:
+        leader_actor.load_state_dict(l_state, strict=True)
+
+    return result
+
+
 def load_team_checkpoint_for_training(
     path: str,
     cfg: BattleConfig,
@@ -1456,80 +1572,9 @@ def load_team_checkpoint_for_training(
         expected_min_adaptive_ttl=cfg.min_adaptive_ttl,
         expected_scripted_leader_ttl=cfg.scripted_leader_ttl,
     )
-    if (
-        int(leader_actor._max_cache_age.item()) != int(cfg.max_cache_age)
-        or int(leader_actor._min_adaptive_ttl_bits.item()) != _pack_float64_bits(float(cfg.min_adaptive_ttl))
-    ):
-        raise CheckpointSchemaMismatchError(
-            "Target leader_actor TTL buffers do not match training cfg "
-            f"(actor=({int(leader_actor._max_cache_age.item())}, "
-            f"{_unpack_float64_bits(int(leader_actor._min_adaptive_ttl_bits.item()))!r}) "
-            f"vs cfg=({cfg.max_cache_age}, {cfg.min_adaptive_ttl!r}))"
-        )
-
-    for k, expected in (
-        ("k_ctx_allies", K_CTX_ALLIES),
-        ("k_ctx_enemies", K_CTX_ENEMIES),
-        ("k_skill_cands", K_SKILL_CANDS),
-    ):
-        if ckpt.get(k) != int(expected):
-            raise ValueError(f"Incompatible checkpoint {k}: got {ckpt.get(k)!r}, expected {expected}")
-
-    h_dim = ckpt.get("hidden_dim")
-    n_heads = ckpt.get("num_heads")
-    if not _valid_arch_dims(h_dim, n_heads):
-        raise ValueError(f"Invalid checkpoint architecture dims: hidden_dim={h_dim!r}, num_heads={n_heads!r}")
-    if h_dim != int(cfg.hidden_dim) or n_heads != int(cfg.num_heads):
-        raise ValueError(
-            f"Checkpoint architecture (hidden_dim={h_dim}, num_heads={n_heads}) does not match "
-            f"training config (hidden_dim={cfg.hidden_dim}, num_heads={cfg.num_heads})"
-        )
-
-    leader_kind = ckpt.get("leader_kind")
-    if leader_kind not in ("scripted", "learned"):
-        raise ValueError(f"Invalid checkpoint leader_kind: {leader_kind!r}")
-    if "leader_style" not in ckpt:
-        raise ValueError(f"Checkpoint missing required metadata key 'leader_style': {path}")
-    leader_style = ckpt.get("leader_style")
-    if leader_style not in ("balanced", "aggressive", "defensive"):
-        raise ValueError(f"Invalid checkpoint leader_style: {leader_style!r}")
-
-    # Validate ALL required weights BEFORE mutating either actor (atomic load-or-fail)
-    f_state = ckpt.get("follower")
-    if not _module_weights_loadable(f_state, follower_actor):
-        raise ValueError(f"Checkpoint follower weights failed strict validation: {path}")
-
-    l_state = None
-    if leader_kind == "learned":
-        l_state = ckpt.get("leader")
-        if not isinstance(l_state, dict) or not _module_weights_loadable(l_state, leader_actor):
-            raise ValueError(f"Checkpoint declares leader_kind='learned' but leader weights are missing or invalid: {path}")
-
-    # Parse ALL return metadata BEFORE committing weights so no exception can ever partially mutate actors
-    raw_score = ckpt.get("canonical_score")
-    score_val = None
-    if isinstance(raw_score, (int, float, np.number)) and not isinstance(raw_score, (bool, np.bool_)):
-        try:
-            cand_score = float(raw_score)
-        except OverflowError:
-            cand_score = float("nan")
-        if math.isfinite(cand_score):
-            score_val = cand_score
-    result = {
-        "path": str(path),
-        "leader_kind": str(leader_kind),
-        "leader_style": str(leader_style),
-        "hidden_dim": int(h_dim),
-        "num_heads": int(n_heads),
-        "eval_signature": "" if ckpt.get("eval_signature") is None else str(ckpt.get("eval_signature")),
-        "canonical_score": score_val,
-    }
-
-    follower_actor.load_state_dict(f_state, strict=True)
-    if leader_kind == "learned" and l_state is not None:
-        leader_actor.load_state_dict(l_state, strict=True)
-
-    return result
+    return load_team_checkpoint_dict_for_training(
+        ckpt, cfg, follower_actor, leader_actor, source_label=str(path)
+    )
 
 
 def inspect_canonical_checkpoint(path: str) -> Optional[dict]:
@@ -1614,6 +1659,7 @@ class TeamMAPPOTrainer:
             hidden_dim=cfg.hidden_dim,
             max_cache_age=cfg.max_cache_age,
             min_adaptive_ttl=cfg.min_adaptive_ttl,
+            scripted_leader_ttl=cfg.scripted_leader_ttl,
         ).to(self.device)
         self.value_net = TeamSetValue(hidden_dim=cfg.hidden_dim).to(self.device)
 

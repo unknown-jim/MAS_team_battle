@@ -26,12 +26,15 @@ from .config import (
 from .env import BatchedTeamBattleEnv
 from .mappo import (
     CheckpointSchemaMismatchError,
+    _is_finite_real,
+    _is_strict_int,
     _module_weights_loadable,
     _read_team_checkpoint,
     _resolve_ttl_contract,
     _valid_arch_dims,
     _valid_ttl_contract,
     _validate_actor_buffers,
+    _validate_actor_state_dicts_zero_rng,
     _validate_team_checkpoint_dict,
 )
 from .networks import FollowerHybridActor, LeaderActor
@@ -124,6 +127,10 @@ class JointTeamPolicy:
         max_cache_age: int = BattleConfig.max_cache_age,
         scripted_leader_ttl: Optional[float] = None,
     ) -> "JointTeamPolicy":
+        if not _is_strict_int(max_cache_age) or not (1 <= max_cache_age <= 1_000_000):
+            raise ValueError(f"max_cache_age must be an int in [1, 1_000_000], got {max_cache_age!r}")
+        if scripted_leader_ttl is not None and not _is_finite_real(scripted_leader_ttl):
+            raise ValueError(f"scripted_leader_ttl must be finite real, got {scripted_leader_ttl!r}")
         eff_sttl = (
             min(float(BattleConfig.scripted_leader_ttl), float(max_cache_age))
             if scripted_leader_ttl is None
@@ -136,7 +143,7 @@ class JointTeamPolicy:
             scripted_leader=ScriptedLeaderPolicy(
                 style,
                 arena_half=arena_half,
-                max_cache_age=int(max_cache_age),
+                max_cache_age=max_cache_age,
                 scripted_leader_ttl=eff_sttl,
             ),
             scripted_follower=ScriptedFollowerPolicy(style, arena_half=arena_half),
@@ -159,6 +166,18 @@ class JointTeamPolicy:
     ) -> "JointTeamPolicy":
         """Materialize a JointTeamPolicy from an already-validated checkpoint dict with ZERO CPU RNG mutation."""
         dev = torch.device(device)
+        if (
+            expected_scripted_leader_ttl is not None
+            and scripted_leader_ttl is not None
+            and (
+                not _is_finite_real(expected_scripted_leader_ttl)
+                or not _is_finite_real(scripted_leader_ttl)
+                or float(expected_scripted_leader_ttl) != float(scripted_leader_ttl)
+            )
+        ):
+            raise CheckpointSchemaMismatchError(
+                f"Conflicting scripted_leader_ttl arguments: expected={expected_scripted_leader_ttl!r} vs alias={scripted_leader_ttl!r}"
+            )
         eff_exp_scripted = (
             expected_scripted_leader_ttl if expected_scripted_leader_ttl is not None else scripted_leader_ttl
         )
@@ -180,11 +199,21 @@ class JointTeamPolicy:
         ckpt_min_ttl = float(ckpt["min_adaptive_ttl"])
         ckpt_scripted_ttl = float(ckpt["scripted_leader_ttl"])
 
+        # P1-2: Pre-validate BOTH actors' weights in full BEFORE allocating/loading either returned actor!
+        _validate_actor_state_dicts_zero_rng(
+            ckpt.get("follower"),
+            ckpt.get("leader"),
+            hidden_dim=h,
+            num_heads=nh,
+            leader_kind=l_kind,
+            max_cache_age=ckpt_max_age,
+            min_adaptive_ttl=ckpt_min_ttl,
+            scripted_leader_ttl=ckpt_scripted_ttl,
+        )
+
         with torch.device("meta"):
-            tmp_f = FollowerHybridActor(hidden_dim=h, num_heads=nh, init_weights=False)
+            tmp_f = FollowerHybridActor(hidden_dim=int(h), num_heads=int(nh), init_weights=False)
         f_actor = tmp_f.to_empty(device="cpu")
-        if not _module_weights_loadable(ckpt.get("follower"), f_actor):
-            raise ValueError(f"Checkpoint follower weights failed strict validation: {source_label}")
         f_actor.load_state_dict(ckpt["follower"], strict=True)
         f_actor = f_actor.to(dev)
         f_actor.eval()
@@ -194,14 +223,13 @@ class JointTeamPolicy:
         if l_kind == "learned":
             with torch.device("meta"):
                 tmp_l = LeaderActor(
-                    hidden_dim=h,
+                    hidden_dim=int(h),
                     max_cache_age=ckpt_max_age,
                     min_adaptive_ttl=ckpt_min_ttl,
+                    scripted_leader_ttl=ckpt_scripted_ttl,
                     init_weights=False,
                 )
             l_actor = tmp_l.to_empty(device="cpu")
-            if not _module_weights_loadable(ckpt.get("leader"), l_actor):
-                raise ValueError(f"Checkpoint leader weights failed strict validation: {source_label}")
             l_actor.load_state_dict(ckpt["leader"], strict=True)
             l_actor = l_actor.to(dev)
             l_actor.eval()
@@ -237,6 +265,18 @@ class JointTeamPolicy:
         expected_scripted_leader_ttl: Optional[float] = None,
         scripted_leader_ttl: Optional[float] = None,
     ) -> "JointTeamPolicy":
+        if (
+            expected_scripted_leader_ttl is not None
+            and scripted_leader_ttl is not None
+            and (
+                not _is_finite_real(expected_scripted_leader_ttl)
+                or not _is_finite_real(scripted_leader_ttl)
+                or float(expected_scripted_leader_ttl) != float(scripted_leader_ttl)
+            )
+        ):
+            raise CheckpointSchemaMismatchError(
+                f"Conflicting scripted_leader_ttl arguments: expected={expected_scripted_leader_ttl!r} vs alias={scripted_leader_ttl!r}"
+            )
         eff_exp_scripted = (
             expected_scripted_leader_ttl if expected_scripted_leader_ttl is not None else scripted_leader_ttl
         )
@@ -410,6 +450,7 @@ class PFSPOpponentPool:
             leader_kind=leader_kind,
             max_cache_age=self.max_cache_age,
             min_adaptive_ttl=self.min_adaptive_ttl,
+            scripted_leader_ttl=self.scripted_leader_ttl,
         )
         sha_str = str(sha256)
         if not sha_str:
@@ -616,14 +657,23 @@ class PFSPOpponentPool:
             leader_kind=entry.leader_kind,
             max_cache_age=self.max_cache_age,
             min_adaptive_ttl=self.min_adaptive_ttl,
+            scripted_leader_ttl=self.scripted_leader_ttl,
+        )
+        _validate_actor_state_dicts_zero_rng(
+            entry.follower_state,
+            entry.leader_state,
+            hidden_dim=self.hidden_dim,
+            num_heads=self.num_heads,
+            leader_kind=entry.leader_kind,
+            max_cache_age=self.max_cache_age,
+            min_adaptive_ttl=self.min_adaptive_ttl,
+            scripted_leader_ttl=self.scripted_leader_ttl,
         )
 
         with torch.device("meta"):
             tmp_f = FollowerHybridActor(hidden_dim=self.hidden_dim, num_heads=self.num_heads, init_weights=False)
         f_actor = tmp_f.to_empty(device="cpu")
         assert entry.follower_state is not None
-        if not _module_weights_loadable(entry.follower_state, f_actor):
-            raise ValueError(f"PFSP entry {entry.policy_id!r} follower weights failed validation")
         f_actor.load_state_dict(entry.follower_state, strict=True)
         f_actor = f_actor.to(dev)
         f_actor.eval()
@@ -636,12 +686,11 @@ class PFSPOpponentPool:
                     hidden_dim=self.hidden_dim,
                     max_cache_age=self.max_cache_age,
                     min_adaptive_ttl=self.min_adaptive_ttl,
+                    scripted_leader_ttl=self.scripted_leader_ttl,
                     init_weights=False,
                 )
             l_actor = tmp_l.to_empty(device="cpu")
             assert entry.leader_state is not None
-            if not _module_weights_loadable(entry.leader_state, l_actor):
-                raise ValueError(f"PFSP entry {entry.policy_id!r} leader weights failed validation")
             l_actor.load_state_dict(entry.leader_state, strict=True)
             l_actor = l_actor.to(dev)
             l_actor.eval()

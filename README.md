@@ -48,16 +48,17 @@
 
 ## 快速运行
 ```bash
-# 运行全部 33 项核心不变量（40m 几何、碰撞、局部视野、视野点、持久化联赛池、CAS H2H 与 Stage 4）
+# 运行全部核心不变量测试（40m 几何、碰撞、局部视野、视野点、上行回传与自适应 TTL、持久化联赛池与 Stage 4）
 python -m unittest discover -s tests -v
 
-# 完整四阶段训练（含 3 代 Main + Exploiter 联赛、持久化池精选与 CAS H2H 晋升）
-python train.py --stage all --scales 6 10 --num-envs 48 --rollout-steps 160 \
-  --stage1-bc-steps 250 --stage1-iters 40 --stage2-iters 30 --stage3-iters 40 \
-  --stage3-freeze-follower-iters 20 --stage3-bc-steps 250 --league-generations 3 \
-  --exploiter-iters 32 --league-main-iters 24 --eval-interval 8 --eval-games 8
+# 完整四阶段训练（v5 使用独立池与规范输出路径，同时保护既有低版本产物不被误覆盖）
+python train.py --stage all --scales 6 10 --num-envs 48 --rollout-steps 128 \
+  --stage1-bc-steps 250 --stage1-iters 45 --stage2-iters 65 --stage3-iters 65 \
+  --stage3-bc-steps 250 --league-generations 3 --exploiter-iters 22 \
+  --league-main-iters 32 --eval-interval 10 --eval-games 12 \
+  --canonical-path models/best_team_mappo_v5.pt --pool-dir models/league_pool_v5
 
 # 多尺度泛化评测 + 联赛对手池全量 H2H + 导出 40m 2D 动画 GIF 与关键帧
-python evaluate.py --checkpoint models/best_team_mappo.pt --pool-dir models/league_pool \
-  --scales 6 10 20 --replay-gif results/battle_v4.gif --keyframes-png results/keyframes_v4.png
+python evaluate.py --checkpoint models/best_team_mappo_v5.pt --pool-dir models/league_pool_v5 \
+  --scales 6 10 20 --replay-gif results/battle_v5.gif --keyframes-png results/keyframes_v5.png
 ```

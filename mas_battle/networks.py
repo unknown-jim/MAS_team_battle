@@ -109,26 +109,27 @@ def _weighted_masked_mean_max(
     if feats.shape[-2] == 0:
         z = feats.sum(dim=-2) + (weights.to(feats.dtype).sum(dim=-1, keepdim=True) * 0.0)
         return torch.cat([z, z], dim=-1)
-    w_eff = torch.where(mask, weights.to(feats.dtype).clamp(0.0, 1.0), torch.zeros_like(weights, dtype=feats.dtype))
+    orig_dtype = feats.dtype
+    work_dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
+    f_w = feats.to(work_dtype)
+    w_eff = torch.where(mask, weights.to(work_dtype).clamp(0.0, 1.0), torch.zeros_like(weights, dtype=work_dtype))
     w_unsq = w_eff.unsqueeze(-1)
     w_sum = w_eff.sum(dim=-1, keepdim=True).clamp(min=1.0)
-    mean_p = (feats * w_unsq).sum(dim=-2) / w_sum
+    mean_p = (f_w * w_unsq).sum(dim=-2) / w_sum
 
     g = w_eff.max(dim=-1, keepdim=True).values  # (..., 1)
-    eps_floor = 1e-4 if feats.dtype == torch.float16 else 1e-12
-    pos_thresh = 1e-4 if feats.dtype == torch.float16 else 1e-8
-    has_pos = g > pos_thresh
-    active = mask & (w_eff > eps_floor)
-    g_safe = torch.where(has_pos, g.clamp(min=eps_floor), torch.ones_like(g))
-    w_safe = torch.where(active, w_eff.clamp(min=eps_floor), g_safe.expand_as(w_eff))
+    has_pos = g > 1e-8
+    active = mask & (w_eff > 1e-12)
+    g_safe = torch.where(has_pos, g.clamp(min=1e-12), torch.ones_like(g))
+    w_safe = torch.where(active, w_eff.clamp(min=1e-12), g_safe.expand_as(w_eff))
     log_ratio = torch.log(w_safe / g_safe).unsqueeze(-1)  # (..., M, 1), <= 0
-    shifted = feats + log_ratio
-    neg_sentinel = float(torch.finfo(feats.dtype).min) * 0.5
-    neg_inf = torch.full_like(feats, neg_sentinel)
+    shifted = f_w + log_ratio
+    neg_sentinel = float(torch.finfo(work_dtype).min) * 0.5
+    neg_inf = torch.full_like(f_w, neg_sentinel)
     max_raw = torch.where(active.unsqueeze(-1), shifted, neg_inf).max(dim=-2).values
     max_raw_safe = torch.where(has_pos, max_raw, torch.zeros_like(max_raw))
     max_p = g * max_raw_safe
-    return torch.cat([mean_p, max_p], dim=-1)
+    return torch.cat([mean_p, max_p], dim=-1).to(orig_dtype)
 
 
 class _MaskedCrossEntityAttention(nn.Module):
@@ -395,6 +396,7 @@ class LeaderActor(nn.Module):
         *,
         max_cache_age: int = BattleConfig.max_cache_age,
         min_adaptive_ttl: float = BattleConfig.min_adaptive_ttl,
+        scripted_leader_ttl: Optional[float] = None,
         init_weights: bool = True,
     ):
         super().__init__()
@@ -412,17 +414,37 @@ class LeaderActor(nn.Module):
                 f"min_adaptive_ttl must satisfy 0 < min_adaptive_ttl ({min_adaptive_ttl!r}) "
                 f"< max_cache_age ({max_cache_age!r})"
             )
+        eff_sttl = (
+            min(float(BattleConfig.scripted_leader_ttl), float(max_cache_age))
+            if scripted_leader_ttl is None
+            else scripted_leader_ttl
+        )
+        if (
+            isinstance(eff_sttl, bool)
+            or not isinstance(eff_sttl, (int, float))
+            or not math.isfinite(float(eff_sttl))
+            or not (0.0 < float(eff_sttl) <= float(max_cache_age))
+        ):
+            raise ValueError(
+                f"scripted_leader_ttl must satisfy 0 < scripted_leader_ttl ({eff_sttl!r}) "
+                f"<= max_cache_age ({max_cache_age!r})"
+            )
         self.hidden_dim = int(hidden_dim)
         self.max_cache_age = int(max_cache_age)
         self.min_adaptive_ttl = float(min_adaptive_ttl)
+        self.scripted_leader_ttl = float(eff_sttl)
         self.register_buffer("_obs_version", torch.tensor(OBS_VERSION, dtype=torch.int64))
         self.register_buffer("_max_vp", torch.tensor(MAX_VANTAGE_POINTS, dtype=torch.int64))
         self.register_buffer("_leader_entity_dim", torch.tensor(LEADER_ENTITY_FEAT_DIM, dtype=torch.int64))
         self.register_buffer("_max_cache_age", torch.tensor(self.max_cache_age, dtype=torch.int64))
-        # Exact IEEE-754 float64 bit pattern in int64 -> immune to .float() / .half() / .bfloat16() casts!
+        # Exact IEEE-754 float64 bit patterns in int64 -> immune to .float() / .half() / .bfloat16() casts!
         self.register_buffer(
             "_min_adaptive_ttl_bits",
             torch.tensor(_pack_float64_bits(self.min_adaptive_ttl), dtype=torch.int64),
+        )
+        self.register_buffer(
+            "_scripted_leader_ttl_bits",
+            torch.tensor(_pack_float64_bits(self.scripted_leader_ttl), dtype=torch.int64),
         )
         D = self.hidden_dim
 
@@ -474,9 +496,10 @@ class LeaderActor(nn.Module):
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
-        if not self._max_cache_age.is_meta and not self._min_adaptive_ttl_bits.is_meta:
+        if not self._max_cache_age.is_meta and not self._min_adaptive_ttl_bits.is_meta and not self._scripted_leader_ttl_bits.is_meta:
             self.max_cache_age = int(self._max_cache_age.item())
             self.min_adaptive_ttl = _unpack_float64_bits(int(self._min_adaptive_ttl_bits.item()))
+            self.scripted_leader_ttl = _unpack_float64_bits(int(self._scripted_leader_ttl_bits.item()))
 
     def _encode(
         self,

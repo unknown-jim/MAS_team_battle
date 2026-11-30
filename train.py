@@ -45,13 +45,18 @@ from mas_battle.env import BatchedTeamBattleEnv
 from mas_battle.league import (
     curate_league_pool,
     load_league_pool_into_pfsp,
+    read_league_pool_entries,
     save_league_pool_entry,
+    stage_verified_pool_entries_into_pfsp,
 )
 from mas_battle.mappo import (
+    CheckpointSchemaMismatchError,
     TeamMAPPOTrainer,
-    _read_team_checkpoint,
+    _read_file_bytes_exact,
+    _validate_checkpoint_payload_bytes,
     compute_team_gae,
     inspect_canonical_checkpoint,
+    load_team_checkpoint_dict_for_training,
     load_team_checkpoint_for_training,
     promote_canonical_via_h2h,
     save_canonical_team_checkpoint,
@@ -161,10 +166,20 @@ def collect_on_policy_rollout(
             l_lp_move = torch.zeros(E, device=device)
             l_lp_wp = torch.zeros(E, device=device)
 
-        # Collect decision-tick non-direct cached slot age distribution for alive Leader (P1-7 diagnostics)
+        # Collect decision-tick strictly network-uplinked slot age distribution for alive Leader (P1-7 + P2-3)
         l_al_mask = obs["leader_alive"][:, learner_team].unsqueeze(-1)
-        la_rel_m = l_al_mask & obs["leader_ally_mask"][:, learner_team] & (obs["leader_ally_feats"][:, learner_team, :, 11] <= 0.5)
-        le_rel_m = l_al_mask & obs["leader_enemy_mask"][:, learner_team] & (obs["leader_enemy_feats"][:, learner_team, :, 11] <= 0.5)
+        la_rel_m = (
+            l_al_mask
+            & obs["leader_ally_mask"][:, learner_team]
+            & (obs["leader_ally_feats"][:, learner_team, :, 11] <= 0.5)
+            & env.bel_ally_from_uplink[:, learner_team, 0]
+        )
+        le_rel_m = (
+            l_al_mask
+            & obs["leader_enemy_mask"][:, learner_team]
+            & (obs["leader_enemy_feats"][:, learner_team, :, 11] <= 0.5)
+            & env.bel_enemy_from_uplink[:, learner_team, 0]
+        )
         if la_rel_m.any():
             relayed_age_chunks.append((obs["leader_ally_feats"][:, learner_team, :, 10][la_rel_m] * float(env.cfg.max_cache_age)).detach().cpu().numpy())
         if le_rel_m.any():
@@ -776,25 +791,60 @@ def run_training(
         league_generations = 1
     stage_iter_map = {1: int(stage1_iters), 2: int(stage2_iters), 3: int(stage3_iters), 4: int(league_main_iters)}
 
-    # P2-6: Validate init_checkpoint contract BEFORE seeding or creating trainer so cold-start rejection has ZERO CPU RNG side-effects!
+    # Resolve default persistent pool_dir BEFORE seeding so both pool and init_checkpoint are frozen & validated first!
+    if pool_dir is None:
+        effective_pool_dir: Optional[str] = canonical_league_pool_dir() if (4 in stages_to_run) else None
+    elif str(pool_dir).strip() == "":
+        effective_pool_dir = None
+    else:
+        effective_pool_dir = str(pool_dir)
+
+    # P2-6: Single-read freeze & full two-actor finite validation of BOTH init_checkpoint AND effective_pool_dir
+    # STRICTLY BEFORE set_global_seed() or trainer creation (guarantees ZERO CPU RNG mutation on any rejection!)
+    frozen_init_ckpt: Optional[dict] = None
     if init_checkpoint:
-        pre_ckpt = _read_team_checkpoint(
-            str(init_checkpoint),
-            map_location="cpu",
+        raw_init_bytes = _read_file_bytes_exact(str(init_checkpoint))
+        frozen_init_ckpt = _validate_checkpoint_payload_bytes(
+            raw_init_bytes,
             expected_max_cache_age=battle_cfg.max_cache_age,
             expected_min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
             expected_scripted_leader_ttl=battle_cfg.scripted_leader_ttl,
         )
-        if pre_ckpt.get("hidden_dim") != int(battle_cfg.hidden_dim) or pre_ckpt.get("num_heads") != int(battle_cfg.num_heads):
+        if frozen_init_ckpt.get("hidden_dim") != int(battle_cfg.hidden_dim) or frozen_init_ckpt.get("num_heads") != int(battle_cfg.num_heads):
             raise ValueError(
-                f"Checkpoint architecture (hidden_dim={pre_ckpt.get('hidden_dim')}, num_heads={pre_ckpt.get('num_heads')}) "
+                f"Checkpoint architecture (hidden_dim={frozen_init_ckpt.get('hidden_dim')}, num_heads={frozen_init_ckpt.get('num_heads')}) "
                 f"does not match training config (hidden_dim={battle_cfg.hidden_dim}, num_heads={battle_cfg.num_heads})"
             )
-        if pre_ckpt.get("leader_kind") == "learned" and any(s < 3 for s in stages_to_run):
+        if frozen_init_ckpt.get("leader_kind") == "learned" and any(s < 3 for s in stages_to_run):
             raise ValueError(
                 "A learned-leader init_checkpoint can only warm-start --stage 3 or --stage 4 "
                 "(Stages 1/2 use a scripted leader and would invalidate the learned-leader handoff contract)."
             )
+    if stages_to_run == (4,) and (frozen_init_ckpt is None or frozen_init_ckpt.get("leader_kind") != "learned"):
+        raise ValueError(
+            "Stage 4 (--stage 4) requires a learned-leader v5 --init-checkpoint "
+            "(or run --stage all --league-generations G)."
+        )
+
+    preloaded_pool_pairs: List[Tuple[dict, dict]] = []
+    if effective_pool_dir:
+        preloaded_pool_pairs = read_league_pool_entries(effective_pool_dir)
+        for rec_p, ckpt_p in preloaded_pool_pairs:
+            if int(ckpt_p["hidden_dim"]) != int(battle_cfg.hidden_dim) or int(ckpt_p["num_heads"]) != int(battle_cfg.num_heads):
+                raise ValueError(
+                    f"League pool entry {rec_p['entry_id']!r} dims ({ckpt_p['hidden_dim']}, {ckpt_p['num_heads']}) "
+                    f"do not match training config ({battle_cfg.hidden_dim}, {battle_cfg.num_heads})"
+                )
+            if (
+                int(ckpt_p["max_cache_age"]) != int(battle_cfg.max_cache_age)
+                or float(ckpt_p["min_adaptive_ttl"]) != float(battle_cfg.min_adaptive_ttl)
+                or float(ckpt_p["scripted_leader_ttl"]) != float(battle_cfg.scripted_leader_ttl)
+            ):
+                raise CheckpointSchemaMismatchError(
+                    f"League pool entry {rec_p['entry_id']!r} TTL contract "
+                    f"({ckpt_p['max_cache_age']}, {ckpt_p['min_adaptive_ttl']!r}, {ckpt_p['scripted_leader_ttl']!r}) "
+                    f"does not match training config ({battle_cfg.max_cache_age}, {battle_cfg.min_adaptive_ttl!r}, {battle_cfg.scripted_leader_ttl!r})"
+                )
 
     set_global_seed(seed)
     trainer = TeamMAPPOTrainer(battle_cfg, device=dev)
@@ -808,38 +858,27 @@ def run_training(
         scripted_leader_ttl=battle_cfg.scripted_leader_ttl,
     )
 
-    # Resolve default persistent pool_dir: Stage 4 defaults to canonical models/league_pool (pass "" to disable)
-    if pool_dir is None:
-        effective_pool_dir: Optional[str] = canonical_league_pool_dir() if (4 in stages_to_run) else None
-    elif str(pool_dir).strip() == "":
-        effective_pool_dir = None
-    else:
-        effective_pool_dir = str(pool_dir)
-
-    # Load existing persistent v4 league pool entries (if effective_pool_dir provided and populated)
     loaded_pool_entries: List[dict] = []
-    if effective_pool_dir:
-        loaded_pool_entries = load_league_pool_into_pfsp(effective_pool_dir, pool, pin_loaded=True)
-        if loaded_pool_entries:
-            print(
-                f"[LeaguePool] Loaded {len(loaded_pool_entries)} persisted entries from {effective_pool_dir}: "
-                f"{[e['entry_id'] for e in loaded_pool_entries]}",
-                flush=True,
-            )
+    if preloaded_pool_pairs:
+        loaded_pool_entries = stage_verified_pool_entries_into_pfsp(preloaded_pool_pairs, pool, pin_loaded=True)
+        print(
+            f"[LeaguePool] Loaded {len(loaded_pool_entries)} persisted entries from {effective_pool_dir}: "
+            f"{[e['entry_id'] for e in loaded_pool_entries]}",
+            flush=True,
+        )
 
-    # Strict actor-only warm start if init_checkpoint is provided
+    # Strict actor-only warm start from the ALREADY-FROZEN & validated checkpoint dict (never re-reads disk!)
     init_info = None
     active_scripted_style = "balanced"
     leader_already_initialized = False
-    if init_checkpoint:
-        init_info = load_team_checkpoint_for_training(
-            init_checkpoint, battle_cfg, trainer.follower_actor, trainer.leader_actor, device=dev
+    if frozen_init_ckpt is not None:
+        init_info = load_team_checkpoint_dict_for_training(
+            frozen_init_ckpt,
+            battle_cfg,
+            trainer.follower_actor,
+            trainer.leader_actor,
+            source_label=str(init_checkpoint),
         )
-        if init_info["leader_kind"] == "learned" and any(s < 3 for s in stages_to_run):
-            raise ValueError(
-                "A learned-leader init_checkpoint can only warm-start --stage 3 or --stage 4 "
-                "(Stages 1/2 use a scripted leader and would invalidate the learned-leader handoff contract)."
-            )
         active_scripted_style = str(init_info["leader_style"])
         leader_already_initialized = (init_info["leader_kind"] == "learned")
         print(
@@ -847,12 +886,6 @@ def run_training(
             f"(leader_kind={init_info['leader_kind']}, style={active_scripted_style}, "
             f"score={init_info['canonical_score']}, sig={init_info['eval_signature']})",
             flush=True,
-        )
-
-    if stages_to_run == (4,) and not leader_already_initialized:
-        raise ValueError(
-            "Stage 4 (--stage 4) requires a learned-leader v4 --init-checkpoint "
-            "(or run --stage all --league-generations G)."
         )
 
     scripted_leader = ScriptedLeaderPolicy(
@@ -1703,6 +1736,7 @@ def run_training(
                     hidden_dim=battle_cfg.hidden_dim,
                     max_cache_age=battle_cfg.max_cache_age,
                     min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
+                    scripted_leader_ttl=battle_cfg.scripted_leader_ttl,
                     init_weights=False,
                 )
             ref_f_mod = _mf.to_empty(device="cpu")
@@ -1755,6 +1789,8 @@ def run_training(
                 for n in scale_list
             }
 
+            exp_last_rstats: Optional[dict] = None
+            exp_relayed_slot_total = 0
             for e_i in range(1, int(exploiter_iters) + 1):
                 n_cur = scale_list[((e_i - 1) // 2) % len(scale_list)]
                 st_cur = exp_scale_stats[str(n_cur)]
@@ -1790,6 +1826,8 @@ def run_training(
                     rollout_steps=rollout_steps, leader_kind="learned",
                     scripted_leader=scripted_leader, seed=seed * 9000 + gen_num * 500 + e_i, reset_env=e_reset,
                 )
+                exp_last_rstats = e_rstats
+                exp_relayed_slot_total += int(e_rstats.get("relayed_slot_count", 0))
                 step_count_delta = int(rollout_steps * num_envs)
                 ep_delta = int(e_rstats["episodes"])
                 st_cur["episodes"] += ep_delta
@@ -2091,6 +2129,11 @@ def run_training(
                     "truncated_tail_steps": exp_trunc_tail_steps,
                     "by_scale": exp_scale_stats,
                 },
+                "exploiter_ttl_ally_stats": exp_last_rstats.get("leader_ttl_ally_stats") if exp_last_rstats else None,
+                "exploiter_ttl_enemy_stats": exp_last_rstats.get("leader_ttl_enemy_stats") if exp_last_rstats else None,
+                "exploiter_relayed_age_p50": exp_last_rstats.get("relayed_age_p50") if exp_last_rstats else None,
+                "exploiter_relayed_age_p90": exp_last_rstats.get("relayed_age_p90") if exp_last_rstats else None,
+                "exploiter_relayed_slot_count": int(exp_relayed_slot_total),
                 "main_improved": bool(gen_improved),
                 "main_best_iter": int(gen_best_iter),
                 "main_baseline_score": float(ev_gen_base["score"]),

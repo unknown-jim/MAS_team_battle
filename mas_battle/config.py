@@ -320,15 +320,24 @@ class BattleConfig:
             raise ValueError(f"uplink_refresh_ticks must be an int >= 1, got {self.uplink_refresh_ticks!r}")
 
     def to_signature_dict(self) -> dict:
-        raw = asdict(self)
         out = {}
-        for k, v in raw.items():
-            if isinstance(v, float):
-                out[k] = repr(float(v))
-            elif isinstance(v, bool):
-                out[k] = bool(v)
+        for f in fields(self):
+            val = getattr(self, f.name)
+            default_val = f.default
+            if isinstance(default_val, bool):
+                out[f.name] = bool(val)
+            elif isinstance(default_val, int):
+                out[f.name] = int(val)
+            elif isinstance(default_val, float):
+                out[f.name] = repr(float(val))
+            elif isinstance(val, bool):
+                out[f.name] = bool(val)
+            elif isinstance(val, numbers.Integral):
+                out[f.name] = int(val)
+            elif isinstance(val, numbers.Real):
+                out[f.name] = repr(float(val))
             else:
-                out[k] = v
+                out[f.name] = val
         out["obs_version"] = OBS_VERSION
         out["obs_layout"] = OBS_LAYOUT
         out["k_ctx_allies"] = K_CTX_ALLIES

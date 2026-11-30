@@ -388,6 +388,7 @@ def save_league_pool_entry(
         leader_kind=leader_kind,
         max_cache_age=eff_max_age,
         min_adaptive_ttl=eff_min_ttl,
+        scripted_leader_ttl=eff_scripted_ttl,
     )
 
     clean_metrics = {}
@@ -524,18 +525,13 @@ def read_league_pool_entries(pool_dir: str | Path) -> List[Tuple[dict, dict]]:
         return _verify_existing_pool_entries_locked(pool_path)
 
 
-def load_league_pool_into_pfsp(
-    pool_dir: str | Path,
+def stage_verified_pool_entries_into_pfsp(
+    loaded_pairs: List[Tuple[dict, dict]],
     pfsp_pool: PFSPOpponentPool,
     *,
     pin_loaded: bool = True,
 ) -> List[dict]:
-    """Batch-atomically validate and load all persisted v4 entries from `pool_dir` into `pfsp_pool`.
-
-    If ANY entry fails validation (wrong version, wrong dims, corrupt SHA256, metadata mismatch),
-    raises `ValueError` without mutating `pfsp_pool.entries` or global CPU RNG.
-    """
-    loaded_pairs = read_league_pool_entries(pool_dir)
+    """Batch-atomically validate and load already-read pool entries into `pfsp_pool` with ZERO extra I/O."""
     if not loaded_pairs:
         return []
 
@@ -604,6 +600,21 @@ def load_league_pool_into_pfsp(
         pfsp_pool.max_snapshots = pinned_cnt + 6
 
     return loaded_meta
+
+
+def load_league_pool_into_pfsp(
+    pool_dir: str | Path,
+    pfsp_pool: PFSPOpponentPool,
+    *,
+    pin_loaded: bool = True,
+) -> List[dict]:
+    """Batch-atomically validate and load all persisted entries from `pool_dir` into `pfsp_pool`.
+
+    If ANY entry fails validation (wrong version, wrong dims, corrupt SHA256, metadata mismatch),
+    raises `ValueError` without mutating `pfsp_pool.entries` or global CPU RNG.
+    """
+    loaded_pairs = read_league_pool_entries(pool_dir)
+    return stage_verified_pool_entries_into_pfsp(loaded_pairs, pfsp_pool, pin_loaded=pin_loaded)
 
 
 def curate_league_pool(
