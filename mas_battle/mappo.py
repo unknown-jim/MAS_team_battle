@@ -229,9 +229,16 @@ def _probe_load_state_dict_finite(weights: dict, probe: nn.Module) -> bool:
     except _OOM_TYPES:
         raise
     except RuntimeError as exc:
-        # Only genuine PyTorch state_dict structural load errors indicate corrupt weights;
-        # ALL other RuntimeErrors (allocator OOM, backend/worker faults, CUDA errors) MUST propagate!
-        if "error(s) in loading state_dict" in str(exc).lower():
+        # Only genuine structural state_dict mismatches (missing/unexpected keys, size mismatch)
+        # indicate corrupt weights. Exceptions wrapped by PyTorch during param.copy_
+        # ("While copying/swapping ... an exception occurred") or other RuntimeErrors
+        # (allocator OOM, backend/worker faults, CUDA errors) MUST propagate!
+        msg_l = str(exc).lower()
+        if (
+            "error(s) in loading state_dict" in msg_l
+            and "an exception occurred" not in msg_l
+            and any(tok in msg_l for tok in ("missing key(s)", "unexpected key(s)", "size mismatch"))
+        ):
             return False
         raise
     except (ValueError, TypeError):
