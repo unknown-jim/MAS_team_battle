@@ -1050,6 +1050,23 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
             self.assertFalse(res_fp64_h2h["updated"])
             self.assertEqual(res_fp64_h2h["reason"], "schema_version_mismatch")
             self.assertEqual(hashlib.sha256(fp64_hi_p.read_bytes()).hexdigest(), fp64_hi_sha)
+            # R7 P1: With allow_schema_upgrade=True but allow_protocol_migration=False and differing base_protocol_signature,
+            # H2H MUST STILL refuse overwrite with base_protocol_mismatch!
+            raw_fp64_diff_proto = torch.load(fp64_hi_p, map_location="cpu", weights_only=True)
+            raw_fp64_diff_proto["base_protocol_signature"] = "other_protocol_sig"
+            fp64_dp_p = tmp_p / "fp64_1e39_diff_proto.pt"
+            torch.save(raw_fp64_diff_proto, fp64_dp_p)
+            fp64_dp_sha = hashlib.sha256(fp64_dp_p.read_bytes()).hexdigest()
+            res_fp64_dp = promote_canonical_via_h2h(
+                str(fp64_dp_p), trainer.follower_actor,
+                leader_actor=trainer.leader_actor, leader_kind="learned",
+                cfg=cfg_custom, scales=(4,), games_per_anchor=2, h2h_games_per_scale=2,
+                score=0.1, eval_signature="sig_c", min_anchor_floor=0.0,
+                allow_schema_upgrade=True, allow_protocol_migration=False,
+            )
+            self.assertFalse(res_fp64_dp["updated"])
+            self.assertEqual(res_fp64_dp["reason"], "base_protocol_mismatch")
+            self.assertEqual(hashlib.sha256(fp64_dp_p.read_bytes()).hexdigest(), fp64_dp_sha)
 
             # R5 P1: FP16 / BF16 / FP64 checkpoints load cleanly to FP32 AND execute real act(obs) across all loaders!
             env_act_chk = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg_custom, device="cpu", auto_reset=False)

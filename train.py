@@ -863,7 +863,7 @@ def run_training(
                     if isinstance(m_raw, dict):
                         m_mv = m_raw.get("manifest_version")
                         m_obs = m_raw.get("obs_version")
-                        if isinstance(m_mv, bool) or m_mv != int(MANIFEST_VERSION):
+                        if isinstance(m_mv, bool) or not isinstance(m_mv, int) or m_mv != int(MANIFEST_VERSION):
                             bad_manifest_version = m_mv
                         elif isinstance(m_obs, int) and not isinstance(m_obs, bool) and m_obs < int(OBS_VERSION):
                             legacy_obs = m_obs

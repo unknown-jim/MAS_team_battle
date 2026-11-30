@@ -1088,6 +1088,7 @@ def _materialize_ckpt_policy_zero_rng(
     expected_min_adaptive_ttl: Optional[float] = None,
     expected_scripted_leader_ttl: Optional[float] = None,
     scripted_leader_ttl: Optional[float] = None,
+    _skip_actor_validation: bool = False,
 ):
     """Instantiate a JointTeamPolicy from an already-validated checkpoint dict with ZERO CPU RNG mutation."""
     from .scripted import ScriptedLeaderPolicy
@@ -1125,16 +1126,17 @@ def _materialize_ckpt_policy_zero_rng(
     ckpt_scripted_ttl = float(ckpt["scripted_leader_ttl"])
 
     # P1-2: Validate BOTH actors in full BEFORE allocating/loading either returned actor!
-    _validate_actor_state_dicts_zero_rng(
-        ckpt.get("follower"),
-        ckpt.get("leader"),
-        hidden_dim=h,
-        num_heads=nh,
-        leader_kind=l_kind,
-        max_cache_age=ckpt_max_age,
-        min_adaptive_ttl=ckpt_min_ttl,
-        scripted_leader_ttl=ckpt_scripted_ttl,
-    )
+    if not _skip_actor_validation:
+        _validate_actor_state_dicts_zero_rng(
+            ckpt.get("follower"),
+            ckpt.get("leader"),
+            hidden_dim=h,
+            num_heads=nh,
+            leader_kind=l_kind,
+            max_cache_age=ckpt_max_age,
+            min_adaptive_ttl=ckpt_min_ttl,
+            scripted_leader_ttl=ckpt_scripted_ttl,
+        )
 
     with torch.device("meta"):
         tmp_f = FollowerHybridActor(hidden_dim=int(h), num_heads=int(nh), init_weights=False)
@@ -1445,6 +1447,7 @@ def promote_canonical_via_h2h(
                         expected_max_cache_age=eff_max_age,
                         expected_min_adaptive_ttl=eff_min_ttl,
                         expected_scripted_leader_ttl=eff_scripted_ttl,
+                        _skip_actor_validation=True,
                     )
                 except _OOM_TYPES:
                     raise
@@ -1456,6 +1459,18 @@ def promote_canonical_via_h2h(
                             "path": path_str,
                             "new_score": float(score),
                             "candidate_weights_sha256": cand_weights_sha,
+                        }
+                    # Valid same-obs_version archive (e.g. finite FP64 > FP32 range): still enforce
+                    # allow_protocol_migration BEFORE allowing schema_upgraded overwrite!
+                    inc_base_sig = str(inc_ckpt.get("base_protocol_signature") or "")
+                    if inc_base_sig != expected_base_sig and not allow_protocol_migration:
+                        return {
+                            "updated": False,
+                            "reason": "base_protocol_mismatch",
+                            "path": path_str,
+                            "candidate_weights_sha256": cand_weights_sha,
+                            "expected_base_protocol_signature": expected_base_sig,
+                            "incumbent_base_protocol_signature": inc_base_sig,
                         }
                     pub_bytes, pub_sha, _ = _build_validated_bytes(
                         {"promotion_mode": "schema_upgraded", "cand_anchor_win_rate": cand_awr}
