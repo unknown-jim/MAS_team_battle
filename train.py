@@ -34,6 +34,7 @@ from mas_battle.config import (
     K_CTX_ALLIES,
     K_CTX_ENEMIES,
     K_SKILL_CANDS,
+    LEADER_ENTITY_FEAT_DIM,
     LEADER_SELF_DIM,
     MAX_VANTAGE_POINTS,
     VANTAGE_FEAT_DIM,
@@ -428,9 +429,9 @@ def collect_leader_bc_dataset(
     else:
         dataset = {
             "leader_self": torch.zeros((0, LEADER_SELF_DIM), dtype=torch.float32),
-            "leader_ally_feats": torch.zeros((0, max_n, ENTITY_FEAT_DIM), dtype=torch.float32),
+            "leader_ally_feats": torch.zeros((0, max_n, LEADER_ENTITY_FEAT_DIM), dtype=torch.float32),
             "leader_ally_mask": torch.zeros((0, max_n), dtype=torch.bool),
-            "leader_enemy_feats": torch.zeros((0, max_a, ENTITY_FEAT_DIM), dtype=torch.float32),
+            "leader_enemy_feats": torch.zeros((0, max_a, LEADER_ENTITY_FEAT_DIM), dtype=torch.float32),
             "leader_enemy_mask": torch.zeros((0, max_a), dtype=torch.bool),
             "leader_vantage_feats": torch.zeros((0, MAX_VANTAGE_POINTS, VANTAGE_FEAT_DIM), dtype=torch.float32),
             "leader_vantage_mask": torch.zeros((0, MAX_VANTAGE_POINTS), dtype=torch.bool),
@@ -726,7 +727,15 @@ def run_training(
     dev = torch.device(device)
     battle_cfg = cfg if cfg is not None else BattleConfig(ideal_broadcast=ideal_broadcast, hidden_dim=hidden_dim)
     trainer = TeamMAPPOTrainer(battle_cfg, device=dev)
-    pool = PFSPOpponentPool(battle_cfg.hidden_dim, battle_cfg.num_heads, seed=seed + 7, arena_half=battle_cfg.arena_half)
+    pool = PFSPOpponentPool(
+        battle_cfg.hidden_dim,
+        battle_cfg.num_heads,
+        seed=seed + 7,
+        arena_half=battle_cfg.arena_half,
+        max_cache_age=battle_cfg.max_cache_age,
+        min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
+        scripted_leader_ttl=battle_cfg.scripted_leader_ttl,
+    )
 
     if stage == "all":
         stages_to_run = (1, 2, 3, 4) if int(league_generations) > 0 else (1, 2, 3)
@@ -783,7 +792,12 @@ def run_training(
             "(or run --stage all --league-generations G)."
         )
 
-    scripted_leader = ScriptedLeaderPolicy(active_scripted_style, arena_half=battle_cfg.arena_half)
+    scripted_leader = ScriptedLeaderPolicy(
+        active_scripted_style,
+        arena_half=battle_cfg.arena_half,
+        max_cache_age=battle_cfg.max_cache_age,
+        scripted_leader_ttl=battle_cfg.scripted_leader_ttl,
+    )
 
     # Pre-build persistent envs per scale (auto_reset=False for exact bootstrap & cross-rollout continuation)
     envs = {}
@@ -1488,6 +1502,8 @@ def run_training(
                         score=float(ev["score"]),
                         eval_signature=str(ev["eval_signature"]),
                         metrics=rec,
+                        max_cache_age=battle_cfg.max_cache_age,
+                        min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
                     )
 
     # Always preserve Stage 3's own peak checkpoint and H2H comparison (even if Stage 2 won overall canonical)
@@ -1605,7 +1621,12 @@ def run_training(
             main_ref_l = main_ref_snap["leader_actor"]
             with torch.device("meta"):
                 _mf = FollowerHybridActor(hidden_dim=battle_cfg.hidden_dim, num_heads=battle_cfg.num_heads, init_weights=False)
-                _ml = LeaderActor(hidden_dim=battle_cfg.hidden_dim, init_weights=False)
+                _ml = LeaderActor(
+                    hidden_dim=battle_cfg.hidden_dim,
+                    max_cache_age=battle_cfg.max_cache_age,
+                    min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
+                    init_weights=False,
+                )
             ref_f_mod = _mf.to_empty(device="cpu")
             ref_l_mod = _ml.to_empty(device="cpu")
             ref_f_mod.load_state_dict(main_ref_f, strict=True)
@@ -2081,6 +2102,8 @@ def run_training(
                 anchor_win_rate=float(ev_best["anchor_win_rate"]),
                 min_anchor_floor=float(promote_min_anchor_floor),
                 allow_schema_upgrade=bool(allow_schema_upgrade),
+                max_cache_age=battle_cfg.max_cache_age,
+                min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
             )
         print(f"Canonical checkpoint result: {canon_res}", flush=True)
 

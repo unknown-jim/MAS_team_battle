@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import torch
 
-from mas_battle.config import BattleConfig, LEADER_SELF_DIM, MAX_VANTAGE_POINTS, VANTAGE_FEAT_DIM
+from mas_battle.config import BattleConfig, LEADER_ENTITY_FEAT_DIM, LEADER_SELF_DIM, MAX_VANTAGE_POINTS, VANTAGE_FEAT_DIM
 from mas_battle.env import BatchedTeamBattleEnv
 from mas_battle.mappo import (
     TeamMAPPOTrainer,
@@ -32,9 +32,13 @@ class Stage3UpgradeTests(unittest.TestCase):
         actor.eval()
         B = 4
         l_self = torch.randn(B, LEADER_SELF_DIM)
-        af6 = torch.randn(B, 6, 10)
+        af6 = torch.randn(B, 6, LEADER_ENTITY_FEAT_DIM)
+        af6[..., 10] = 0.0
+        af6[..., 11] = 1.0
         am6 = torch.tensor([[True, True, False, True, False, False]] * B)
-        ef7 = torch.randn(B, 7, 10)
+        ef7 = torch.randn(B, 7, LEADER_ENTITY_FEAT_DIM)
+        ef7[..., 10] = 0.0
+        ef7[..., 11] = 1.0
         em7 = torch.tensor([[True, False, True, False, True, False, False]] * B)
         vf = torch.randn(B, MAX_VANTAGE_POINTS, VANTAGE_FEAT_DIM)
         vm = torch.tensor([[True, True, True, False, False, False]] * B)
@@ -54,9 +58,9 @@ class Stage3UpgradeTests(unittest.TestCase):
             self.assertLess((a - b).abs().max().item(), 1e-6)
 
         # Zero-pad N=6 -> N=10 with mask=False: outputs must match within 1e-6
-        af10 = torch.cat([af6, torch.zeros(B, 4, 10)], dim=1)
+        af10 = torch.cat([af6, torch.zeros(B, 4, LEADER_ENTITY_FEAT_DIM)], dim=1)
         am10 = torch.cat([am6, torch.zeros(B, 4, dtype=torch.bool)], dim=1)
-        ef11 = torch.cat([ef7, torch.zeros(B, 4, 10)], dim=1)
+        ef11 = torch.cat([ef7, torch.zeros(B, 4, LEADER_ENTITY_FEAT_DIM)], dim=1)
         em11 = torch.cat([em7, torch.zeros(B, 4, dtype=torch.bool)], dim=1)
 
         mm10, mls10, wm10, wls10 = actor.distribution_params(l_self, af10, am10, ef11, em11, vf, vm)

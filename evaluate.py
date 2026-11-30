@@ -13,6 +13,7 @@ import torch
 
 from mas_battle.config import BattleConfig, DEFAULT_DEVICE, canonical_best_model_path
 from mas_battle.league import read_league_pool_entries
+from mas_battle.mappo import _read_team_checkpoint
 from mas_battle.self_play import JointTeamPolicy, evaluate_matchup
 from mas_battle.visualize import render_battle_gif, render_battle_keyframes
 
@@ -35,8 +36,31 @@ def evaluate_checkpoint_suite(
     pool_games: int = 8,
 ) -> Dict[str, object]:
     """Run comprehensive multi-scale + paired Gossip vs Ideal Broadcast evaluation."""
-    base_cfg = cfg if cfg is not None else BattleConfig(ideal_broadcast=False)
     dev = torch.device(device)
+    if cfg is None:
+        ckpt_hdr = _read_team_checkpoint(ckpt_path, map_location="cpu")
+        c_max_age = int(ckpt_hdr["max_cache_age"])
+        c_min_ttl = float(ckpt_hdr["min_adaptive_ttl"])
+        base_cfg = BattleConfig(
+            ideal_broadcast=False,
+            max_cache_age=c_max_age,
+            min_adaptive_ttl=c_min_ttl,
+            scripted_leader_ttl=min(float(BattleConfig.scripted_leader_ttl), float(c_max_age)),
+        )
+    else:
+        base_cfg = cfg
+
+    # Validate & materialize main checkpoint upfront against base_cfg TTL contract (fails before any work if mismatched!)
+    policy_gossip = JointTeamPolicy.from_checkpoint(
+        ckpt_path,
+        device=dev,
+        ideal_broadcast=False,
+        policy_id="learner_gossip",
+        arena_half=base_cfg.arena_half,
+        expected_max_cache_age=base_cfg.max_cache_age,
+        expected_min_adaptive_ttl=base_cfg.min_adaptive_ttl,
+        scripted_leader_ttl=base_cfg.scripted_leader_ttl,
+    )
 
     # Validate & materialize explicit pool_dir UPFRONT (under lock, zero-RNG, before expensive anchor eval!)
     loaded_pool_policies: Optional[List[Tuple[dict, JointTeamPolicy]]] = None
@@ -55,12 +79,12 @@ def evaluate_checkpoint_suite(
                 policy_id=eid,
                 arena_half=base_cfg.arena_half,
                 source_label=f"{pool_dir}:{rec['filename']}",
+                expected_max_cache_age=base_cfg.max_cache_age,
+                expected_min_adaptive_ttl=base_cfg.min_adaptive_ttl,
+                scripted_leader_ttl=base_cfg.scripted_leader_ttl,
             )
             loaded_pool_policies.append((rec, opp_p))
 
-    policy_gossip = JointTeamPolicy.from_checkpoint(
-        ckpt_path, device=dev, ideal_broadcast=False, policy_id="learner_gossip", arena_half=base_cfg.arena_half
-    )
     anchors = ("balanced", "aggressive", "defensive")
 
     scale_reports: List[dict] = []
@@ -68,10 +92,19 @@ def evaluate_checkpoint_suite(
 
     for s_idx, n in enumerate(scales):
         per_anchor = {}
-        wrs, kos, srs, margins, comms, dels, covs, ages, heals, dmgs, lens, vps, col_fbs = ([] for _ in range(13))
+        wrs, kos, srs, margins, comms, dels, up_dels, dir_es, rel_es, rel_as, covs, ages, heals, dmgs, lens, vps, col_fbs = ([] for _ in range(17))
+        rel_age_num = 0.0
+        rel_age_den = 0.0
+        ttl_a_vals: List[float] = []
+        ttl_e_vals: List[float] = []
         max_pen_scale = 0.0
         for a_idx, style in enumerate(anchors):
-            opp = JointTeamPolicy.scripted(style, arena_half=base_cfg.arena_half)
+            opp = JointTeamPolicy.scripted(
+                style,
+                arena_half=base_cfg.arena_half,
+                max_cache_age=base_cfg.max_cache_age,
+                scripted_leader_ttl=base_cfg.scripted_leader_ttl,
+            )
             want_replay = (replay_gif_path is not None or keyframes_png_path is not None) and (n == replay_scale) and (style == "balanced") and (not replay_frames)
             res = evaluate_matchup(
                 policy_gossip, opp,
@@ -93,6 +126,17 @@ def evaluate_checkpoint_suite(
             margins.append(res["mean_hp_margin"])
             comms.append(res["mean_comm_attempt_rate"])
             dels.append(res["mean_comm_delivery_rate"])
+            up_dels.append(res["mean_uplink_delivery_rate"])
+            dir_es.append(res["mean_direct_enemies"])
+            rel_es.append(res["mean_relayed_enemies"])
+            rel_as.append(res["mean_relayed_allies"])
+            if res["mean_relayed_age"] is not None and res["total_relayed_slots"] > 0:
+                rel_age_num += float(res["mean_relayed_age"]) * float(res["total_relayed_slots"])
+                rel_age_den += float(res["total_relayed_slots"])
+            if res["mean_leader_ttl_ally"] is not None:
+                ttl_a_vals.append(float(res["mean_leader_ttl_ally"]))
+            if res["mean_leader_ttl_enemy"] is not None:
+                ttl_e_vals.append(float(res["mean_leader_ttl_enemy"]))
             covs.append(res["mean_cmd_coverage"])
             ages.append(res["mean_cmd_age"])
             heals.append(res["mean_healing_done"])
@@ -111,6 +155,13 @@ def evaluate_checkpoint_suite(
             "mean_hp_margin": float(np.mean(margins)),
             "mean_comm_attempt_rate": float(np.mean(comms)),
             "mean_comm_delivery_rate": float(np.mean(dels)),
+            "mean_uplink_delivery_rate": float(np.mean(up_dels)),
+            "mean_direct_enemies": float(np.mean(dir_es)),
+            "mean_relayed_enemies": float(np.mean(rel_es)),
+            "mean_relayed_allies": float(np.mean(rel_as)),
+            "mean_relayed_age": float(rel_age_num / rel_age_den) if rel_age_den > 0.0 else None,
+            "mean_leader_ttl_ally": float(np.mean(ttl_a_vals)) if ttl_a_vals else None,
+            "mean_leader_ttl_enemy": float(np.mean(ttl_e_vals)) if ttl_e_vals else None,
             "mean_cmd_coverage": float(np.mean(covs)),
             "mean_cmd_age": float(np.mean(ages)),
             "mean_healing_done": float(np.mean(heals)),
@@ -123,11 +174,23 @@ def evaluate_checkpoint_suite(
         })
 
     # Paired transmission ablation (P1-2): preserve ALL caller base_cfg fields, toggling ONLY ideal_broadcast
-    opp_bal = JointTeamPolicy.scripted("balanced", arena_half=base_cfg.arena_half)
+    opp_bal = JointTeamPolicy.scripted(
+        "balanced",
+        arena_half=base_cfg.arena_half,
+        max_cache_age=base_cfg.max_cache_age,
+        scripted_leader_ttl=base_cfg.scripted_leader_ttl,
+    )
     cfg_gossip = replace(base_cfg, ideal_broadcast=False)
     cfg_ideal = replace(base_cfg, ideal_broadcast=True)
     policy_ideal = JointTeamPolicy.from_checkpoint(
-        ckpt_path, device=dev, ideal_broadcast=True, policy_id="learner_ideal", arena_half=base_cfg.arena_half
+        ckpt_path,
+        device=dev,
+        ideal_broadcast=True,
+        policy_id="learner_ideal",
+        arena_half=base_cfg.arena_half,
+        expected_max_cache_age=base_cfg.max_cache_age,
+        expected_min_adaptive_ttl=base_cfg.min_adaptive_ttl,
+        scripted_leader_ttl=base_cfg.scripted_leader_ttl,
     )
 
     ab_gossip = evaluate_matchup(

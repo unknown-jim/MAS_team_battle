@@ -55,7 +55,7 @@ from train import collect_on_policy_rollout, run_training
 class V4LargeMapLeagueTests(unittest.TestCase):
     def test_40m_large_map_geometry_vantage_spread_small_arena_and_450_horizon(self):
         cfg = BattleConfig()
-        self.assertEqual(OBS_VERSION, 4)
+        self.assertGreaterEqual(OBS_VERSION, 4)
         self.assertEqual(cfg.arena_half, 20.0)
         self.assertEqual(cfg.max_steps, 450)
         self.assertEqual(cfg.vantage_min_count, 3)

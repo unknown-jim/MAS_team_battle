@@ -210,6 +210,10 @@ class V3VantageFOVCollisionTests(unittest.TestCase):
         env_b.known_cmd_seq[:, 0, 1:] = 1
         env_b.bcast_cmd_seq[:, 0, 1:] = 0
         env_b.prev_comm_adj.copy_(env_b._compute_comm_adj(env_b.pos, env_b.alive, env_b._leader_on_vantage(env_b.pos, env_b.alive)))
+        # Sync direct FOV beliefs cleanly for the manually-constructed fixture (get_observations stays pure/read-only)
+        env_b.bel_ally_tick.fill_(-1)
+        env_b.bel_enemy_tick.fill_(-1)
+        env_b._refresh_direct_beliefs()
 
         obs_b = env_b.get_observations()
         # Vision boost check: env 0 sees ally 2 & enemy 1 at dist ~11.1; env 1 does NOT!
@@ -262,6 +266,9 @@ class V3VantageFOVCollisionTests(unittest.TestCase):
         env.pos[0, 0, 6] = torch.tensor([6.5, 5.0])   # Distant ally (out of FOV!)
         for k_e in range(7):
             env.pos[0, 1, k_e] = torch.tensor([7.0, -6.0 + 1.8 * k_e])  # All enemies out of FOV!
+        env.bel_ally_tick.fill_(-1)
+        env.bel_enemy_tick.fill_(-1)
+        env._refresh_direct_beliefs()
 
         obs_a = env.get_observations()
         # All invalid skill_cand_ids must be sentinel -1
@@ -277,6 +284,7 @@ class V3VantageFOVCollisionTests(unittest.TestCase):
         env.vel[0, 1, 1] = torch.tensor([-2.0, 1.0])
         env.hp[0, 1, 1] = 5.0
         env.alive[0, 1, 1] = False
+        env._refresh_direct_beliefs()
         obs_b = env.get_observations()
 
         for k in ("leader_self", "leader_ally_feats", "leader_ally_mask", "leader_enemy_feats", "leader_enemy_mask", "leader_vantage_feats", "leader_vantage_mask"):
@@ -302,8 +310,9 @@ class V3VantageFOVCollisionTests(unittest.TestCase):
         self.assertTrue(torch.equal(act_na["leader_wp"], act_nb["leader_wp"]))
         self.assertTrue(torch.equal(act_na["follower_move"][0, 0], act_nb["follower_move"][0, 0]))
 
-        # Positive control: move Red enemy 2 INSIDE both FOVs -> must immediately appear in masks!
+        # Positive control: move Red enemy 2 INSIDE both FOVs and refresh direct sensing -> must immediately appear in masks!
         env.pos[0, 1, 2] = torch.tensor([-3.0, 0.0])  # dist 5.0 from Leader, 3.5 from Follower 1
+        env._refresh_direct_beliefs()
         obs_c = env.get_observations()
         self.assertTrue(bool(obs_c["leader_enemy_mask"][0, 0, 2].item()))
         self.assertGreater(float(obs_c["enemy_ctx"][0, 0, 0, 0, 9].item()), 0.5)

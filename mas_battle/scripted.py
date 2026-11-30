@@ -22,24 +22,48 @@ class ScriptedLeaderPolicy:
     - "defensive": Prefers safer backline vantage points, holds tighter formation near leader.
     """
 
-    def __init__(self, style: str = "balanced", arena_half: float = BattleConfig.arena_half):
+    def __init__(
+        self,
+        style: str = "balanced",
+        arena_half: float = BattleConfig.arena_half,
+        *,
+        max_cache_age: int = BattleConfig.max_cache_age,
+        scripted_leader_ttl: float = BattleConfig.scripted_leader_ttl,
+    ):
         if style not in ("balanced", "aggressive", "defensive"):
             raise ValueError(f"Unknown leader style: {style}")
+        if isinstance(max_cache_age, bool) or not isinstance(max_cache_age, int) or max_cache_age < 1:
+            raise ValueError(f"max_cache_age must be an int >= 1, got {max_cache_age!r}")
+        if (
+            isinstance(scripted_leader_ttl, bool)
+            or not isinstance(scripted_leader_ttl, (int, float))
+            or not (0.0 < float(scripted_leader_ttl) <= float(max_cache_age))
+        ):
+            raise ValueError(
+                f"scripted_leader_ttl ({scripted_leader_ttl!r}) must be in (0, max_cache_age={max_cache_age}]"
+            )
         self.style = style
         self.arena_half = float(arena_half)
+        self.max_cache_age = int(max_cache_age)
+        self.scripted_leader_ttl = float(scripted_leader_ttl)
 
     @torch.no_grad()
     def act(self, obs: dict, team: int) -> Tuple[torch.Tensor, torch.Tensor]:
         l_self = obs["leader_self"][:, team]              # (E, 15)
-        l_ally = obs["leader_ally_feats"][:, team]        # (E, N, 10)
-        l_ally_m = obs["leader_ally_mask"][:, team]       # (E, N)
-        l_enemy = obs["leader_enemy_feats"][:, team]      # (E, A, 10)
-        l_enemy_m = obs["leader_enemy_mask"][:, team]     # (E, A)
+        l_ally = obs["leader_ally_feats"][:, team]        # (E, N, 12)
+        l_ally_m_raw = obs["leader_ally_mask"][:, team]   # (E, N)
+        l_enemy = obs["leader_enemy_feats"][:, team]      # (E, A, 12)
+        l_enemy_m_raw = obs["leader_enemy_mask"][:, team] # (E, A)
         l_vp = obs["leader_vantage_feats"][:, team]       # (E, MAX_VP, 5)
         l_vp_m = obs["leader_vantage_mask"][:, team]      # (E, MAX_VP)
         E = l_self.shape[0]
         device = l_self.device
         ah = self.arena_half
+
+        # Heuristic freshness filter (never mutates obs masks): keep direct sightings OR age <= scripted_leader_ttl
+        ttl_norm_thresh = float(self.scripted_leader_ttl) / float(self.max_cache_age) + 1e-6
+        l_ally_m = l_ally_m_raw & ((l_ally[..., 11] > 0.5) | (l_ally[..., 10] <= ttl_norm_thresh))
+        l_enemy_m = l_enemy_m_raw & ((l_enemy[..., 11] > 0.5) | (l_enemy[..., 10] <= ttl_norm_thresh))
 
         l_pos = l_self[:, 0:2] * ah  # canonical coords in [-ah, ah]
 

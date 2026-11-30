@@ -33,6 +33,7 @@ from .mappo import (
     _checkpoint_schema,
     _fsync_dir,
     _read_file_bytes_exact,
+    _resolve_ttl_contract,
     _serialize_and_validate_checkpoint_payload,
     _to_builtin_primitive,
     _valid_arch_dims,
@@ -227,6 +228,8 @@ def _verify_existing_pool_entries_locked(pool_path: Path) -> List[Tuple[dict, di
             raise ValueError(f"League entry {eid!r} leader_style mismatch between manifest and payload")
         if ckpt.get("hidden_dim") != rec.get("hidden_dim") or ckpt.get("num_heads") != rec.get("num_heads"):
             raise ValueError(f"League entry {eid!r} architecture dims mismatch between manifest and payload")
+        if ckpt.get("max_cache_age") != rec.get("max_cache_age") or float(ckpt.get("min_adaptive_ttl")) != float(rec.get("min_adaptive_ttl")):
+            raise ValueError(f"League entry {eid!r} TTL contract mismatch between manifest and payload")
         if ckpt.get("league_role") != rec.get("role"):
             raise ValueError(
                 f"League entry {eid!r} role mismatch: manifest={rec.get('role')!r} vs payload={ckpt.get('league_role')!r}"
@@ -311,6 +314,8 @@ def save_league_pool_entry(
     eval_signature: str = "",
     base_protocol_signature: str = "",
     metrics: Optional[dict] = None,
+    max_cache_age: Optional[int] = None,
+    min_adaptive_ttl: Optional[float] = None,
 ) -> dict:
     """Atomically archive an immutable content-addressed snapshot into `pool_dir`."""
     eid = _validate_entry_id(entry_id)
@@ -342,13 +347,20 @@ def save_league_pool_entry(
     ):
         raise ValueError(f"League entry league_score_rate must be finite or None, got {league_score_rate!r}")
 
+    eff_max_age, eff_min_ttl = _resolve_ttl_contract(leader_actor, leader_kind, max_cache_age, min_adaptive_ttl)
     f_state_cpu = {k: v.detach().cpu().clone() for k, v in follower_actor.state_dict().items()}
     l_state_cpu = (
         {k: v.detach().cpu().clone() for k, v in leader_actor.state_dict().items()}
         if leader_kind == "learned" and leader_actor is not None
         else None
     )
-    _validate_actor_buffers(f_state_cpu, l_state_cpu, leader_kind=leader_kind)
+    _validate_actor_buffers(
+        f_state_cpu,
+        l_state_cpu,
+        leader_kind=leader_kind,
+        max_cache_age=eff_max_age,
+        min_adaptive_ttl=eff_min_ttl,
+    )
 
     clean_metrics = {}
     if isinstance(metrics, dict):
@@ -358,7 +370,13 @@ def save_league_pool_entry(
                 clean_metrics[str(k)] = coerced
 
     payload = {
-        **_checkpoint_schema(follower_actor, leader_kind),
+        **_checkpoint_schema(
+            follower_actor,
+            leader_kind,
+            leader_actor=leader_actor,
+            max_cache_age=eff_max_age,
+            min_adaptive_ttl=eff_min_ttl,
+        ),
         "leader_style": str(leader_style),
         "follower": f_state_cpu,
         "leader": l_state_cpu,
@@ -387,6 +405,8 @@ def save_league_pool_entry(
         "leader_style": str(leader_style),
         "hidden_dim": int(follower_actor.hidden_dim),
         "num_heads": int(follower_actor.num_heads),
+        "max_cache_age": int(eff_max_age),
+        "min_adaptive_ttl": float(eff_min_ttl),
         "elo": float(elo),
         "anchor_win_rate": float(anchor_win_rate),
         "league_score_rate": None if league_score_rate is None else float(league_score_rate),
@@ -484,6 +504,13 @@ def load_league_pool_into_pfsp(
             raise ValueError(
                 f"League pool entry {rec['entry_id']!r} dims ({h}, {nh}) do not match "
                 f"PFSP pool dims ({pfsp_pool.hidden_dim}, {pfsp_pool.num_heads})"
+            )
+        c_max_age = int(ckpt["max_cache_age"])
+        c_min_ttl = float(ckpt["min_adaptive_ttl"])
+        if c_max_age != pfsp_pool.max_cache_age or c_min_ttl != pfsp_pool.min_adaptive_ttl:
+            raise ValueError(
+                f"League pool entry {rec['entry_id']!r} TTL contract ({c_max_age}, {c_min_ttl!r}) "
+                f"does not match PFSP pool ({pfsp_pool.max_cache_age}, {pfsp_pool.min_adaptive_ttl!r})"
             )
         l_kind = str(ckpt["leader_kind"])
         expected_schema = pfsp_pool._expected_snapshot_schema(l_kind)

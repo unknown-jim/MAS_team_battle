@@ -90,7 +90,11 @@ class EnvInvariantTests(unittest.TestCase):
         self.assertAlmostEqual(float(env.vel[0, 1, 1, 0].item()), 0.0, places=5)
 
     def test_single_command_clock_multihop_gossip_age_and_dead_link_break(self):
-        cfg = BattleConfig(comm_radius=4.0, leader_cmd_interval=10, max_silent_steps=15)
+        # Isolate downlink command-clock relay from uplink vision triggers
+        cfg = BattleConfig(
+            comm_radius=4.0, leader_cmd_interval=10, max_silent_steps=15,
+            uplink_enemy_weight=0.0, uplink_ally_weight=0.0,
+        )
         env = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg, device="cpu", auto_reset=False)
         env.reset(seed=1)
         # Keep vantage points away from Leader at (0,0) so base comm_radius=4.0 applies cleanly
@@ -153,7 +157,11 @@ class EnvInvariantTests(unittest.TestCase):
         self.assertEqual(int(env.known_cmd_seq[0, 0, 2].item()), 1)
 
     def test_strict_threshold_equality_does_not_trigger(self):
-        cfg = BattleConfig(comm_radius=5.0, cmd_relay_weight=0.35, theta_min=0.05, theta_max=0.50, max_silent_steps=50)
+        # Isolate exact delta == theta == 0.35 check from uplink intel boosts
+        cfg = BattleConfig(
+            comm_radius=5.0, cmd_relay_weight=0.35, theta_min=0.05, theta_max=0.50,
+            max_silent_steps=50, uplink_enemy_weight=0.0, uplink_ally_weight=0.0,
+        )
         env = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg, device="cpu", auto_reset=False)
         env.reset(seed=2)
         # Keep non-overlapping reset positions so collision solver causes zero displacement (delta_pv == 0)

@@ -18,12 +18,21 @@ from .config import (
     K_CTX_ALLIES,
     K_CTX_ENEMIES,
     K_SKILL_CANDS,
+    LEADER_ENTITY_FEAT_DIM,
     MAX_VANTAGE_POINTS,
     OBS_LAYOUT,
     OBS_VERSION,
 )
 from .env import BatchedTeamBattleEnv
-from .mappo import _module_weights_loadable, _read_team_checkpoint, _valid_arch_dims, _validate_actor_buffers
+from .mappo import (
+    CheckpointSchemaMismatchError,
+    _module_weights_loadable,
+    _read_team_checkpoint,
+    _resolve_ttl_contract,
+    _valid_arch_dims,
+    _valid_ttl_contract,
+    _validate_actor_buffers,
+)
 from .networks import FollowerHybridActor, LeaderActor
 from .scripted import ScriptedFollowerPolicy, ScriptedLeaderPolicy
 
@@ -110,12 +119,25 @@ class JointTeamPolicy:
         style: str = "balanced",
         policy_id: Optional[str] = None,
         arena_half: float = BattleConfig.arena_half,
+        *,
+        max_cache_age: int = BattleConfig.max_cache_age,
+        scripted_leader_ttl: Optional[float] = None,
     ) -> "JointTeamPolicy":
+        eff_sttl = (
+            min(float(BattleConfig.scripted_leader_ttl), float(max_cache_age))
+            if scripted_leader_ttl is None
+            else float(scripted_leader_ttl)
+        )
         return cls(
             policy_id=policy_id or f"scripted_{style}",
             leader_kind="scripted",
             follower_kind="scripted",
-            scripted_leader=ScriptedLeaderPolicy(style, arena_half=arena_half),
+            scripted_leader=ScriptedLeaderPolicy(
+                style,
+                arena_half=arena_half,
+                max_cache_age=int(max_cache_age),
+                scripted_leader_ttl=eff_sttl,
+            ),
             scripted_follower=ScriptedFollowerPolicy(style, arena_half=arena_half),
         )
 
@@ -129,6 +151,9 @@ class JointTeamPolicy:
         policy_id: Optional[str] = None,
         arena_half: float = BattleConfig.arena_half,
         source_label: str = "<ckpt>",
+        expected_max_cache_age: Optional[int] = None,
+        expected_min_adaptive_ttl: Optional[float] = None,
+        scripted_leader_ttl: Optional[float] = None,
     ) -> "JointTeamPolicy":
         """Materialize a JointTeamPolicy from an already-validated checkpoint dict with ZERO CPU RNG mutation."""
         dev = torch.device(device)
@@ -144,6 +169,27 @@ class JointTeamPolicy:
         l_style = ckpt.get("leader_style")
         if l_style not in ("balanced", "aggressive", "defensive"):
             raise ValueError(f"Invalid checkpoint leader_style: {l_style!r}")
+        ckpt_max_age = ckpt.get("max_cache_age")
+        ckpt_min_ttl = ckpt.get("min_adaptive_ttl")
+        if not _valid_ttl_contract(ckpt_max_age, ckpt_min_ttl):
+            raise CheckpointSchemaMismatchError(
+                f"Invalid checkpoint TTL contract in {source_label}: max={ckpt_max_age!r}, min={ckpt_min_ttl!r}"
+            )
+        if expected_max_cache_age is not None and int(ckpt_max_age) != int(expected_max_cache_age):
+            raise CheckpointSchemaMismatchError(
+                f"Checkpoint max_cache_age ({ckpt_max_age}) conflicts with expected ({expected_max_cache_age}): {source_label}"
+            )
+        if expected_min_adaptive_ttl is not None and float(ckpt_min_ttl) != float(expected_min_adaptive_ttl):
+            raise CheckpointSchemaMismatchError(
+                f"Checkpoint min_adaptive_ttl ({ckpt_min_ttl!r}) conflicts with expected ({expected_min_adaptive_ttl!r}): {source_label}"
+            )
+        _validate_actor_buffers(
+            ckpt.get("follower"),
+            ckpt.get("leader"),
+            leader_kind=l_kind,
+            max_cache_age=int(ckpt_max_age),
+            min_adaptive_ttl=float(ckpt_min_ttl),
+        )
 
         with torch.device("meta"):
             tmp_f = FollowerHybridActor(hidden_dim=h, num_heads=nh, init_weights=False)
@@ -158,7 +204,12 @@ class JointTeamPolicy:
         s_leader = None
         if l_kind == "learned":
             with torch.device("meta"):
-                tmp_l = LeaderActor(hidden_dim=h, init_weights=False)
+                tmp_l = LeaderActor(
+                    hidden_dim=h,
+                    max_cache_age=int(ckpt_max_age),
+                    min_adaptive_ttl=float(ckpt_min_ttl),
+                    init_weights=False,
+                )
             l_actor = tmp_l.to_empty(device="cpu")
             if not _module_weights_loadable(ckpt.get("leader"), l_actor):
                 raise ValueError(f"Checkpoint leader weights failed strict validation: {source_label}")
@@ -166,7 +217,17 @@ class JointTeamPolicy:
             l_actor = l_actor.to(dev)
             l_actor.eval()
         else:
-            s_leader = ScriptedLeaderPolicy(str(l_style), arena_half=arena_half)
+            eff_sttl = (
+                min(float(BattleConfig.scripted_leader_ttl), float(ckpt_max_age))
+                if scripted_leader_ttl is None
+                else float(scripted_leader_ttl)
+            )
+            s_leader = ScriptedLeaderPolicy(
+                str(l_style),
+                arena_half=arena_half,
+                max_cache_age=int(ckpt_max_age),
+                scripted_leader_ttl=eff_sttl,
+            )
 
         return cls(
             policy_id=policy_id or f"ckpt_{l_kind}",
@@ -187,8 +248,16 @@ class JointTeamPolicy:
         ideal_broadcast: bool = False,
         policy_id: Optional[str] = None,
         arena_half: float = BattleConfig.arena_half,
+        expected_max_cache_age: Optional[int] = None,
+        expected_min_adaptive_ttl: Optional[float] = None,
+        scripted_leader_ttl: Optional[float] = None,
     ) -> "JointTeamPolicy":
-        ckpt = _read_team_checkpoint(path, map_location="cpu")
+        ckpt = _read_team_checkpoint(
+            path,
+            map_location="cpu",
+            expected_max_cache_age=expected_max_cache_age,
+            expected_min_adaptive_ttl=expected_min_adaptive_ttl,
+        )
         return cls.from_checkpoint_dict(
             ckpt,
             device=device,
@@ -196,6 +265,9 @@ class JointTeamPolicy:
             policy_id=policy_id,
             arena_half=arena_half,
             source_label=str(path),
+            expected_max_cache_age=expected_max_cache_age,
+            expected_min_adaptive_ttl=expected_min_adaptive_ttl,
+            scripted_leader_ttl=scripted_leader_ttl,
         )
 
 
@@ -232,14 +304,26 @@ class PFSPOpponentPool:
         anchor_prob: float = 0.25,
         seed: int = 42,
         arena_half: float = BattleConfig.arena_half,
+        max_cache_age: int = BattleConfig.max_cache_age,
+        min_adaptive_ttl: float = BattleConfig.min_adaptive_ttl,
+        scripted_leader_ttl: Optional[float] = None,
     ):
         if not _valid_arch_dims(hidden_dim, num_heads):
             raise ValueError(f"Invalid pool dims: hidden_dim={hidden_dim!r}, num_heads={num_heads!r}")
+        if not _valid_ttl_contract(max_cache_age, min_adaptive_ttl):
+            raise ValueError(f"Invalid pool TTL contract: max_cache_age={max_cache_age!r}, min_adaptive_ttl={min_adaptive_ttl!r}")
         self.hidden_dim = int(hidden_dim)
         self.num_heads = int(num_heads)
         self.max_snapshots = int(max_snapshots)
         self.anchor_prob = float(anchor_prob)
         self.arena_half = float(arena_half)
+        self.max_cache_age = int(max_cache_age)
+        self.min_adaptive_ttl = float(min_adaptive_ttl)
+        self.scripted_leader_ttl = (
+            min(float(BattleConfig.scripted_leader_ttl), float(self.max_cache_age))
+            if scripted_leader_ttl is None
+            else float(scripted_leader_ttl)
+        )
         self.rng = np.random.default_rng(seed)
         self.entries: List[PFSPPoolEntry] = []
 
@@ -271,7 +355,10 @@ class PFSPOpponentPool:
             "k_ctx_allies": int(K_CTX_ALLIES),
             "k_ctx_enemies": int(K_CTX_ENEMIES),
             "k_skill_cands": int(K_SKILL_CANDS),
+            "leader_entity_feat_dim": int(LEADER_ENTITY_FEAT_DIM),
             "max_vantage_points": int(MAX_VANTAGE_POINTS),
+            "max_cache_age": int(self.max_cache_age),
+            "min_adaptive_ttl": float(self.min_adaptive_ttl),
             "leader_kind": str(leader_kind),
         }
 
@@ -323,7 +410,13 @@ class PFSPOpponentPool:
             if leader_kind == "learned" and leader_actor is not None
             else None
         )
-        _validate_actor_buffers(f_state, l_state, leader_kind=leader_kind)
+        _validate_actor_buffers(
+            f_state,
+            l_state,
+            leader_kind=leader_kind,
+            max_cache_age=self.max_cache_age,
+            min_adaptive_ttl=self.min_adaptive_ttl,
+        )
         sha_str = str(sha256)
         if not sha_str:
             from .mappo import _weights_digest_sha256
@@ -506,7 +599,13 @@ class PFSPOpponentPool:
                 raise ValueError(f"Scripted PFSP anchor {entry.policy_id!r} must not carry a learned schema: {entry.schema!r}")
             if entry.follower_style not in ("balanced", "aggressive", "defensive"):
                 raise ValueError(f"Invalid PFSP entry follower_style: {entry.follower_style!r}")
-            return JointTeamPolicy.scripted(entry.follower_style, policy_id=entry.policy_id, arena_half=self.arena_half)
+            return JointTeamPolicy.scripted(
+                entry.follower_style,
+                policy_id=entry.policy_id,
+                arena_half=self.arena_half,
+                max_cache_age=self.max_cache_age,
+                scripted_leader_ttl=self.scripted_leader_ttl,
+            )
         if entry.follower_kind != "learned":
             raise ValueError(f"Invalid PFSP entry follower_kind: {entry.follower_kind!r}")
 
@@ -517,7 +616,13 @@ class PFSPOpponentPool:
                 f"Cannot materialize incompatible PFSP entry {entry.policy_id!r}: "
                 f"schema={entry.schema!r} does not match {expected_schema!r}"
             )
-        _validate_actor_buffers(entry.follower_state, entry.leader_state, leader_kind=entry.leader_kind)
+        _validate_actor_buffers(
+            entry.follower_state,
+            entry.leader_state,
+            leader_kind=entry.leader_kind,
+            max_cache_age=self.max_cache_age,
+            min_adaptive_ttl=self.min_adaptive_ttl,
+        )
 
         with torch.device("meta"):
             tmp_f = FollowerHybridActor(hidden_dim=self.hidden_dim, num_heads=self.num_heads, init_weights=False)
@@ -533,7 +638,12 @@ class PFSPOpponentPool:
         s_leader = None
         if entry.leader_kind == "learned":
             with torch.device("meta"):
-                tmp_l = LeaderActor(hidden_dim=self.hidden_dim, init_weights=False)
+                tmp_l = LeaderActor(
+                    hidden_dim=self.hidden_dim,
+                    max_cache_age=self.max_cache_age,
+                    min_adaptive_ttl=self.min_adaptive_ttl,
+                    init_weights=False,
+                )
             l_actor = tmp_l.to_empty(device="cpu")
             assert entry.leader_state is not None
             if not _module_weights_loadable(entry.leader_state, l_actor):
@@ -542,7 +652,12 @@ class PFSPOpponentPool:
             l_actor = l_actor.to(dev)
             l_actor.eval()
         else:
-            s_leader = ScriptedLeaderPolicy(entry.leader_style, arena_half=self.arena_half)
+            s_leader = ScriptedLeaderPolicy(
+                entry.leader_style,
+                arena_half=self.arena_half,
+                max_cache_age=self.max_cache_age,
+                scripted_leader_ttl=self.scripted_leader_ttl,
+            )
 
         return JointTeamPolicy(
             policy_id=entry.policy_id,
@@ -612,6 +727,14 @@ def evaluate_matchup(
     dmg_totals = []
     vantage_rates = []
     col_fallback_rates = []
+    uplink_del_rates = []
+    direct_enemies_list = []
+    relayed_enemies_list = []
+    relayed_allies_list = []
+    total_relayed_age_sum = 0.0
+    total_relayed_slot_count = 0.0
+    ttl_ally_samples: List[np.ndarray] = []
+    ttl_enemy_samples: List[np.ndarray] = []
     max_pen_all = 0.0
     replay_frames = []
 
@@ -627,6 +750,10 @@ def evaluate_matchup(
         # Per-env accumulators while alive (includes terminal step; divided by steps_taken)
         sum_comm_att = torch.zeros(n_g, device=dev)
         sum_comm_del = torch.zeros(n_g, device=dev)
+        sum_up_del = torch.zeros(n_g, device=dev)
+        sum_dir_e = torch.zeros(n_g, device=dev)
+        sum_rel_e = torch.zeros(n_g, device=dev)
+        sum_rel_a = torch.zeros(n_g, device=dev)
         sum_cov = torch.zeros(n_g, device=dev)
         sum_age = torch.zeros(n_g, device=dev)
         sum_wp = torch.zeros(n_g, device=dev)
@@ -645,6 +772,14 @@ def evaluate_matchup(
             b_act = p_blue.act(obs, team=0, deterministic=deterministic)
             r_act = p_red.act(obs, team=1, deterministic=deterministic)
 
+            active_pre = ~finished
+            p0_act = r_act if swapped else b_act
+            l_raw = p0_act.get("l_raw") or {}
+            l_alive_pre = active_pre & obs["leader_alive"][:, p0_team]
+            if "eff_ttl_ally" in l_raw and "eff_ttl_enemy" in l_raw and l_alive_pre.any():
+                ttl_ally_samples.append(l_raw["eff_ttl_ally"][l_alive_pre].detach().cpu().numpy())
+                ttl_enemy_samples.append(l_raw["eff_ttl_enemy"][l_alive_pre].detach().cpu().numpy())
+
             f_move = torch.stack([b_act["follower_move"], r_act["follower_move"]], dim=1)
             f_theta = torch.stack([b_act["follower_theta"], r_act["follower_theta"]], dim=1)
             f_skill = torch.stack([b_act["follower_skill"], r_act["follower_skill"]], dim=1)
@@ -657,6 +792,12 @@ def evaluate_matchup(
             steps_taken += af
             sum_comm_att += info["comm_attempt_rate"][:, p0_team] * af
             sum_comm_del += info["comm_delivery_rate"][:, p0_team] * af
+            sum_up_del += info["uplink_delivery_rate"][:, p0_team] * af
+            sum_dir_e += info["leader_direct_enemy_count"][:, p0_team] * af
+            sum_rel_e += info["leader_relayed_enemy_count"][:, p0_team] * af
+            sum_rel_a += info["leader_relayed_ally_count"][:, p0_team] * af
+            total_relayed_age_sum += float((info["leader_relayed_age_sum"][:, p0_team] * af).sum().item())
+            total_relayed_slot_count += float((info["leader_relayed_slot_count"][:, p0_team] * af).sum().item())
             sum_cov += info["cmd_coverage"][:, p0_team] * af
             sum_age += info["mean_cmd_age"][:, p0_team] * af
             sum_wp += info["mean_wp_dist"][:, p0_team] * af
@@ -680,7 +821,12 @@ def evaluate_matchup(
                 finished = finished | newly_done
 
             if record_replay_first and not swapped and (not finished[0].item() or newly_done[0].item()):
-                replay_frames.append(env.snapshot_frame(0))
+                fr = env.snapshot_frame(0)
+                b_lraw = b_act.get("l_raw") or {}
+                if "eff_ttl_ally" in b_lraw and "eff_ttl_enemy" in b_lraw:
+                    fr["blue_eff_ttl_ally"] = float(b_lraw["eff_ttl_ally"][0].item())
+                    fr["blue_eff_ttl_enemy"] = float(b_lraw["eff_ttl_enemy"][0].item())
+                replay_frames.append(fr)
 
         p0_w = (final_winner == p0_team)
         p0_l = (final_winner == (1 - p0_team))
@@ -697,6 +843,10 @@ def evaluate_matchup(
         hp_margins.extend(final_margin.cpu().tolist())
         comm_attempts.extend((sum_comm_att / denom).cpu().tolist())
         comm_deliveries.extend((sum_comm_del / denom).cpu().tolist())
+        uplink_del_rates.extend((sum_up_del / denom).cpu().tolist())
+        direct_enemies_list.extend((sum_dir_e / denom).cpu().tolist())
+        relayed_enemies_list.extend((sum_rel_e / denom).cpu().tolist())
+        relayed_allies_list.extend((sum_rel_a / denom).cpu().tolist())
         cmd_coverages.extend((sum_cov / denom).cpu().tolist())
         cmd_ages.extend((sum_age / denom).cpu().tolist())
         wp_dists.extend((sum_wp / denom).cpu().tolist())
@@ -707,6 +857,28 @@ def evaluate_matchup(
 
     win_rate = p0_wins / max(1, total_games)
     score_rate = (p0_wins + 0.5 * draws) / max(1, total_games)
+
+    def _ttl_stats(chunks: List[np.ndarray]) -> Optional[dict]:
+        if not chunks:
+            return None
+        arr = np.concatenate(chunks, axis=0)
+        return {
+            "mean": float(np.mean(arr)),
+            "std": float(np.std(arr)),
+            "p10": float(np.percentile(arr, 10)),
+            "p50": float(np.percentile(arr, 50)),
+            "p90": float(np.percentile(arr, 90)),
+            "count": int(arr.size),
+        }
+
+    ttl_ally_stat = _ttl_stats(ttl_ally_samples)
+    ttl_enemy_stat = _ttl_stats(ttl_enemy_samples)
+    mean_relayed_age = (
+        float(total_relayed_age_sum / total_relayed_slot_count)
+        if total_relayed_slot_count > 0.0
+        else None
+    )
+
     return {
         "games": int(total_games),
         "wins": float(p0_wins),
@@ -720,6 +892,16 @@ def evaluate_matchup(
         "mean_hp_margin": float(np.mean(hp_margins)),
         "mean_comm_attempt_rate": float(np.mean(comm_attempts)),
         "mean_comm_delivery_rate": float(np.mean(comm_deliveries)),
+        "mean_uplink_delivery_rate": float(np.mean(uplink_del_rates)),
+        "mean_direct_enemies": float(np.mean(direct_enemies_list)),
+        "mean_relayed_enemies": float(np.mean(relayed_enemies_list)),
+        "mean_relayed_allies": float(np.mean(relayed_allies_list)),
+        "mean_relayed_age": mean_relayed_age,
+        "total_relayed_slots": int(round(total_relayed_slot_count)),
+        "mean_leader_ttl_ally": None if ttl_ally_stat is None else ttl_ally_stat["mean"],
+        "mean_leader_ttl_enemy": None if ttl_enemy_stat is None else ttl_enemy_stat["mean"],
+        "leader_ttl_ally_stats": ttl_ally_stat,
+        "leader_ttl_enemy_stats": ttl_enemy_stat,
         "mean_cmd_coverage": float(np.mean(cmd_coverages)),
         "mean_cmd_age": float(np.mean(cmd_ages)),
         "mean_wp_dist": float(np.mean(wp_dists)),
@@ -745,7 +927,7 @@ def compute_base_protocol_signature(
         "games_per_anchor": int(games_per_anchor),
         "seed": int(seed),
         "anchors": ["balanced", "aggressive", "defensive"],
-        "scripted_anchor_version": "v4_40m_midfield_scout",
+        "scripted_anchor_version": "v5_40m_uplink_ttl_scout",
     }
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
     return f"battle_v1:{digest}:N={'-'.join(map(str, scales))}:g={games_per_anchor}:s={seed}"
@@ -764,7 +946,9 @@ def _policy_weight_digest_short(policy: JointTeamPolicy) -> str:
         if policy.leader_kind == "scripted":
             s_style = policy.scripted_leader.style if policy.scripted_leader is not None else "none"
             s_ah = repr(float(policy.scripted_leader.arena_half)) if policy.scripted_leader is not None else "none"
-            return hashlib.sha256(f"{base_hex}:sl={s_style}:ah={s_ah}".encode("utf-8")).hexdigest()[:16]
+            s_mca = int(policy.scripted_leader.max_cache_age) if policy.scripted_leader is not None else -1
+            s_ttl = repr(float(policy.scripted_leader.scripted_leader_ttl)) if policy.scripted_leader is not None else "none"
+            return hashlib.sha256(f"{base_hex}:sl={s_style}:ah={s_ah}:mca={s_mca}:ttl={s_ttl}".encode("utf-8")).hexdigest()[:16]
         return base_hex[:16]
     s_l_style = policy.scripted_leader.style if policy.scripted_leader is not None else "none"
     s_f_style = policy.scripted_follower.style if policy.scripted_follower is not None else "none"
@@ -837,7 +1021,12 @@ def evaluate_canonical_team_score(
     for s_idx, n in enumerate(scales):
         scale_wrs = []
         for a_idx, style in enumerate(anchors):
-            opp = JointTeamPolicy.scripted(style, arena_half=c.arena_half)
+            opp = JointTeamPolicy.scripted(
+                style,
+                arena_half=c.arena_half,
+                max_cache_age=c.max_cache_age,
+                scripted_leader_ttl=c.scripted_leader_ttl,
+            )
             res = evaluate_matchup(
                 policy, opp,
                 num_followers=n,

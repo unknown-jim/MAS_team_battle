@@ -20,8 +20,8 @@ ROLE_ATTACKER = 1
 ROLE_HEALER = 2
 
 # Observation & network layout schema version
-OBS_VERSION = 4
-OBS_LAYOUT = "v4_40m_hier_et_gossip_ptr_vantage_fov_collision_league"
+OBS_VERSION = 5
+OBS_LAYOUT = "v5_40m_hier_et_gossip_ptr_vantage_fov_collision_league_uplink_ttl"
 
 # Fixed feature dimensions (completely decoupled from follower count N and vantage count K)
 NUM_SQUADS = 2
@@ -34,6 +34,8 @@ VANTAGE_FEAT_DIM = 5
 # Follower self: original 21 local features + 3 canonical nearest-vantage features (rel_x, rel_y, dist)
 FOLLOWER_SELF_DIM = 24
 ENTITY_FEAT_DIM = 10
+# Leader entity feats: 10 base entity channels + age_norm + is_direct_sight
+LEADER_ENTITY_FEAT_DIM = 12
 # Leader self: 15 purely local/self features (NO global alive counts!)
 LEADER_SELF_DIM = 15
 CRITIC_ENTITY_DIM = 15
@@ -225,6 +227,14 @@ class BattleConfig:
     new_neighbor_boost: float = 0.25
     max_silent_steps: int = 15
 
+    # v5: Bidirectional ally+enemy uplink vision gossip & Leader adaptive TTL
+    max_cache_age: int = 80
+    min_adaptive_ttl: float = 5.0
+    scripted_leader_ttl: float = 35.0
+    uplink_enemy_weight: float = 0.36
+    uplink_ally_weight: float = 0.20
+    uplink_refresh_ticks: int = 4
+
     # Reward & RL discount
     gamma: float = 0.99
     gae_lambda: float = 0.95
@@ -282,6 +292,32 @@ class BattleConfig:
                 f"skill ranges (attack={self.attack_range}, heal={self.heal_range}) "
                 f"must not exceed follower vision_radius ({self.vision_radius})"
             )
+        if isinstance(self.max_cache_age, bool) or not isinstance(self.max_cache_age, int) or self.max_cache_age < 1:
+            raise ValueError(f"max_cache_age must be an int >= 1, got {self.max_cache_age!r}")
+        if (
+            isinstance(self.min_adaptive_ttl, bool)
+            or not isinstance(self.min_adaptive_ttl, numbers.Real)
+            or not math.isfinite(float(self.min_adaptive_ttl))
+            or not (0.0 < float(self.min_adaptive_ttl) < float(self.max_cache_age))
+        ):
+            raise ValueError(
+                f"min_adaptive_ttl must satisfy 0 < min_adaptive_ttl ({self.min_adaptive_ttl!r}) "
+                f"< max_cache_age ({self.max_cache_age!r})"
+            )
+        if (
+            isinstance(self.scripted_leader_ttl, bool)
+            or not isinstance(self.scripted_leader_ttl, numbers.Real)
+            or not math.isfinite(float(self.scripted_leader_ttl))
+            or not (0.0 < float(self.scripted_leader_ttl) <= float(self.max_cache_age))
+        ):
+            raise ValueError(
+                f"scripted_leader_ttl must satisfy 0 < scripted_leader_ttl ({self.scripted_leader_ttl!r}) "
+                f"<= max_cache_age ({self.max_cache_age!r})"
+            )
+        if self.uplink_enemy_weight < 0.0 or self.uplink_ally_weight < 0.0:
+            raise ValueError("uplink_enemy_weight and uplink_ally_weight must be >= 0")
+        if isinstance(self.uplink_refresh_ticks, bool) or not isinstance(self.uplink_refresh_ticks, int) or self.uplink_refresh_ticks < 1:
+            raise ValueError(f"uplink_refresh_ticks must be an int >= 1, got {self.uplink_refresh_ticks!r}")
 
     def to_signature_dict(self) -> dict:
         raw = asdict(self)
@@ -298,6 +334,7 @@ class BattleConfig:
         out["k_ctx_allies"] = K_CTX_ALLIES
         out["k_ctx_enemies"] = K_CTX_ENEMIES
         out["k_skill_cands"] = K_SKILL_CANDS
+        out["leader_entity_feat_dim"] = LEADER_ENTITY_FEAT_DIM
         out["max_vantage_points"] = MAX_VANTAGE_POINTS
         out["vantage_feat_dim"] = VANTAGE_FEAT_DIM
         return out

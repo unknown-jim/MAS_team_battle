@@ -22,6 +22,7 @@ import torch.nn.functional as F
 from torch.distributions import Beta, Categorical, Normal
 
 from .config import (
+    BattleConfig,
     CRITIC_ENTITY_DIM,
     CRITIC_GLOBAL_DIM,
     ENTITY_FEAT_DIM,
@@ -29,6 +30,7 @@ from .config import (
     K_CTX_ALLIES,
     K_CTX_ENEMIES,
     K_SKILL_CANDS,
+    LEADER_ENTITY_FEAT_DIM,
     LEADER_SELF_DIM,
     MAX_VANTAGE_POINTS,
     NUM_SQUADS,
@@ -38,6 +40,7 @@ from .config import (
 
 BETA_EPS = 1e-5
 TANH_EPS = 1e-6
+TTL_GATE_TAU = 0.08
 
 
 def _ortho_init(module: nn.Module, gain: float = math.sqrt(2.0)):
@@ -72,6 +75,45 @@ def _masked_mean_max(feats: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     neg_inf = torch.full_like(feats, -1e9)
     max_raw = torch.where(m, feats, neg_inf).max(dim=-2).values
     max_p = torch.where(any_valid, max_raw, torch.zeros_like(max_raw))
+    return torch.cat([mean_p, max_p], dim=-1)
+
+
+def _weighted_masked_mean_max(
+    feats: torch.Tensor,
+    mask: torch.Tensor,
+    weights: torch.Tensor,
+) -> torch.Tensor:
+    """Differentiable freshness-weighted mean + log-shifted max pooling over dim=-2.
+
+    Preserves exact `_masked_mean_max` when all valid weights == 1.0, smoothly decays to zero
+    when all weights -> 0 (approaching empty set), and prevents low-weight signed/negative
+    features from dominating max pooling.
+
+    Args:
+        feats:   (..., M, D) bounded (Tanh) entity embeddings
+        mask:    (..., M) bool valid slot mask
+        weights: (..., M) freshness weights in [0, 1]
+    Returns:
+        pooled:  (..., 2 * D)
+    """
+    if feats.shape[-2] == 0:
+        return torch.zeros(*feats.shape[:-2], feats.shape[-1] * 2, device=feats.device, dtype=feats.dtype)
+    w_eff = torch.where(mask, weights.to(feats.dtype).clamp(0.0, 1.0), torch.zeros_like(weights, dtype=feats.dtype))
+    w_unsq = w_eff.unsqueeze(-1)
+    w_sum = w_eff.sum(dim=-1, keepdim=True).clamp(min=1.0)
+    mean_p = (feats * w_unsq).sum(dim=-2) / w_sum
+
+    g = w_eff.max(dim=-1, keepdim=True).values  # (..., 1)
+    has_pos = g > 1e-8
+    active = mask & (w_eff > 1e-12)
+    g_safe = torch.where(has_pos, g.clamp(min=1e-12), torch.ones_like(g))
+    w_safe = torch.where(active, w_eff.clamp(min=1e-12), g_safe.expand_as(w_eff))
+    log_ratio = torch.log(w_safe / g_safe).unsqueeze(-1)  # (..., M, 1), <= 0
+    shifted = feats + log_ratio
+    neg_inf = torch.full_like(feats, -1e9)
+    max_raw = torch.where(active.unsqueeze(-1), shifted, neg_inf).max(dim=-2).values
+    max_raw_safe = torch.where(has_pos, max_raw, torch.zeros_like(max_raw))
+    max_p = g * max_raw_safe
     return torch.cat([mean_p, max_p], dim=-1)
 
 
@@ -325,23 +367,60 @@ class FollowerHybridActor(nn.Module):
 
 
 class LeaderActor(nn.Module):
-    """Scale-invariant battlefield Commander policy: 2D move every tick + 2 waypoints every H_L ticks."""
+    """Scale-invariant battlefield Commander policy with differentiable adaptive TTL gating.
 
-    def __init__(self, hidden_dim: int = 128, *, init_weights: bool = True):
+    Predicts context-conditioned freshness horizons `(eff_ttl_ally, eff_ttl_enemy)` in
+    `[min_adaptive_ttl, max_cache_age]` ticks, gates relayed entity slots smoothly while
+    locking direct sightings (`is_direct > 0.5`) at weight `1.0`, and outputs continuous 2D
+    movement every tick + 2 squad waypoints every `H_L` ticks.
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int = 128,
+        *,
+        max_cache_age: int = BattleConfig.max_cache_age,
+        min_adaptive_ttl: float = BattleConfig.min_adaptive_ttl,
+        init_weights: bool = True,
+    ):
         super().__init__()
         if isinstance(hidden_dim, bool) or not isinstance(hidden_dim, int) or hidden_dim <= 0 or (hidden_dim % 2 != 0):
             raise ValueError(f"hidden_dim must be a positive even integer, got {hidden_dim!r}")
+        if isinstance(max_cache_age, bool) or not isinstance(max_cache_age, int) or max_cache_age < 1:
+            raise ValueError(f"max_cache_age must be an int >= 1, got {max_cache_age!r}")
+        if (
+            isinstance(min_adaptive_ttl, bool)
+            or not isinstance(min_adaptive_ttl, (int, float))
+            or not math.isfinite(float(min_adaptive_ttl))
+            or not (0.0 < float(min_adaptive_ttl) < float(max_cache_age))
+        ):
+            raise ValueError(
+                f"min_adaptive_ttl must satisfy 0 < min_adaptive_ttl ({min_adaptive_ttl!r}) "
+                f"< max_cache_age ({max_cache_age!r})"
+            )
         self.hidden_dim = int(hidden_dim)
+        self.max_cache_age = int(max_cache_age)
+        self.min_adaptive_ttl = float(min_adaptive_ttl)
         self.register_buffer("_obs_version", torch.tensor(OBS_VERSION, dtype=torch.int64))
         self.register_buffer("_max_vp", torch.tensor(MAX_VANTAGE_POINTS, dtype=torch.int64))
+        self.register_buffer("_leader_entity_dim", torch.tensor(LEADER_ENTITY_FEAT_DIM, dtype=torch.int64))
+        self.register_buffer("_max_cache_age", torch.tensor(self.max_cache_age, dtype=torch.int64))
+        self.register_buffer("_min_adaptive_ttl", torch.tensor(self.min_adaptive_ttl, dtype=torch.float64))
         D = self.hidden_dim
 
         self.self_enc = nn.Sequential(nn.Linear(LEADER_SELF_DIM, D), nn.LayerNorm(D), nn.Tanh())
-        self.ally_enc = nn.Sequential(nn.Linear(ENTITY_FEAT_DIM, D // 2), nn.Tanh())
-        self.enemy_enc = nn.Sequential(nn.Linear(ENTITY_FEAT_DIM, D // 2), nn.Tanh())
+        self.ally_enc = nn.Sequential(nn.Linear(LEADER_ENTITY_FEAT_DIM, D // 2), nn.Tanh())
+        self.enemy_enc = nn.Sequential(nn.Linear(LEADER_ENTITY_FEAT_DIM, D // 2), nn.Tanh())
         self.vantage_enc = nn.Sequential(nn.Linear(VANTAGE_FEAT_DIM, D // 2), nn.Tanh())
 
-        # D (self) + D (ally mean+max) + D (enemy mean+max) + D (vantage mean+max) + 3 (visible counts) = 4*D + 3
+        # Context-conditioned adaptive TTL head: (h_self [D], h_v [D]) -> (ttl_ally_logit, ttl_enemy_logit)
+        self.ttl_head = nn.Sequential(
+            nn.Linear(D * 2, D // 2),
+            nn.Tanh(),
+            nn.Linear(D // 2, 2),
+        )
+
+        # D (self) + D (ally w-mean+max) + D (enemy w-mean+max) + D (vantage mean+max) + 3 (effective counts) = 4*D + 3
         self.trunk = nn.Sequential(
             nn.Linear(D * 4 + 3, D),
             nn.LayerNorm(D),
@@ -360,31 +439,107 @@ class LeaderActor(nn.Module):
         self.apply(lambda m: _ortho_init(m, gain=math.sqrt(2.0)))
         for head in (self.move_mean, self.move_log_std, self.wp_mean, self.wp_log_std):
             _ortho_init(head, gain=0.01)
+        _ortho_init(self.ttl_head[-1], gain=0.1)
+        # Initialize adaptive TTL around ~35 ticks (or mid-range for compact custom max_cache_age)
+        span = float(self.max_cache_age) - float(self.min_adaptive_ttl)
+        target_init = min(35.0, float(self.min_adaptive_ttl) + 0.5 * span)
+        p0 = max(0.05, min(0.95, (target_init - float(self.min_adaptive_ttl)) / max(1e-6, span)))
+        nn.init.constant_(self.ttl_head[-1].bias, math.log(p0 / (1.0 - p0)))
         nn.init.constant_(self.move_log_std.bias, -0.5)
         nn.init.constant_(self.wp_log_std.bias, -0.4)
         with torch.no_grad():
             self.wp_mean.bias.copy_(torch.tensor([0.2, 0.3, 0.2, -0.3]))
 
+    def _encode(
+        self,
+        leader_self: torch.Tensor,            # (B, 15)
+        leader_ally_feats: torch.Tensor,      # (B, N, 12)
+        leader_ally_mask: torch.Tensor,       # (B, N)
+        leader_enemy_feats: torch.Tensor,     # (B, A, 12)
+        leader_enemy_mask: torch.Tensor,      # (B, A)
+        leader_vantage_feats: torch.Tensor,   # (B, MAX_VP, 5)
+        leader_vantage_mask: torch.Tensor,    # (B, MAX_VP)
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Shared forward encoder returning (trunk_feat, eff_ttl_ally, eff_ttl_enemy)."""
+        h_self = self.self_enc(leader_self)
+        h_v = _masked_mean_max(self.vantage_enc(leader_vantage_feats), leader_vantage_mask)
+
+        # Differentiable adaptive TTL per batch item (in ticks, bounded to [min_adaptive_ttl, max_cache_age])
+        ttl_logits = self.ttl_head(torch.cat([h_self, h_v], dim=-1))  # (B, 2)
+        ttl_frac = torch.sigmoid(ttl_logits)
+        max_ttl = self._max_cache_age.to(dtype=leader_self.dtype)
+        min_ttl = self._min_adaptive_ttl.to(dtype=leader_self.dtype)
+        eff_ttl = min_ttl + ttl_frac * (max_ttl - min_ttl)  # (B, 2)
+        eff_ttl_ally = eff_ttl[:, 0]
+        eff_ttl_enemy = eff_ttl[:, 1]
+        ttl_norm_ally = (eff_ttl_ally / max_ttl).unsqueeze(-1)    # (B, 1)
+        ttl_norm_enemy = (eff_ttl_enemy / max_ttl).unsqueeze(-1)  # (B, 1)
+
+        # Direct sightings (ch 11 > 0.5) ALWAYS lock weight = 1.0; relayed slots use smooth sigmoid gate
+        ally_age_norm = leader_ally_feats[..., 10].clamp(0.0, 1.0)
+        ally_is_direct = leader_ally_feats[..., 11] > 0.5
+        ally_soft = torch.sigmoid((ttl_norm_ally - ally_age_norm) / TTL_GATE_TAU)
+        w_ally = torch.where(
+            leader_ally_mask,
+            torch.where(ally_is_direct, torch.ones_like(ally_soft), ally_soft),
+            torch.zeros_like(ally_soft),
+        )
+
+        enemy_age_norm = leader_enemy_feats[..., 10].clamp(0.0, 1.0)
+        enemy_is_direct = leader_enemy_feats[..., 11] > 0.5
+        enemy_soft = torch.sigmoid((ttl_norm_enemy - enemy_age_norm) / TTL_GATE_TAU)
+        w_enemy = torch.where(
+            leader_enemy_mask,
+            torch.where(enemy_is_direct, torch.ones_like(enemy_soft), enemy_soft),
+            torch.zeros_like(enemy_soft),
+        )
+
+        h_a = _weighted_masked_mean_max(self.ally_enc(leader_ally_feats), leader_ally_mask, w_ally)
+        h_e = _weighted_masked_mean_max(self.enemy_enc(leader_enemy_feats), leader_enemy_mask, w_enemy)
+
+        # Effective freshness-weighted counts (prevents raw stale count leakage into trunk)
+        ally_cnt = w_ally.sum(dim=-1, keepdim=True) / 20.0
+        enemy_cnt = w_enemy.sum(dim=-1, keepdim=True) / 20.0
+        vp_cnt = leader_vantage_mask.to(leader_self.dtype).sum(dim=-1, keepdim=True) / float(MAX_VANTAGE_POINTS)
+        h = self.trunk(torch.cat([h_self, h_a, h_e, h_v, ally_cnt, enemy_cnt, vp_cnt], dim=-1))
+        return h, eff_ttl_ally, eff_ttl_enemy
+
     def distribution_params(
         self,
         leader_self: torch.Tensor,            # (B, 15)
-        leader_ally_feats: torch.Tensor,      # (B, N, 10)
+        leader_ally_feats: torch.Tensor,      # (B, N, 12)
         leader_ally_mask: torch.Tensor,       # (B, N)
-        leader_enemy_feats: torch.Tensor,     # (B, A, 10)
+        leader_enemy_feats: torch.Tensor,     # (B, A, 12)
         leader_enemy_mask: torch.Tensor,      # (B, A)
         leader_vantage_feats: torch.Tensor,   # (B, MAX_VP, 5)
         leader_vantage_mask: torch.Tensor,    # (B, MAX_VP)
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return (move_mean, move_log_std_raw, wp_mean, wp_log_std_raw) before log_std clamping."""
-        h_self = self.self_enc(leader_self)
-        h_a = _masked_mean_max(self.ally_enc(leader_ally_feats), leader_ally_mask)
-        h_e = _masked_mean_max(self.enemy_enc(leader_enemy_feats), leader_enemy_mask)
-        h_v = _masked_mean_max(self.vantage_enc(leader_vantage_feats), leader_vantage_mask)
-        ally_cnt = leader_ally_mask.to(leader_self.dtype).sum(dim=-1, keepdim=True) / 20.0
-        enemy_cnt = leader_enemy_mask.to(leader_self.dtype).sum(dim=-1, keepdim=True) / 20.0
-        vp_cnt = leader_vantage_mask.to(leader_self.dtype).sum(dim=-1, keepdim=True) / float(MAX_VANTAGE_POINTS)
-        h = self.trunk(torch.cat([h_self, h_a, h_e, h_v, ally_cnt, enemy_cnt, vp_cnt], dim=-1))
+        h, _, _ = self._encode(
+            leader_self, leader_ally_feats, leader_ally_mask,
+            leader_enemy_feats, leader_enemy_mask,
+            leader_vantage_feats, leader_vantage_mask,
+        )
         return self.move_mean(h), self.move_log_std(h), self.wp_mean(h), self.wp_log_std(h)
+
+    def _distributions_with_ttl(
+        self,
+        leader_self: torch.Tensor,
+        leader_ally_feats: torch.Tensor,
+        leader_ally_mask: torch.Tensor,
+        leader_enemy_feats: torch.Tensor,
+        leader_enemy_mask: torch.Tensor,
+        leader_vantage_feats: torch.Tensor,
+        leader_vantage_mask: torch.Tensor,
+    ) -> Tuple[Normal, Normal, torch.Tensor, torch.Tensor]:
+        h, eff_ttl_ally, eff_ttl_enemy = self._encode(
+            leader_self, leader_ally_feats, leader_ally_mask,
+            leader_enemy_feats, leader_enemy_mask,
+            leader_vantage_feats, leader_vantage_mask,
+        )
+        m_dist = Normal(self.move_mean(h), torch.exp(torch.clamp(self.move_log_std(h), -4.0, 1.0)))
+        w_dist = Normal(self.wp_mean(h), torch.exp(torch.clamp(self.wp_log_std(h), -4.0, 1.0)))
+        return m_dist, w_dist, eff_ttl_ally, eff_ttl_enemy
 
     def _distributions(
         self,
@@ -396,13 +551,11 @@ class LeaderActor(nn.Module):
         leader_vantage_feats: torch.Tensor,
         leader_vantage_mask: torch.Tensor,
     ) -> Tuple[Normal, Normal]:
-        m_mean, m_log_std_raw, w_mean, w_log_std_raw = self.distribution_params(
+        m_dist, w_dist, _, _ = self._distributions_with_ttl(
             leader_self, leader_ally_feats, leader_ally_mask,
             leader_enemy_feats, leader_enemy_mask,
             leader_vantage_feats, leader_vantage_mask,
         )
-        m_dist = Normal(m_mean, torch.exp(torch.clamp(m_log_std_raw, -4.0, 1.0)))
-        w_dist = Normal(w_mean, torch.exp(torch.clamp(w_log_std_raw, -4.0, 1.0)))
         return m_dist, w_dist
 
     def act(
@@ -418,7 +571,7 @@ class LeaderActor(nn.Module):
         *,
         deterministic: bool = False,
     ) -> Dict[str, torch.Tensor]:
-        m_dist, w_dist = self._distributions(
+        m_dist, w_dist, eff_ttl_ally, eff_ttl_enemy = self._distributions_with_ttl(
             leader_self, leader_ally_feats, leader_ally_mask,
             leader_enemy_feats, leader_enemy_mask,
             leader_vantage_feats, leader_vantage_mask,
@@ -444,6 +597,8 @@ class LeaderActor(nn.Module):
             "logp_move": logp_move,
             "logp_wp": logp_wp,
             "logp": logp_move + logp_wp,
+            "eff_ttl_ally": eff_ttl_ally,
+            "eff_ttl_enemy": eff_ttl_enemy,
         }
 
     def evaluate_actions(
