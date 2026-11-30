@@ -856,22 +856,25 @@ def run_training(
             m_file = Path(effective_pool_dir) / "manifest.json"
             if m_file.is_file() and not m_file.is_symlink():
                 legacy_obs = None
+                _unset = object()
+                bad_manifest_version = _unset
                 try:
                     m_raw = json.loads(m_file.read_text(encoding="utf-8"))
                     if isinstance(m_raw, dict):
                         m_mv = m_raw.get("manifest_version")
                         m_obs = m_raw.get("obs_version")
-                        if (
-                            isinstance(m_mv, int)
-                            and not isinstance(m_mv, bool)
-                            and m_mv == int(MANIFEST_VERSION)
-                            and isinstance(m_obs, int)
-                            and not isinstance(m_obs, bool)
-                            and m_obs < int(OBS_VERSION)
-                        ):
+                        if isinstance(m_mv, bool) or m_mv != int(MANIFEST_VERSION):
+                            bad_manifest_version = m_mv
+                        elif isinstance(m_obs, int) and not isinstance(m_obs, bool) and m_obs < int(OBS_VERSION):
                             legacy_obs = m_obs
                 except (OSError, ValueError, TypeError):
                     legacy_obs = None
+                    bad_manifest_version = _unset
+                if bad_manifest_version is not _unset:
+                    raise ValueError(
+                        f"Unsupported league manifest_version at {effective_pool_dir}: "
+                        f"got {bad_manifest_version!r}, expected {MANIFEST_VERSION}"
+                    )
                 if legacy_obs is not None:
                     legacy_dir = effective_pool_dir
                     effective_pool_dir = str(out_root / "league_pool")

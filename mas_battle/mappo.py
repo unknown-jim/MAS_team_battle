@@ -202,12 +202,20 @@ def _state_dict_precheck(weights: object, template_module: nn.Module) -> bool:
     return True
 
 
-def _probe_load_state_dict_finite(weights: dict, probe: nn.Module) -> bool:
+def _probe_load_state_dict_finite(weights: dict, probe: nn.Module) -> str:
+    """Load prechecked weights into a FP32 probe.
+
+    Returns:
+      - "ok": loaded cleanly and all floating/complex tensors remain finite in FP32
+      - "fp32_overflow": source tensors were finite, but narrowing to FP32 overflowed to +/-inf
+        (valid non-FP32 archive — treat as CheckpointSchemaMismatchError, NEVER file corruption!)
+      - "invalid": structural/type load error
+    """
     try:
         probe.load_state_dict(weights, strict=True)
         for p_tensor in probe.state_dict().values():
             if (p_tensor.is_floating_point() or p_tensor.is_complex()) and not bool(torch.isfinite(p_tensor).all().item()):
-                return False
+                return "fp32_overflow"
     except _OOM_TYPES:
         raise
     except RuntimeError as exc:
@@ -221,16 +229,23 @@ def _probe_load_state_dict_finite(weights: dict, probe: nn.Module) -> bool:
             and "an exception occurred" not in msg_l
             and any(tok in msg_l for tok in ("missing key(s)", "unexpected key(s)", "size mismatch"))
         ):
-            return False
+            return "invalid"
         raise
     except (ValueError, TypeError):
-        return False
-    return True
+        return "invalid"
+    return "ok"
 
 
 def _module_weights_loadable(weights: object, template_module: nn.Module) -> bool:
     if not _state_dict_precheck(weights, template_module):
         return False
+    probe = copy.deepcopy(template_module).to("cpu")
+    return _probe_load_state_dict_finite(weights, probe) == "ok"
+
+
+def _module_weights_load_status(weights: object, template_module: nn.Module) -> str:
+    if not _state_dict_precheck(weights, template_module):
+        return "invalid"
     probe = copy.deepcopy(template_module).to("cpu")
     return _probe_load_state_dict_finite(weights, probe)
 
@@ -414,10 +429,21 @@ def _validate_actor_state_dicts_zero_rng(
         raise ValueError("Checkpoint follower weights failed strict validation (missing/shape/non-finite)")
     if l_probe is not None and not _state_dict_precheck(l_state, l_probe):
         raise ValueError("Checkpoint leader weights failed strict validation (missing/shape/non-finite)")
-    if not _module_weights_loadable(f_state, f_probe):
+    f_status = _module_weights_load_status(f_state, f_probe)
+    if f_status == "fp32_overflow":
+        raise CheckpointSchemaMismatchError(
+            "Checkpoint follower weights contain finite high-precision values outside float32 range"
+        )
+    if f_status != "ok":
         raise ValueError("Checkpoint follower weights failed strict validation (missing/shape/non-finite)")
-    if l_probe is not None and not _module_weights_loadable(l_state, l_probe):
-        raise ValueError("Checkpoint leader weights failed strict validation (missing/shape/non-finite)")
+    if l_probe is not None:
+        l_status = _module_weights_load_status(l_state, l_probe)
+        if l_status == "fp32_overflow":
+            raise CheckpointSchemaMismatchError(
+                "Checkpoint leader weights contain finite high-precision values outside float32 range"
+            )
+        if l_status != "ok":
+            raise ValueError("Checkpoint leader weights failed strict validation (missing/shape/non-finite)")
 
 
 def _validate_checkpoint_payload_bytes(
@@ -1387,18 +1413,29 @@ def promote_canonical_via_h2h(
                 inc_ckpt = None
 
             if inc_ckpt is not None:
-                inc_base_sig = str(inc_ckpt.get("base_protocol_signature") or "")
-                if inc_base_sig != expected_base_sig and not allow_protocol_migration:
-                    return {
-                        "updated": False,
-                        "reason": "base_protocol_mismatch",
-                        "path": path_str,
-                        "candidate_weights_sha256": cand_weights_sha,
-                        "expected_base_protocol_signature": expected_base_sig,
-                        "incumbent_base_protocol_signature": inc_base_sig,
-                    }
                 try:
-                    # Stage 2: Actor validation & materialization (RuntimeErrors ALWAYS propagate; NEVER overwrite!)
+                    # Stage 2: Validate actor integrity BEFORE checking base_protocol_signature so
+                    # genuinely corrupted weight archives recover cleanly, while RuntimeErrors ALWAYS propagate!
+                    _validate_actor_state_dicts_zero_rng(
+                        inc_ckpt.get("follower"),
+                        inc_ckpt.get("leader"),
+                        hidden_dim=inc_ckpt.get("hidden_dim"),
+                        num_heads=inc_ckpt.get("num_heads"),
+                        leader_kind=str(inc_ckpt["leader_kind"]),
+                        max_cache_age=int(inc_ckpt["max_cache_age"]),
+                        min_adaptive_ttl=float(inc_ckpt["min_adaptive_ttl"]),
+                        scripted_leader_ttl=float(inc_ckpt["scripted_leader_ttl"]),
+                    )
+                    inc_base_sig = str(inc_ckpt.get("base_protocol_signature") or "")
+                    if inc_base_sig != expected_base_sig and not allow_protocol_migration:
+                        return {
+                            "updated": False,
+                            "reason": "base_protocol_mismatch",
+                            "path": path_str,
+                            "candidate_weights_sha256": cand_weights_sha,
+                            "expected_base_protocol_signature": expected_base_sig,
+                            "incumbent_base_protocol_signature": inc_base_sig,
+                        }
                     incumbent_policy = _materialize_ckpt_policy_zero_rng(
                         inc_ckpt,
                         device=dev,

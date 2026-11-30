@@ -1019,6 +1019,38 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
                     )
             self.assertEqual(hashlib.sha256(canon_p.read_bytes()).hexdigest(), canon_sha_before)
 
+            # R6 P0: Valid finite FP64 archive with value 1e39 (> FP32 max) MUST NEVER be treated as corrupt
+            # and overwritten when allow_schema_upgrade=False (both save_canonical and promote_canonical_via_h2h)!
+            fp64_hi_p = tmp_p / "fp64_1e39_canon.pt"
+            raw_fp64_hi = torch.load(canon_p, map_location="cpu", weights_only=True)
+            for sd_k in ("follower", "leader"):
+                raw_fp64_hi[sd_k] = {
+                    k: (v.double() if v.is_floating_point() else v.clone())
+                    for k, v in raw_fp64_hi[sd_k].items()
+                }
+            raw_fp64_hi["follower"][p0_name].view(-1)[0] = 1e39
+            torch.save(raw_fp64_hi, fp64_hi_p)
+            fp64_hi_sha = hashlib.sha256(fp64_hi_p.read_bytes()).hexdigest()
+            res_fp64_save = save_canonical_team_checkpoint(
+                str(fp64_hi_p), trainer.follower_actor,
+                leader_actor=trainer.leader_actor, leader_kind="learned",
+                score=0.1, eval_signature="sig_c", base_protocol_signature=b_c1,
+                allow_schema_upgrade=False,
+            )
+            self.assertFalse(res_fp64_save["updated"])
+            self.assertEqual(res_fp64_save["reason"], "schema_version_mismatch")
+            self.assertEqual(hashlib.sha256(fp64_hi_p.read_bytes()).hexdigest(), fp64_hi_sha)
+            res_fp64_h2h = promote_canonical_via_h2h(
+                str(fp64_hi_p), trainer.follower_actor,
+                leader_actor=trainer.leader_actor, leader_kind="learned",
+                cfg=cfg_custom, scales=(4,), games_per_anchor=2, h2h_games_per_scale=2,
+                score=0.1, eval_signature="sig_c", min_anchor_floor=0.0,
+                allow_schema_upgrade=False,
+            )
+            self.assertFalse(res_fp64_h2h["updated"])
+            self.assertEqual(res_fp64_h2h["reason"], "schema_version_mismatch")
+            self.assertEqual(hashlib.sha256(fp64_hi_p.read_bytes()).hexdigest(), fp64_hi_sha)
+
             # R5 P1: FP16 / BF16 / FP64 checkpoints load cleanly to FP32 AND execute real act(obs) across all loaders!
             env_act_chk = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg_custom, device="cpu", auto_reset=False)
             obs_act_chk = env_act_chk.reset(seed=7, symmetric=True)
