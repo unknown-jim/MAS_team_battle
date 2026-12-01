@@ -24,10 +24,11 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
     alive = frame["alive"]        # (2, A)
     roles = frame["roles"]        # (A,)
     squads = frame["squads"]      # (A,)
-    wps = frame["waypoints"]      # (2, 2, 2)
+    wps = frame["waypoints"]      # (2, M, 2)
     comm_adj = frame["comm_adj"]  # (2, A, A) directed: adj[rx, tx]
     step = int(frame["step"])
     arena_half = float(frame.get("arena_half", 10.0))
+    ui_scale = max(1.0, arena_half / 20.0)
     ideal_bcast = bool(frame.get("ideal_broadcast", False))
     r_leader = float(frame.get("leader_radius", 0.55))
     r_follower = float(frame.get("follower_radius", 0.45))
@@ -61,7 +62,7 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
             )
             ax.add_patch(circ)
             ax.text(
-                vx, vy - vp_radius - 0.35, f"VP{k_i}",
+                vx, vy - vp_radius - 0.35 * ui_scale, f"VP{k_i}",
                 fontsize=7.0, fontweight="bold", color="#b45309",
                 ha="center", va="top", zorder=2,
             )
@@ -135,7 +136,6 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
                     )
 
     # 2. Leader waypoints (dynamic M tactical anchors: B0..B{M-1}, R0..R{M-1})
-    ui_scale = max(1.0, arena_half / 20.0)
     num_squads = int(wps.shape[1])
     for t_id in (0, 1):
         if frame["leader_seq"][t_id] > 0:

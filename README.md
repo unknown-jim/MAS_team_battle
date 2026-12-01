@@ -1,71 +1,85 @@
 # MAS_team_battle
 
-2D 连续平面**双队分层指挥对抗多智能体强化学习（Hierarchical Command-and-Control MARL on 40m×40m Battlefield with Asymmetric Vantage Points, Bidirectional Multi-Hop Uplink Vision, Learnable Adaptive TTL, Strict Local FOV, Rigid Collision & Main+Exploiter League）**项目（`OBS_VERSION = 5`）。
+2D 连续平面**双队分层指挥对抗多智能体强化学习（Hierarchical Command-and-Control MARL with Variable Squad Count $M \ge 1$, Asymmetric Vantage Points, Bidirectional Multi-Hop Uplink Vision, Learnable Adaptive TTL, Strict Local FOV, Rigid Collision & Main+Exploiter League）**项目（`OBS_VERSION = 6`）。
 
-## 核心机制（v5）
-- **40m × 40m 大战场与 450 拍长战局**：`arena_half = 20.0 m`，`max_steps = 450`（45 秒），`K ∈ [3, 6]` 个不重叠静态战略视野点（半径 `2.2 m`，对称评估满足精确 $C_2$ 中心对称）。
-- **统一人数口径 `(1+N)v(1+N)`**：每队 `1` 名上场指挥官（Leader，有位置与血量、可被攻击或治疗）+ `N` 名跟随者，均分为 `2` 个混编小队（每小队含攻击手 Attacker + 治疗手 Healer）。
-- **非对称战略视野点（Asymmetric Vantage Points，入向不扩距）**：己方存活 Leader 站入任意视野点内时触发三项联动增益：
-  1. **出向直连扩距、入向维持 8m**：Leader 向 Follower 发出的下行指令直连半径由 `8.0 m` 扩至 `16.0 m`；但 **Follower → Leader 的上行接收半径严格保持 `8.0 m`**，远程侦察情报必须经由 Follower 多跳 Gossip 接力回传；
-  2. **团队通信成本折扣**：团队通信惩罚降至 `0.35×`；
-  3. **Leader 局部视野扩展**：Leader 直视半径由 `10.5 m` 扩至 `17.0 m`（无占点加分，胜负纯由 KO 与 450 拍血量裁决决定）。
-- **双向友方 + 敌方多跳回传视野（Bidirectional Event-Triggered Gossip Uplink）**：
-  - 每名存活单位维护本地敌/友世界系信念缓存 `(pos, vel, hp_frac, alive, obs_tick)`，每拍通过严格局部直视更新，并随事件触发通信（单跳/拍、双缓冲防同拍雪崩、阵亡立即断链）以 Max-Timestamp CRDT 协议合并回传；
-  - 支持**阵亡确认广播与防复活（Confirmed Death & Anti-Resurrection）**：确认击杀后立即清除 Leader 目标掩码并拒绝旧时间戳存活重放；无人目击的隐性阵亡由缓存硬上限自动过期；
-  - Follower 策略输入（`ally_ctx` / `enemy_ctx` / `skill_cand_feats` / `skill_mask`）严格保持本地直视 FOV，绝不泄露全局信息。
-- **宽松缓存硬上限（`max_cache_age = 80` 拍）+ `LeaderActor` 可微分自适应 TTL 门控**：
-  - 环境向 Leader 暴露 `LEADER_ENTITY_FEAT_DIM = 12` 维实体特征（末尾两维为 `age_norm` 与当拍直视位 `is_direct_sight`）；
-  - `LeaderActor` 内置上下文条件化 `ttl_head`，实时预测两路有效时效 `(eff_ttl_ally, eff_ttl_enemy) ∈ [5, 80]` 拍，并通过符号安全加权均值 + 对数平移最大池化（`_weighted_masked_mean_max`，低精度自动 FP32 累加）完成可微分软衰减聚合，直视目标权重硬锁 `1.0`；
-  - `ScriptedLeaderPolicy` 使用精确整数拍截断（`age_ticks ≤ floor(scripted_leader_ttl)`，默认 `35` 拍）无副作用过滤中继目标。
+## 核心机制（v6）
+- **完全解耦的可变小队数 $M \ge 1$（Variable Squad Count & Squad-ID Permutation Equivariance）**：
+  - 统一人数口径 **`(1+N)v(1+N)` 与任意小队数 `M >= 1`**：每队 `1` 名上场指挥官（Leader）+ `N` 名跟随者，动态划编为 `M` 个混编小队（支持 `6:2`、`12:3`、`20:4`、`32:4`、`24:6`、`4:1` 等任意 `(N, M)` 组合），**同一套权重无需改架构、零样本跨 $N$、跨 $M$、跨地图尺寸部署**；
+  - `LeaderActor` 取消固定 2 路输出，改为**按 `squad_id` 动态自适应 TTL 池化 + Pre-Norm 三重掩码无位置编码小队自注意力（`_MaskedSquadSelfAttention`）+ 共享零偏置路径点解码头**，严格满足小队编号置换等变性（误差 `< 1e-5`）与 `M == 0` / 填充槽梯度零泄露；
+  - `TeamSetValue`（CTDE Critic）改为对双方可变长小队特征集合做 DeepSets 置换不变聚合，Leader 槽位不绑定任何小队路径点；
+  - `ScriptedLeaderPolicy` 按观测到的规范几何序 `(y DESC, x DESC)` 分配攻防职责，在任意 `M >= 1` 下严格满足小队置换等变与 $C_2$ 中心对称等变；
+  - 出生布局同时满足任意 `(N, M)` 无重叠间距（含奇数 $M$ 的 Leader 避让）与**无线电连通约束（`min(0.28·arena_half, 0.72·comm_radius)`）**，确保即使在 `80m×80m M=4` 下开局 10 拍内即可达成 `100%` 多跳指令连通。
+- **40m × 40m 标准战场与 80m × 80m 双倍大地图零样本压测**：
+  - 标准训练战场 `arena_half = 20.0 m`（`40m×40m`）、`max_steps = 450`；支持 CLI `--arena-half 40.0 --max-steps 900` 无缝切换至 `80m×80m` 双倍地图（面积 4×）；
+  - `K ∈ [3, 6]` 个不重叠静态战略视野点（半径 `2.2 m`，对称评估满足精确 $C_2$ 中心对称）。
+- **非对称战略视野点 + 双向多跳回传视野 + 可学习自适应 TTL**：
+  - Leader 站入视野点时，出向直连发令半径 `8.0 m → 16.0 m`、通信惩罚降至 `0.35×`、Leader 直视半径 `10.5 m → 17.0 m`；**Follower → Leader 上行接收半径严格维持 `8.0 m`**，远程侦察情报必须依赖 Follower 多跳 Gossip 接力回传；
+  - 双向敌/友本地信念缓存采用 Max-Timestamp CRDT 合并（单跳/拍、双缓冲防雪崩、确认击杀防复活）；Follower 策略输入严格局限在本地直视 FOV；
+  - 宽松缓存硬上限 `max_cache_age = 80` 拍，`LeaderActor` 内置上下文条件化 `ttl_head` 实时输出 `(eff_ttl_ally, eff_ttl_enemy) ∈ [5, 80]` 拍，通过符号安全加权均值 + 对数平移最大池化（`_weighted_masked_mean_max`）实现可微分软衰减过滤（直视目标权重硬锁 `1.0`）。
 - **刚性碰撞、持久化联赛对手池与并发 CAS 晋升门禁**：
-  - Leader 半径 `0.55 m`、Follower 半径 `0.45 m`，采用 $C_2$ 等变同步 Jacobi 碰撞投影 + 墙面截断，穿透容差 `≤ 0.01 m`；
-  - 仓库维护规范主模型 [`models/best_team_mappo.pt`](models/best_team_mappo.pt) 与精选 6 快照不可变对手池 [`models/league_pool/`](models/league_pool/)（`manifest.json` + 内容寻址 `<entry_id>_<sha12>.pt`，全三元组 TTL 契约绑定、零 RNG 线程安全双 Actor 校验与 CAS H2H 晋升）。
+  - Leader 半径 `0.55 m`、Follower 半径 `0.45 m`，$C_2$ 等变同步 Jacobi 碰撞投影，穿透容差 `≤ 0.01 m`；
+  - 仓库维护规范主模型 [`models/best_team_mappo.pt`](models/best_team_mappo.pt) 与精选联赛对手池 [`models/league_pool/`](models/league_pool/)（`manifest.json` + 内容寻址 `.pt`，全三元组 TTL 契约绑定与 CAS H2H 晋升）。
 
-## 实测基准（v5，Colab NVIDIA A100-SXM4-40GB，48 并行环境）
+## 实测基准（v6，Colab NVIDIA L4 / Tesla T4，48 并行环境，仅在 `40m×40m` 混合 `6:2` & `12:3` 训练）
 
-### 1. 多尺度泛化、零样本扩展与自适应 TTL（规范权重 `models/best_team_mappo.pt`，Stage 4 `gen3_main`）
+### 1. 标准 `40m×40m` 多小队表现 & `80m×80m M=4` 双倍地图双倍小组零样本极限压测
 
-| 对战规模 | 平均胜率 (WR) | KO 胜率 | 净血优 (Margin) | 直视敌 / 中继敌 (Uplink) | 自适应 TTL 友 / 敌 (ticks) | Leader 视野点占比 | 碰撞回退率 / 最大穿透 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`7v7` (`N=6`)** | **83.3%** | **58.3%** | **+0.410** | `0.64` / `0.26` | **`55.4` / `27.0`** | 13.1% | **0.00%** / `0.0010 m` |
-| **`11v11` (`N=10`)** | **100.0%** | **56.2%** | **+0.820** | `0.60` / **`1.44` (2.4×)** | **`57.3` / `27.0`** | 10.3% | **0.00%** / `0.0010 m` |
-| **`21v21` (`N=20`，零样本)** | **100.0%** | **70.8%** | **+0.836** | `0.96` / **`4.71` (4.9×)** | **`55.6` / `26.8`** | 10.6% | **0.05%** / `0.0065 m` |
+| 战场与编组 | 性质 | 平均胜率 (WR) | KO 胜率 | 净血优 (Margin) | 均局时 (ticks) | 指令覆盖率 (Cov) / 均龄 | 直视敌 / 中继敌 / 中继友 | 自适应 TTL 友 / 敌 | 碰撞回退 / 最大穿透 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`40m` `7v7` (`N=6, M=2`)** | 训练尺度 | **95.8%** | **70.8%** | **+0.828** | `237.4` | `68.2%` / `24.0t` | `1.13` / `0.39` / `0.08` | **`39.1` / `32.8`** | **0.00%** / `0.0010 m` |
+| **`40m` `13v13` (`N=12, M=3`)** | 训练尺度 | **95.8%** | **75.0%** | **+0.726** | `180.3` | **`77.0%`** / `13.5t` | `1.93` / `1.20` / `0.14` | **`39.7` / `34.0`** | **0.00%** / `0.0042 m` |
+| **`40m` `21v21` (`N=20, M=4`)** | **零样本跨 $M$** | **91.7%** | **72.9%** | **+0.799** | `213.4` | **`76.0%`** / `13.3t` | `3.19` / **`2.71`** / `1.94` | **`40.5` / `34.6`** | **0.00%** / `0.0088 m` |
+| **`80m` `25v25` (`N=24, M=6`)** | **零样本大地图+$M=6$** | **91.7%** | **58.3%** | **+0.657** | — | 密集 6 队中继 | — | — | `0.0044 m` |
+| **`80m` `21v21` (`N=20, M=4`)** | **零样本双倍图+$M=4$** | **38.9%** | 22.2% | **+0.186** | `677.7` | **`22.2%` / `241.0t`** | `0.75` / `0.46` / `2.69` | **`35.1` / `26.8`** | **0.00%** / `0.0029 m` |
+| **`80m` `33v33` (`N=32, M=4`)** | **零样本双倍图+$M=4$** | **50.0%** | 11.1% | `-0.029` | `757.1` | **`10.9%` / `307.4t`** | `0.70` / `0.46` / `2.97` | **`34.6` / `25.8`** | **0.00%** / `0.0053 m` |
+| **`40m` `5v5` (`N=4, M=1`)** | 极端单小队零样本 | 33.3% | 33.3% | `-0.021` | — | — | — | — | `0.0010 m` |
 
-- **涌现出战术非对称自适应 TTL（零人工塑形）**：`LeaderActor` 在 `[5, 80]` 区间内自主分化出**长记友方编队（均 `~56` 拍，`p10–p90 ≈ 38–70` 拍，`std ≈ 10–12` 拍）**与**短滤陈旧敌情（均 `~27` 拍，`p10–p90 ≈ 21–34` 拍，`std ≈ 4.5–5.0` 拍）**；且在单局实测轨迹中与视野点占点状态动态联动（站上视野点拉长记忆、激烈交火时收紧敌情时效）。
-- **Stage 3 跃升验证**：从固定 `35` 拍的 Scripted Leader 切换至可学习自适应 TTL 的 `LeaderActor` 后，Anchor 胜率从 `50.0%`（BC-init）一路跃升至 **`100.0%`（Margin `+0.949`）**，对 Pre-Stage-3 脚本指挥官配对 H2H 在 `7v7` 与 `11v11` 均达成 **`100.0%` WR / `100.0%` KO**。
+- **核心结论——架构零样本泛化成功，双倍地图稀疏 4 队暴露物理通信尺度律**：
+  1. **可变小组数 $M$ 架构本身成功泛化**：同一权重在 `40m 21v21 M=4` 达成 **`91.7%` WR / `72.9%` KO / `+0.799` Margin**，在 **`80m 25v25 M=6`** 达成 **`91.7%` WR / `58.3%` KO / `+0.657` Margin**，全尺度角落滞留率均为 **`0.00%`**、碰撞回退率 **`0.00%`**；
+  2. **`80m×80m M=4` 掉点的因果锁死**：`80m` 下开局 `tick10` 与 `tick30` 指令覆盖率均为 **`100.0%`**，但进入中后期后固定 `8m` 无线电直连半径相对 `80m` 战场长度比缩减至 `1/10`，4 队分兵拉断多跳中继链，使整局均覆盖率从 `76.0%` 骤降至 `10.9%–22.2%`、指令均龄飙升至 `241–307` 拍；
+  3. **配对 Gossip vs Ideal Broadcast 因果消融铁证**（同一权重、同种子换边）：
+     - **`40m 13v13 M=3`**（16 局）：Local Gossip **`87.5%` WR/KO**（`+0.706`，Cov `78.5%`，`101.9` 拍）→ Ideal Broadcast **`100.0%` WR/KO**（`+0.809`，Cov `100%`，`94.2` 拍）；
+     - **`80m 21v21 M=4`**（12 局）：Local Gossip **`66.7%` WR/KO**（`+0.711`，Cov `43.8%`，CmdAge `165.5t`，`477.3` 拍）→ Ideal Broadcast **`83.3%` WR/KO**（`+0.813`，Cov `100%`，CmdAge `4.5t`，**`283.8` 拍，提速 40.5%**），中继敌/友数分别提升 `3.7×`（`1.17 → 4.37`）与 `3.0×`（`3.27 → 9.77`）。
+- **Stage 3 跃升与自适应 TTL 实测**：
+  - `Stage 3` 可变 $M$ `LeaderActor` 经两轮零饱和 BC+DAgger（`wp_mse=0.0142, sat=(0%, 0%)`）与 PPO 联合训练后，AnchorWR 达 **`100.0%`（Margin `+0.941`）**，对 Pre-Stage-3 脚本指挥官配对 H2H 在 `7v7 M=2` 达 **`75.0%` WR/KO**，在 `13v13 M=3` 达 **`100.0%` WR/KO（Margin `+0.693`）**；
+  - 实时自适应 TTL 保持清晰友/敌分化且随战场尺度动态收缩：`40m 13v13 M=3` 为友 **`37.2`**（p10–p90 `27.5–50.0`）/ 敌 **`32.7`**（`20.2–50.7`）；`80m 21v21 M=4` 自动收紧敌情时效至友 **`35.2`**（`29.1–43.6`）/ 敌 **`26.6`**（`19.1–35.6`）。
 
-### 2. 联赛对手池 6×6 全循环 H2H 矩阵（`models/league_pool/`，`11v11` 12 局/对换边 Score Rate）
+### 2. 联赛对手池 3×3 全循环 H2H 矩阵（`models/league_pool/`，`40m 13v13 M=3` 换边 Score Rate）
 
-| 行 vs 列 | `gen0_main` | `gen1_main` | `gen2_exp` | `gen2_main` | `gen3_exp` | `gen3_main` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`gen0_main`（S3 峰值）** | — | 8.3% | 16.7% | 16.7% | 0.0% | 0.0% |
-| **`gen1_main`** | **91.7%** | — | **66.7%** | 33.3% | 0.0% | 50.0% |
-| **`gen2_exploiter`** | **83.3%** | 33.3% | — | **83.3%** | 16.7% | 50.0% |
-| **`gen2_main`** | **83.3%** | **66.7%** | 16.7% | — | 0.0% | **58.3%** |
-| **`gen3_exploiter`** | **100.0%** | **100.0%** | **83.3%** | **100.0%** | — | **66.7%** |
-| **`gen3_main`（规范主模型）** | **100.0%** | 50.0% | 50.0% | 41.7% | 33.3% | — |
+| 行 vs 列 | `gen0_main`（S3 峰值） | `gen2_exploiter` | `gen3_exploiter` |
+| --- | ---: | ---: | ---: |
+| **`gen0_main`** | — | 25.0% | 25.0% |
+| **`gen2_exploiter`** | **75.0%** | — | **75.0%** |
+| **`gen3_exploiter`** | **75.0%** | 25.0% | — |
 
-- 3 代 Main + Exploiter 联赛全部 3 代 Exploiter 达标准入（Gen 1/2/3 对当期 Main H2H 分别达 `43.8% / 56.2% / 100.0%`），池内呈现清晰的代际碾压（`gen1/2/3_main` 对 Stage 3 峰值 `gen0_main` 达 `91.7% / 83.3% / 100.0%`）与非传递博弈（`gen2_exploiter` 克 `gen2_main` `83.3%`，反被 `gen1_main` 以 `66.7%` 反制）。
+- 3 代 Main + Exploiter 联赛全部 3 代 Exploiter 均 100% 达标准入（Gen 1/2/3 对当期 Main H2H 分别达 `43.8% / 100.0% / 46.9%`，其中 Gen 3 Exploiter AnchorWR `100.0%`）。
 
-### 3. 40m 空间诊断、配对通信消融与 A100 硬件开销
-- **40m 空间分布（`11v11`，16 局）**：Leader 与 Follower 角落滞留率（`|x|>16m & |y|>16m`）均为 **`0.00%`**，Leader 均距中心 `14.32 m`，碰撞回退率 **`0.00%`**。
-- **Local Gossip vs Ideal Broadcast 配对消融（`11v11`，20 局换边）**：
-  - **Event-Triggered Gossip（实战多跳回传）**：**`100.0% WR / 100.0% KO`**，净血优 **`+0.920`**，均局时 `168.2` 拍，视野点占点率 **`20.5%`**，均直视敌 `0.91` / 中继敌 `1.81` / 中继友 `0.79`，中继均龄 `27.5` 拍，自适应 TTL **`59.4 / 27.3`** 拍；
-  - **Ideal Broadcast（无延迟上界）**：**`100.0% WR / 100.0% KO`**，净血优 `+0.886`，均局时 **`133.6` 拍（快 20.6%）**，视野点占点率 `16.0%`，均中继敌 `3.40` / 中继友 `4.33`，中继均龄 `1.13` 拍。
-- **A100 硬件基准（`40m×40m`, `21v21`, `E=48`, 5 步预热 + 30 步 CUDA 同步计时）**：完整 `env.step` 均值 **`40.79 ms`**（P95 **`41.30 ms`**），常驻显存 **`3.51 MiB`**，峰值瞬态显存 **`14.43 MiB`**。
+### 3. CUDA 吞吐与显存基准（Tesla T4，48 并行环境，10 步预热 + 50 步同步计时）
+
+| 场景配置 (`E=48`) | 单步均值耗时 | P50 / P95 | 常驻显存 | 峰值显存 |
+| --- | ---: | ---: | ---: | ---: |
+| `40m×40m` `21v21 M=4` | `85.88 ms` | `87.26 / 96.06 ms` | `23.99 MiB` | `43.12 MiB` |
+| `80m×80m` `21v21 M=4` | `88.95 ms` | `84.04 / 113.86 ms` | `23.99 MiB` | `42.65 MiB` |
+| `80m×80m` `33v33 M=4` | `89.91 ms` | `88.43 / 100.71 ms` | `30.29 MiB` | `75.89 MiB` |
 
 ## 快速运行
 ```bash
-# 运行全部 42 项核心不变量与回归测试（40m 几何、碰撞、非对称视野点、双向多跳回传、自适应 TTL、持久化联赛池与 CAS H2H）
+# 运行全部 49 项核心不变量与回归测试（含可变小队数 M 置换等变性、梯度隔离、80m 连通布局与全套 v5/v6 回归）
 python -m unittest discover -s tests -v
 
-# 完整四阶段训练（连续 Stage 1–3 + 3 代 Main+Exploiter League 与持久化池精选）
-python train.py --stage all --scales 6 10 --num-envs 48 --rollout-steps 160 \
-  --stage1-bc-steps 250 --stage1-iters 40 --stage2-iters 30 --stage3-iters 48 \
-  --stage3-freeze-follower-iters 20 --stage3-bc-steps 250 --league-generations 3 \
-  --exploiter-iters 30 --league-main-iters 24 --eval-interval 10 --eval-games 8
+# 完整四阶段训练（40m 混合 6:2 与 12:3，连续 Stage 1–3 + 3 代 Main+Exploiter League）
+python train.py --stage all --scales 6:2 12:3 --num-envs 48 --rollout-steps 160 \
+  --stage1-bc-steps 350 --stage1-iters 50 --stage2-iters 50 --stage3-iters 50 \
+  --stage3-freeze-follower-iters 20 --stage3-bc-steps 300 --league-generations 3 \
+  --exploiter-iters 20 --league-main-iters 30 --eval-interval 10 --eval-games 8
 
-# 多尺度泛化评测 + 联赛对手池全量 H2H + 导出 40m 2D 动画 GIF 与关键帧
+# 标准 40m 多小组泛化评测（含零样本 21v21 M=4）+ 联赛对手池 H2H + 导出回放
 python evaluate.py --checkpoint models/best_team_mappo.pt --pool-dir models/league_pool \
-  --scales 6 10 20 --replay-gif results/battle_v5.gif --keyframes-png results/keyframes_v5.png
+  --scales 6:2 12:3 20:4 --replay-scale 12:3 \
+  --replay-gif results/battle_v6_40m.gif --keyframes-png results/keyframes_v6_40m.png
+
+# 双倍地图 80m×80m + 双倍小组 M=4 零样本极限压测
+python evaluate.py --checkpoint models/best_team_mappo.pt --arena-half 40.0 --max-steps 900 \
+  --scales 20:4 32:4 --ablation-scale 20:4 --replay-scale 20:4 \
+  --replay-gif results/battle_v6_80m_m4.gif --keyframes-png results/keyframes_v6_80m_m4.png
 ```
