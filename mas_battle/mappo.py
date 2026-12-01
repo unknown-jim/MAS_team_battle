@@ -46,13 +46,20 @@ import torch.optim as optim
 from .config import (
     BattleConfig,
     DEFAULT_DEVICE,
+    DEFAULT_TRAIN_SCALES,
+    ENTITY_FEAT_DIM,
+    FOLLOWER_SELF_DIM,
     K_CTX_ALLIES,
     K_CTX_ENEMIES,
     K_SKILL_CANDS,
     LEADER_ENTITY_FEAT_DIM,
+    LEADER_SELF_DIM,
+    LEADER_SQUAD_FEAT_DIM,
     MAX_VANTAGE_POINTS,
     OBS_LAYOUT,
     OBS_VERSION,
+    normalize_scale_specs,
+    scale_key,
 )
 from .networks import (
     FollowerHybridActor,
@@ -403,6 +410,7 @@ def _validate_actor_state_dicts_zero_rng(
         f_state,
         l_state,
         leader_kind=leader_kind,
+        num_heads=int(num_heads),
         max_cache_age=int(max_cache_age),
         min_adaptive_ttl=float(min_adaptive_ttl),
         scripted_leader_ttl=float(eff_sttl),
@@ -412,6 +420,7 @@ def _validate_actor_state_dicts_zero_rng(
         tmp_l = (
             LeaderActor(
                 hidden_dim=hidden_dim,
+                num_heads=num_heads,
                 max_cache_age=int(max_cache_age),
                 min_adaptive_ttl=float(min_adaptive_ttl),
                 scripted_leader_ttl=float(eff_sttl),
@@ -518,7 +527,10 @@ def _checkpoint_schema(
         "k_ctx_allies": int(K_CTX_ALLIES),
         "k_ctx_enemies": int(K_CTX_ENEMIES),
         "k_skill_cands": int(K_SKILL_CANDS),
+        "entity_feat_dim": int(ENTITY_FEAT_DIM),
+        "leader_self_dim": int(LEADER_SELF_DIM),
         "leader_entity_feat_dim": int(LEADER_ENTITY_FEAT_DIM),
+        "leader_squad_feat_dim": int(LEADER_SQUAD_FEAT_DIM),
         "max_vantage_points": int(MAX_VANTAGE_POINTS),
         "max_cache_age": int(eff_max),
         "min_adaptive_ttl": float(eff_min),
@@ -540,15 +552,35 @@ def _check_scalar_int64_buffer(state: dict, key: str, expected: int, owner: str)
         raise ValueError(f"Invalid {owner} buffer {key}: expected {expected}")
 
 
+def _check_obs_version_buffer_mismatch(state: dict, owner: str):
+    """Classify valid legacy int64 `_obs_version != OBS_VERSION` as CheckpointSchemaMismatchError BEFORE new-buffer checks."""
+    v = state.get("_obs_version")
+    if (
+        isinstance(v, torch.Tensor)
+        and not v.is_meta
+        and v.layout == torch.strided
+        and v.shape == ()
+        and v.dtype == torch.int64
+    ):
+        ver = int(v.item())
+        if ver > 0 and ver != int(OBS_VERSION):
+            raise CheckpointSchemaMismatchError(
+                f"Incompatible {owner} _obs_version buffer {ver} (expected {OBS_VERSION})"
+            )
+
+
 def _validate_actor_buffers(
     follower_state: dict,
     leader_state: Optional[dict] = None,
     *,
     leader_kind: str = "scripted",
+    num_heads: Optional[int] = None,
     max_cache_age: Optional[int] = None,
     min_adaptive_ttl: Optional[float] = None,
     scripted_leader_ttl: Optional[float] = None,
 ):
+    if num_heads is not None and (not _is_strict_int(num_heads) or num_heads <= 0):
+        raise ValueError(f"num_heads must be a positive int, got {num_heads!r}")
     if max_cache_age is not None and not _is_strict_int(max_cache_age):
         raise ValueError(f"max_cache_age must be an int, got {max_cache_age!r}")
     if min_adaptive_ttl is not None and not _is_finite_real(min_adaptive_ttl):
@@ -557,19 +589,40 @@ def _validate_actor_buffers(
         raise ValueError(f"scripted_leader_ttl must be a finite real, got {scripted_leader_ttl!r}")
     if not isinstance(follower_state, dict):
         raise ValueError("Missing follower state_dict")
+    _check_obs_version_buffer_mismatch(follower_state, "follower")
     _check_scalar_int64_buffer(follower_state, "_obs_version", OBS_VERSION, "follower")
     _check_scalar_int64_buffer(follower_state, "_k_skill", K_SKILL_CANDS, "follower")
+    _check_scalar_int64_buffer(follower_state, "_entity_feat_dim", ENTITY_FEAT_DIM, "follower")
+    _check_scalar_int64_buffer(follower_state, "_follower_self_dim", FOLLOWER_SELF_DIM, "follower")
+    if num_heads is not None:
+        _check_scalar_int64_buffer(follower_state, "_num_heads", int(num_heads), "follower")
+    else:
+        f_nh = follower_state.get("_num_heads")
+        if (
+            not isinstance(f_nh, torch.Tensor)
+            or f_nh.is_meta
+            or f_nh.layout != torch.strided
+            or f_nh.shape != ()
+            or f_nh.dtype != torch.int64
+            or int(f_nh.item()) <= 0
+        ):
+            raise ValueError("Invalid follower buffer _num_heads")
     if leader_kind == "learned":
         if not isinstance(leader_state, dict):
             raise ValueError("Missing leader state_dict for leader_kind='learned'")
+        _check_obs_version_buffer_mismatch(leader_state, "leader")
         _check_scalar_int64_buffer(leader_state, "_obs_version", OBS_VERSION, "leader")
         _check_scalar_int64_buffer(leader_state, "_max_vp", MAX_VANTAGE_POINTS, "leader")
+        _check_scalar_int64_buffer(leader_state, "_leader_self_dim", LEADER_SELF_DIM, "leader")
         _check_scalar_int64_buffer(leader_state, "_leader_entity_dim", LEADER_ENTITY_FEAT_DIM, "leader")
+        _check_scalar_int64_buffer(leader_state, "_leader_squad_dim", LEADER_SQUAD_FEAT_DIM, "leader")
+        exp_nh = int(num_heads) if num_heads is not None else int(follower_state["_num_heads"].item())
+        _check_scalar_int64_buffer(leader_state, "_num_heads", exp_nh, "leader")
         v_max = leader_state.get("_max_cache_age")
         v_min_bits = leader_state.get("_min_adaptive_ttl_bits")
         v_sttl_bits = leader_state.get("_scripted_leader_ttl_bits")
         if "_scripted_leader_ttl_bits" not in leader_state:
-            # Valid legacy v5 (pre-_scripted_leader_ttl_bits) checkpoints carried scripted_leader_ttl
+            # Valid pre-_scripted_leader_ttl_bits checkpoints carried scripted_leader_ttl
             # in header only; classify as schema mismatch rather than file corruption so existing
             # canonical files are NEVER silently overwritten when allow_schema_upgrade=False!
             if (
@@ -586,7 +639,7 @@ def _validate_actor_buffers(
                 and _valid_ttl_contract(int(v_max.item()), _unpack_float64_bits(int(v_min_bits.item())))
             ):
                 raise CheckpointSchemaMismatchError(
-                    "Legacy v5 leader state_dict is missing _scripted_leader_ttl_bits buffer"
+                    "Legacy leader state_dict is missing _scripted_leader_ttl_bits buffer"
                 )
         for b_name, b_val in (
             ("_max_cache_age", v_max),
@@ -661,7 +714,10 @@ def _validate_team_checkpoint_dict(
         ("k_ctx_allies", K_CTX_ALLIES),
         ("k_ctx_enemies", K_CTX_ENEMIES),
         ("k_skill_cands", K_SKILL_CANDS),
+        ("entity_feat_dim", ENTITY_FEAT_DIM),
+        ("leader_self_dim", LEADER_SELF_DIM),
         ("leader_entity_feat_dim", LEADER_ENTITY_FEAT_DIM),
+        ("leader_squad_feat_dim", LEADER_SQUAD_FEAT_DIM),
         ("max_vantage_points", MAX_VANTAGE_POINTS),
     ):
         if ckpt.get(k) != int(expected):
@@ -692,10 +748,16 @@ def _validate_team_checkpoint_dict(
         raise ValueError(f"Checkpoint missing required metadata key 'leader_style': {source_label}")
     if ckpt.get("leader_style") not in ("balanced", "aggressive", "defensive"):
         raise ValueError(f"Invalid checkpoint leader_style: {ckpt.get('leader_style')!r}")
+    ckpt_nh = ckpt.get("num_heads")
+    if not _valid_arch_dims(ckpt.get("hidden_dim"), ckpt_nh):
+        raise ValueError(
+            f"Invalid checkpoint architecture dims: hidden_dim={ckpt.get('hidden_dim')!r}, num_heads={ckpt_nh!r}"
+        )
     _validate_actor_buffers(
         ckpt.get("follower"),
         ckpt.get("leader"),
         leader_kind=str(ckpt.get("leader_kind")),
+        num_heads=int(ckpt_nh),
         max_cache_age=int(ckpt_max_age),
         min_adaptive_ttl=float(ckpt_min_ttl),
         scripted_leader_ttl=float(ckpt_scripted_ttl),
@@ -756,11 +818,17 @@ def save_canonical_team_checkpoint(
         raise ValueError(f"leader_style must be balanced/aggressive/defensive, got {leader_style!r}")
     if leader_kind == "learned" and leader_actor is None:
         raise ValueError("leader_actor must be provided when leader_kind='learned'")
-    if leader_kind == "learned" and leader_actor is not None and int(leader_actor.hidden_dim) != int(follower_actor.hidden_dim):
-        raise ValueError(
-            f"leader_actor.hidden_dim ({leader_actor.hidden_dim}) must match "
-            f"follower_actor.hidden_dim ({follower_actor.hidden_dim})"
-        )
+    if leader_kind == "learned" and leader_actor is not None:
+        if int(leader_actor.hidden_dim) != int(follower_actor.hidden_dim):
+            raise ValueError(
+                f"leader_actor.hidden_dim ({leader_actor.hidden_dim}) must match "
+                f"follower_actor.hidden_dim ({follower_actor.hidden_dim})"
+            )
+        if int(leader_actor.num_heads) != int(follower_actor.num_heads):
+            raise ValueError(
+                f"leader_actor.num_heads ({leader_actor.num_heads}) must match "
+                f"follower_actor.num_heads ({follower_actor.num_heads})"
+            )
     if not _valid_arch_dims(follower_actor.hidden_dim, follower_actor.num_heads):
         raise ValueError(
             f"Invalid follower_actor dims: hidden_dim={follower_actor.hidden_dim}, num_heads={follower_actor.num_heads}"
@@ -778,6 +846,7 @@ def save_canonical_team_checkpoint(
         f_state_cpu,
         l_state_cpu,
         leader_kind=leader_kind,
+        num_heads=int(follower_actor.num_heads),
         max_cache_age=eff_max_age,
         min_adaptive_ttl=eff_min_ttl,
         scripted_leader_ttl=eff_scripted_ttl,
@@ -932,7 +1001,9 @@ def save_canonical_team_checkpoint(
                     for k in (
                         "algorithm", "obs_version", "obs_layout",
                         "k_ctx_allies", "k_ctx_enemies", "k_skill_cands",
-                        "leader_entity_feat_dim", "max_vantage_points",
+                        "entity_feat_dim", "leader_self_dim",
+                        "leader_entity_feat_dim", "leader_squad_feat_dim",
+                        "max_vantage_points",
                         "max_cache_age", "min_adaptive_ttl", "scripted_leader_ttl",
                     )
                 )
@@ -1013,11 +1084,17 @@ def save_stage_checkpoint(
         raise ValueError(f"leader_style must be balanced/aggressive/defensive, got {leader_style!r}")
     if leader_kind == "learned" and leader_actor is None:
         raise ValueError("leader_actor must be provided when leader_kind='learned'")
-    if leader_kind == "learned" and leader_actor is not None and int(leader_actor.hidden_dim) != int(follower_actor.hidden_dim):
-        raise ValueError(
-            f"leader_actor.hidden_dim ({leader_actor.hidden_dim}) must match "
-            f"follower_actor.hidden_dim ({follower_actor.hidden_dim})"
-        )
+    if leader_kind == "learned" and leader_actor is not None:
+        if int(leader_actor.hidden_dim) != int(follower_actor.hidden_dim):
+            raise ValueError(
+                f"leader_actor.hidden_dim ({leader_actor.hidden_dim}) must match "
+                f"follower_actor.hidden_dim ({follower_actor.hidden_dim})"
+            )
+        if int(leader_actor.num_heads) != int(follower_actor.num_heads):
+            raise ValueError(
+                f"leader_actor.num_heads ({leader_actor.num_heads}) must match "
+                f"follower_actor.num_heads ({follower_actor.num_heads})"
+            )
     if not _valid_arch_dims(follower_actor.hidden_dim, follower_actor.num_heads):
         raise ValueError(
             f"Invalid follower_actor dims: hidden_dim={follower_actor.hidden_dim}, num_heads={follower_actor.num_heads}"
@@ -1035,6 +1112,7 @@ def save_stage_checkpoint(
         f_state_cpu,
         l_state_cpu,
         leader_kind=leader_kind,
+        num_heads=int(follower_actor.num_heads),
         max_cache_age=eff_max_age,
         min_adaptive_ttl=eff_min_ttl,
         scripted_leader_ttl=eff_scripted_ttl,
@@ -1151,6 +1229,7 @@ def _materialize_ckpt_policy_zero_rng(
         with torch.device("meta"):
             tmp_l = LeaderActor(
                 hidden_dim=int(h),
+                num_heads=int(nh),
                 max_cache_age=ckpt_max_age,
                 min_adaptive_ttl=ckpt_min_ttl,
                 scripted_leader_ttl=ckpt_scripted_ttl,
@@ -1230,10 +1309,12 @@ def promote_canonical_via_h2h(
         raise ValueError("leader_actor must be provided when leader_kind='learned'")
     if not _valid_arch_dims(follower_actor.hidden_dim, follower_actor.num_heads):
         raise ValueError("Invalid follower_actor dimensions")
-    if leader_kind == "learned" and int(leader_actor.hidden_dim) != int(follower_actor.hidden_dim):
-        raise ValueError("leader_actor.hidden_dim must match follower_actor.hidden_dim")
-    if not scales or any(isinstance(s, (bool, np.bool_)) or not isinstance(s, (int, np.integer)) or int(s) < 1 for s in scales):
-        raise ValueError(f"scales must be a non-empty sequence of positive integers, got {scales!r}")
+    if leader_kind == "learned":
+        if int(leader_actor.hidden_dim) != int(follower_actor.hidden_dim):
+            raise ValueError("leader_actor.hidden_dim must match follower_actor.hidden_dim")
+        if int(leader_actor.num_heads) != int(follower_actor.num_heads):
+            raise ValueError("leader_actor.num_heads must match follower_actor.num_heads")
+    norm_scales = normalize_scale_specs(scales)
     if isinstance(games_per_anchor, (bool, np.bool_)) or int(games_per_anchor) < 2 or (int(games_per_anchor) % 2 != 0):
         raise ValueError(f"games_per_anchor must be an even integer >= 2, got {games_per_anchor!r}")
     if h2h_games_per_scale < 2 or (h2h_games_per_scale % 2 != 0):
@@ -1246,7 +1327,7 @@ def promote_canonical_via_h2h(
         raise ValueError(f"score must be finite, got {score!r}")
 
     expected_base_sig = compute_base_protocol_signature(
-        cfg, scales=tuple(scales), games_per_anchor=int(games_per_anchor), seed=int(seed)
+        cfg, scales=norm_scales, games_per_anchor=int(games_per_anchor), seed=int(seed)
     )
     if base_protocol_signature and str(base_protocol_signature) != expected_base_sig:
         raise ValueError(
@@ -1268,6 +1349,7 @@ def promote_canonical_via_h2h(
         f_state_cpu,
         l_state_cpu,
         leader_kind=leader_kind,
+        num_heads=int(follower_actor.num_heads),
         max_cache_age=eff_max_age,
         min_adaptive_ttl=eff_min_ttl,
         scripted_leader_ttl=eff_scripted_ttl,
@@ -1330,7 +1412,7 @@ def promote_canonical_via_h2h(
     cand_anchor_ev = evaluate_canonical_team_score(
         cand_policy,
         cfg=cfg,
-        scales=scales,
+        scales=norm_scales,
         games_per_anchor=games_per_anchor,
         seed=seed,
         device=dev,
@@ -1507,7 +1589,7 @@ def promote_canonical_via_h2h(
         inc_anchor_ev = evaluate_canonical_team_score(
             incumbent_policy,
             cfg=cfg,
-            scales=scales,
+            scales=norm_scales,
             games_per_anchor=games_per_anchor,
             seed=seed,
             device=dev,
@@ -1517,10 +1599,11 @@ def promote_canonical_via_h2h(
 
         h2h_srs, h2h_wrs, h2h_margins = [], [], []
         h2h_by_scale = {}
-        for s_idx, n in enumerate(scales):
+        for s_idx, (n, m) in enumerate(norm_scales):
             r_h = evaluate_matchup(
                 cand_policy, incumbent_policy,
                 num_followers=int(n),
+                num_squads=int(m),
                 num_games=int(h2h_games_per_scale),
                 cfg=cfg,
                 device=dev,
@@ -1531,7 +1614,9 @@ def promote_canonical_via_h2h(
             h2h_srs.append(float(r_h["score_rate"]))
             h2h_wrs.append(float(r_h["win_rate"]))
             h2h_margins.append(float(r_h["mean_hp_margin"]))
-            h2h_by_scale[str(n)] = {
+            h2h_by_scale[scale_key(n, m)] = {
+                "N": int(n),
+                "M": int(m),
                 "win_rate": float(r_h["win_rate"]),
                 "score_rate": float(r_h["score_rate"]),
                 "ko_win_rate": float(r_h["ko_win_rate"]),
@@ -1665,6 +1750,11 @@ def load_team_checkpoint_dict_for_training(
         raise ValueError(
             f"Checkpoint architecture (hidden_dim={h_dim}, num_heads={n_heads}) does not match "
             f"training config (hidden_dim={cfg.hidden_dim}, num_heads={cfg.num_heads})"
+        )
+    if int(follower_actor.num_heads) != int(cfg.num_heads) or int(leader_actor.num_heads) != int(cfg.num_heads):
+        raise ValueError(
+            f"Target actors num_heads (follower={follower_actor.num_heads}, leader={leader_actor.num_heads}) "
+            f"must match training config num_heads={cfg.num_heads}"
         )
 
     leader_kind = str(ckpt["leader_kind"])
@@ -1809,6 +1899,7 @@ class TeamMAPPOTrainer:
         self.follower_actor = FollowerHybridActor(hidden_dim=cfg.hidden_dim, num_heads=cfg.num_heads).to(self.device)
         self.leader_actor = LeaderActor(
             hidden_dim=cfg.hidden_dim,
+            num_heads=cfg.num_heads,
             max_cache_age=cfg.max_cache_age,
             min_adaptive_ttl=cfg.min_adaptive_ttl,
             scripted_leader_ttl=cfg.scripted_leader_ttl,
@@ -1843,6 +1934,10 @@ class TeamMAPPOTrainer:
             obs["critic_self_mask"][:, team],
             obs["critic_opp_entities"][:, team],
             obs["critic_opp_mask"][:, team],
+            obs["critic_self_squads"][:, team],
+            obs["critic_self_squad_mask"][:, team],
+            obs["critic_opp_squads"][:, team],
+            obs["critic_opp_squad_mask"][:, team],
             obs["critic_global"][:, team],
             obs["critic_vantage_feats"][:, team],
             obs["critic_vantage_mask"][:, team],
@@ -1864,6 +1959,10 @@ class TeamMAPPOTrainer:
         s_m = batch["critic_self_mask"].reshape(N_tot, -1)
         o_ent = batch["critic_opp_entities"].reshape(N_tot, *batch["critic_opp_entities"].shape[2:])
         o_m = batch["critic_opp_mask"].reshape(N_tot, -1)
+        s_sq = batch["critic_self_squads"].reshape(N_tot, *batch["critic_self_squads"].shape[2:])
+        s_sqm = batch["critic_self_squad_mask"].reshape(N_tot, -1)
+        o_sq = batch["critic_opp_squads"].reshape(N_tot, *batch["critic_opp_squads"].shape[2:])
+        o_sqm = batch["critic_opp_squad_mask"].reshape(N_tot, -1)
         g_feat = batch["critic_global"].reshape(N_tot, -1)
         v_feat = batch["critic_vantage_feats"].reshape(N_tot, *batch["critic_vantage_feats"].shape[2:])
         v_m = batch["critic_vantage_mask"].reshape(N_tot, -1)
@@ -1875,7 +1974,11 @@ class TeamMAPPOTrainer:
             perm = torch.randperm(N_tot, device=self.device)
             for start in range(0, N_tot, mb_size):
                 idx = perm[start : start + mb_size]
-                pred = self.value_net(s_ent[idx], s_m[idx], o_ent[idx], o_m[idx], g_feat[idx], v_feat[idx], v_m[idx])
+                pred = self.value_net(
+                    s_ent[idx], s_m[idx], o_ent[idx], o_m[idx],
+                    s_sq[idx], s_sqm[idx], o_sq[idx], o_sqm[idx],
+                    g_feat[idx], v_feat[idx], v_m[idx],
+                )
                 loss_unclipped = (pred - ret_flat[idx]) ** 2
                 if clip_value:
                     v_clipped = old_v_flat[idx] + torch.clamp(pred - old_v_flat[idx], -self.clip_eps, self.clip_eps)
@@ -1915,6 +2018,10 @@ class TeamMAPPOTrainer:
             s_m = batch["critic_self_mask"].reshape(N_tot, -1)
             o_ent = batch["critic_opp_entities"].reshape(N_tot, *batch["critic_opp_entities"].shape[2:])
             o_m = batch["critic_opp_mask"].reshape(N_tot, -1)
+            s_sq = batch["critic_self_squads"].reshape(N_tot, *batch["critic_self_squads"].shape[2:])
+            s_sqm = batch["critic_self_squad_mask"].reshape(N_tot, -1)
+            o_sq = batch["critic_opp_squads"].reshape(N_tot, *batch["critic_opp_squads"].shape[2:])
+            o_sqm = batch["critic_opp_squad_mask"].reshape(N_tot, -1)
             g_feat = batch["critic_global"].reshape(N_tot, -1)
             v_feat = batch["critic_vantage_feats"].reshape(N_tot, *batch["critic_vantage_feats"].shape[2:])
             v_m = batch["critic_vantage_mask"].reshape(N_tot, -1)
@@ -1924,6 +2031,7 @@ class TeamMAPPOTrainer:
                 preds.append(
                     self.value_net(
                         s_ent[start:end], s_m[start:end], o_ent[start:end], o_m[start:end],
+                        s_sq[start:end], s_sqm[start:end], o_sq[start:end], o_sqm[start:end],
                         g_feat[start:end], v_feat[start:end], v_m[start:end],
                     )
                 )
@@ -2069,6 +2177,7 @@ class TeamMAPPOTrainer:
                 "steps": 0.0,
                 "alive_rows": float(M),
                 "cmd_rows": 0.0,
+                "wp_slots": 0.0,
                 "move_mse": 0.0,
                 "wp_mse": 0.0,
                 "move_std_mean": 0.0,
@@ -2083,13 +2192,16 @@ class TeamMAPPOTrainer:
 
         l_af = dataset["leader_ally_feats"].to(self.device)
         l_am = dataset["leader_ally_mask"].to(self.device)
+        l_asq = dataset["leader_ally_squad_idx"].to(self.device, dtype=torch.long)
         l_ef = dataset["leader_enemy_feats"].to(self.device)
         l_em = dataset["leader_enemy_mask"].to(self.device)
         l_vf = dataset["leader_vantage_feats"].to(self.device)
         l_vm = dataset["leader_vantage_mask"].to(self.device)
+        l_sqf = dataset["leader_squad_feats"].to(self.device)
+        l_sqm = dataset["leader_squad_mask"].to(self.device, dtype=torch.bool)
         cmd_active = dataset["cmd_active"].to(self.device, dtype=torch.bool)
         target_move = dataset["target_move"].to(self.device)
-        target_wp = dataset["target_wp"].to(self.device).reshape(M, -1)
+        target_wp = dataset["target_wp"].to(self.device)  # (M_rows, max_M, 2)
 
         mb = min(int(batch_size), M)
         # Dedicated temporary Adam so supervised moments NEVER pollute self.leader_opt!
@@ -2105,18 +2217,21 @@ class TeamMAPPOTrainer:
                     idx = torch.arange(M, device=self.device)
 
                 m_mean, m_log_std_raw, w_mean, w_log_std_raw = self.leader_actor.distribution_params(
-                    l_self[idx], l_af[idx], l_am[idx], l_ef[idx], l_em[idx], l_vf[idx], l_vm[idx]
+                    l_self[idx], l_af[idx], l_am[idx], l_asq[idx],
+                    l_ef[idx], l_em[idx], l_vf[idx], l_vm[idx],
+                    l_sqf[idx], l_sqm[idx],
                 )
                 pred_move = torch.tanh(m_mean)
                 move_loss = F.mse_loss(pred_move, target_move[idx])
 
                 cmd_sub = cmd_active[idx]
+                active_wp = cmd_sub.unsqueeze(-1) & l_sqm[idx]  # (mb, max_M) bool
                 reg_std_move = (m_log_std_raw - float(target_move_log_std)).pow(2).mean()
-                if cmd_sub.any():
-                    pred_wp = torch.tanh(w_mean[cmd_sub])
-                    wp_loss = F.mse_loss(pred_wp, target_wp[idx][cmd_sub])
-                    reg_logit = m_mean.pow(2).mean() + w_mean[cmd_sub].pow(2).mean()
-                    reg_std_wp = (w_log_std_raw[cmd_sub] - float(target_wp_log_std)).pow(2).mean()
+                if active_wp.any():
+                    pred_wp = torch.tanh(w_mean[active_wp])
+                    wp_loss = F.mse_loss(pred_wp, target_wp[idx][active_wp])
+                    reg_logit = m_mean.pow(2).mean() + w_mean[active_wp].pow(2).mean()
+                    reg_std_wp = (w_log_std_raw[active_wp] - float(target_wp_log_std)).pow(2).mean()
                 else:
                     wp_loss = torch.zeros((), device=self.device)
                     reg_logit = m_mean.pow(2).mean()
@@ -2138,6 +2253,7 @@ class TeamMAPPOTrainer:
             m_mse_sum = 0.0
             wp_mse_sum = 0.0
             cmd_total = 0
+            wp_slot_total = 0
             m_std_sum = 0.0
             w_std_sum = 0.0
             m_sat_sum = 0.0
@@ -2147,8 +2263,9 @@ class TeamMAPPOTrainer:
             for start in range(0, M, 512):
                 end = min(M, start + 512)
                 mm, mls, wm, wls = self.leader_actor.distribution_params(
-                    l_self[start:end], l_af[start:end], l_am[start:end],
+                    l_self[start:end], l_af[start:end], l_am[start:end], l_asq[start:end],
                     l_ef[start:end], l_em[start:end], l_vf[start:end], l_vm[start:end],
+                    l_sqf[start:end], l_sqm[start:end],
                 )
                 pm = torch.tanh(mm)
                 m_mse_sum += float(((pm - target_move[start:end]) ** 2).mean(dim=-1).sum().item())
@@ -2157,27 +2274,32 @@ class TeamMAPPOTrainer:
                 m_clamp_sum += float(((mls < -4.0) | (mls > 1.0)).to(torch.float32).mean(dim=-1).sum().item())
 
                 cs = cmd_active[start:end]
-                if cs.any():
-                    pw = torch.tanh(wm[cs])
-                    c_cnt = int(cs.sum().item())
-                    cmd_total += c_cnt
-                    wp_mse_sum += float(((pw - target_wp[start:end][cs]) ** 2).mean(dim=-1).sum().item())
-                    w_std_sum += float(torch.exp(torch.clamp(wls[cs], -4.0, 1.0)).mean(dim=-1).sum().item())
+                aw = cs.unsqueeze(-1) & l_sqm[start:end]  # (chunk, max_M) bool
+                cmd_total += int((cs & l_sqm[start:end].any(dim=-1)).sum().item())
+                if aw.any():
+                    pw = torch.tanh(wm[aw])  # (S_act, 2)
+                    wls_act = wls[aw]
+                    s_cnt = int(aw.sum().item())
+                    wp_slot_total += s_cnt
+                    wp_mse_sum += float(((pw - target_wp[start:end][aw]) ** 2).mean(dim=-1).sum().item())
+                    w_std_sum += float(torch.exp(torch.clamp(wls_act, -4.0, 1.0)).mean(dim=-1).sum().item())
                     w_sat_sum += float((pw.abs() > 0.95).to(torch.float32).mean(dim=-1).sum().item())
-                    w_clamp_sum += float(((wls[cs] < -4.0) | (wls[cs] > 1.0)).to(torch.float32).mean(dim=-1).sum().item())
+                    w_clamp_sum += float(((wls_act < -4.0) | (wls_act > 1.0)).to(torch.float32).mean(dim=-1).sum().item())
+        self.leader_actor.train(was_training)
 
         return {
             "steps": float(num_steps),
             "alive_rows": float(M),
             "cmd_rows": float(cmd_total),
+            "wp_slots": float(wp_slot_total),
             "move_mse": m_mse_sum / max(1, M),
-            "wp_mse": wp_mse_sum / max(1, cmd_total) if cmd_total > 0 else 0.0,
+            "wp_mse": wp_mse_sum / max(1, wp_slot_total) if wp_slot_total > 0 else 0.0,
             "move_std_mean": m_std_sum / max(1, M),
-            "wp_std_mean": w_std_sum / max(1, cmd_total) if cmd_total > 0 else 0.0,
+            "wp_std_mean": w_std_sum / max(1, wp_slot_total) if wp_slot_total > 0 else 0.0,
             "move_sat_rate": m_sat_sum / max(1, M),
-            "wp_sat_rate": w_sat_sum / max(1, cmd_total) if cmd_total > 0 else 0.0,
+            "wp_sat_rate": w_sat_sum / max(1, wp_slot_total) if wp_slot_total > 0 else 0.0,
             "move_clamp_rate": m_clamp_sum / max(1, M),
-            "wp_clamp_rate": w_clamp_sum / max(1, cmd_total) if cmd_total > 0 else 0.0,
+            "wp_clamp_rate": w_clamp_sum / max(1, wp_slot_total) if wp_slot_total > 0 else 0.0,
         }
 
     def update_follower(self, batch: Dict[str, torch.Tensor]) -> Dict[str, float]:
@@ -2395,14 +2517,17 @@ class TeamMAPPOTrainer:
         l_self = batch["leader_self"].reshape(TE, -1)[active_idx]
         l_af = batch["leader_ally_feats"].reshape(TE, *batch["leader_ally_feats"].shape[2:])[active_idx]
         l_am = batch["leader_ally_mask"].reshape(TE, -1)[active_idx]
+        l_asq = batch["leader_ally_squad_idx"].reshape(TE, -1)[active_idx]
         l_ef = batch["leader_enemy_feats"].reshape(TE, *batch["leader_enemy_feats"].shape[2:])[active_idx]
         l_em = batch["leader_enemy_mask"].reshape(TE, -1)[active_idx]
         l_vf = batch["leader_vantage_feats"].reshape(TE, *batch["leader_vantage_feats"].shape[2:])[active_idx]
         l_vm = batch["leader_vantage_mask"].reshape(TE, -1)[active_idx]
+        l_sqf = batch["leader_squad_feats"].reshape(TE, *batch["leader_squad_feats"].shape[2:])[active_idx]
+        l_sqm = batch["leader_squad_mask"].reshape(TE, -1)[active_idx]
         pre_move = batch["leader_pre_move"].reshape(TE, 2)[active_idx]
-        pre_wp = batch["leader_pre_wp"].reshape(TE, 4)[active_idx]
+        pre_wp = batch["leader_pre_wp"].reshape(TE, *batch["leader_pre_wp"].shape[2:])[active_idx]  # (M_act, M, 2)
         old_lp_move = batch["leader_old_logp_move"].reshape(TE)[active_idx]
-        old_lp_wp = batch["leader_old_logp_wp"].reshape(TE)[active_idx]
+        old_lp_wp_sq = batch["leader_old_logp_wp_sq"].reshape(TE, -1)[active_idx]  # (M_act, M)
         act_cmd = cmd_flat[active_idx]
         act_adv = adv_norm.reshape(TE)[active_idx]
 
@@ -2417,18 +2542,23 @@ class TeamMAPPOTrainer:
             for start in range(0, M_act, mb_size):
                 idx = perm[start : start + mb_size]
                 ev = self.leader_actor.evaluate_actions(
-                    l_self[idx], l_af[idx], l_am[idx], l_ef[idx], l_em[idx],
-                    l_vf[idx], l_vm[idx],
+                    l_self[idx], l_af[idx], l_am[idx], l_asq[idx],
+                    l_ef[idx], l_em[idx], l_vf[idx], l_vm[idx],
+                    l_sqf[idx], l_sqm[idx],
                     pre_move[idx], pre_wp[idx], act_cmd[idx],
                 )
                 lr_move = torch.clamp(ev["logp_move"] - old_lp_move[idx], -20.0, 20.0)
                 k3_move = (torch.expm1(lr_move) - lr_move).mean()
 
                 cmd_sub = act_cmd[idx]
-                if cmd_sub.any():
-                    lr_wp = torch.clamp(ev["logp_wp"][cmd_sub] - old_lp_wp[idx][cmd_sub], -20.0, 20.0)
-                    k3_wp = (torch.expm1(lr_wp) - lr_wp).mean()
-                    wp_ent_val = ev["ent_wp"][cmd_sub].mean()
+                sqm_sub = l_sqm[idx]
+                active_sq = cmd_sub.unsqueeze(-1) & sqm_sub  # (mb, M) bool
+                valid_cmd_rows = cmd_sub & sqm_sub.any(dim=-1)
+                if active_sq.any():
+                    # Slice strictly on active_sq (NaN-safe!) and scale to 2-squad equivalent KL so threshold is M-invariant!
+                    lr_sq = torch.clamp(ev["logp_wp_sq"][active_sq] - old_lp_wp_sq[idx][active_sq], -20.0, 20.0)
+                    k3_wp = 2.0 * (torch.expm1(lr_sq) - lr_sq).mean()
+                    wp_ent_val = 2.0 * ev["ent_wp_per_sq"][valid_cmd_rows].mean()
                 else:
                     k3_wp = torch.zeros((), device=self.device)
                     wp_ent_val = torch.zeros((), device=self.device)
@@ -2440,15 +2570,18 @@ class TeamMAPPOTrainer:
                     early_stopped = True
                     break
 
-                # Joint ratio on active heads (move always active; wp active on cmd_sub)
-                old_joint = old_lp_move[idx] + torch.where(cmd_sub, old_lp_wp[idx], torch.zeros_like(old_lp_wp[idx]))
+                # Joint ratio on active heads (torch.where prevents NaN * 0.0 contagion on inactive slots!)
+                old_lp_wp_safe = torch.where(
+                    active_sq, old_lp_wp_sq[idx], torch.zeros_like(old_lp_wp_sq[idx])
+                ).sum(dim=-1)
+                old_joint = old_lp_move[idx] + old_lp_wp_safe
                 lr_joint = torch.clamp(ev["logp"] - old_joint, -20.0, 20.0)
                 ratio = torch.exp(lr_joint)
                 adv_sub = act_adv[idx]
                 surr1 = ratio * adv_sub
                 surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * adv_sub
                 pi_loss = -torch.minimum(surr1, surr2).mean()
-                ent_bonus = ev["ent_move"].mean() + (wp_ent_val if cmd_sub.any() else 0.0)
+                ent_bonus = ev["ent_move"].mean() + (wp_ent_val if active_sq.any() else 0.0)
                 loss = pi_loss - self.leader_entropy_coef * ent_bonus
 
                 self.leader_opt.zero_grad(set_to_none=True)

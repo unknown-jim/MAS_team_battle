@@ -372,8 +372,11 @@ def save_league_pool_entry(
         raise ValueError("leader_actor is required when leader_kind='learned'")
     if not _valid_arch_dims(follower_actor.hidden_dim, follower_actor.num_heads):
         raise ValueError("Invalid follower_actor dimensions")
-    if leader_kind == "learned" and int(leader_actor.hidden_dim) != int(follower_actor.hidden_dim):
-        raise ValueError("leader_actor.hidden_dim must match follower_actor.hidden_dim")
+    if leader_kind == "learned":
+        if int(leader_actor.hidden_dim) != int(follower_actor.hidden_dim):
+            raise ValueError("leader_actor.hidden_dim must match follower_actor.hidden_dim")
+        if int(leader_actor.num_heads) != int(follower_actor.num_heads):
+            raise ValueError("leader_actor.num_heads must match follower_actor.num_heads")
     for fname, fval in (
         ("score", score),
         ("elo", elo),
@@ -401,6 +404,7 @@ def save_league_pool_entry(
         f_state_cpu,
         l_state_cpu,
         leader_kind=leader_kind,
+        num_heads=int(follower_actor.num_heads),
         max_cache_age=eff_max_age,
         min_adaptive_ttl=eff_min_ttl,
         scripted_leader_ttl=eff_scripted_ttl,

@@ -134,10 +134,12 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
                         zorder=3,
                     )
 
-    # 2. Leader waypoints (A/B tactical anchors)
+    # 2. Leader waypoints (dynamic M tactical anchors: B0..B{M-1}, R0..R{M-1})
+    ui_scale = max(1.0, arena_half / 20.0)
+    num_squads = int(wps.shape[1])
     for t_id in (0, 1):
         if frame["leader_seq"][t_id] > 0:
-            for sq in (0, 1):
+            for sq in range(num_squads):
                 wx, wy = wps[t_id, sq]
                 ax.scatter(
                     [wx], [wy],
@@ -145,7 +147,7 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
                     edgecolors=team_colors[t_id], linewidths=1.7, zorder=4,
                 )
                 ax.text(
-                    wx + 0.32, wy + 0.28, f"{'B' if t_id == 0 else 'R'}{sq}",
+                    wx + 0.32 * ui_scale, wy + 0.28 * ui_scale, f"{'B' if t_id == 0 else 'R'}{sq}",
                     fontsize=7.5, fontweight="bold", color=team_colors[t_id], zorder=5,
                 )
                 if alive[t_id, 0]:
@@ -155,6 +157,7 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
                     )
 
     # 3. Units with true data-coordinate physical collision circles + role icon + HP bar
+    sq_markers = ("^", "v", "<", ">", "s", "p", "h", "d")
     for t_id in (0, 1):
         c = team_colors[t_id]
         A = pos.shape[1]
@@ -179,14 +182,14 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
             if r == ROLE_LEADER:
                 ax.scatter([x], [y], marker="*", s=85, color="#fef08a", edgecolors="none", zorder=7)
             elif r == ROLE_ATTACKER:
-                mk = "^" if int(squads[i]) == 0 else "v"
+                mk = sq_markers[int(squads[i]) % len(sq_markers)]
                 ax.scatter([x], [y], marker=mk, s=18, color="white", edgecolors="none", zorder=6)
             else:
                 ax.scatter([x], [y], marker="P", s=22, color="#d1fae5", edgecolors="none", zorder=6)
 
             frac = float(np.clip(hp[t_id, i] / max(1e-6, float(max_hp[i])), 0.0, 1.0))
-            bw = 1.25 if r == ROLE_LEADER else 0.9
-            by = y + phys_r + 0.16
+            bw = (1.25 if r == ROLE_LEADER else 0.9) * min(1.8, ui_scale)
+            by = y + phys_r + 0.16 * ui_scale
             ax.plot([x - bw / 2, x + bw / 2], [by, by], color="#cbd5e1", lw=2.2, solid_capstyle="butt", zorder=7)
             hp_col = "#16a34a" if frac > 0.5 else ("#f59e0b" if frac > 0.25 else "#ef4444")
             ax.plot([x - bw / 2, x - bw / 2 + bw * frac], [by, by], color=hp_col, lw=2.2, solid_capstyle="butt", zorder=8)
@@ -378,7 +381,7 @@ def render_training_and_eval_summary(
     ax = axes[1]
     scale_rows = eval_report.get("scales", [])
     if scale_rows:
-        labels = [f"{1+r['N']}v{1+r['N']}\n(N={r['N']})" for r in scale_rows]
+        labels = [f"{1+r['N']}v{1+r['N']}\n(N={r['N']}, M={r.get('M', 2)})" for r in scale_rows]
         wrs = [r["win_rate"] * 100.0 for r in scale_rows]
         kos = [r["ko_win_rate"] * 100.0 for r in scale_rows]
         x = np.arange(len(labels))

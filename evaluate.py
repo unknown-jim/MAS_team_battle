@@ -11,7 +11,15 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 
-from mas_battle.config import BattleConfig, DEFAULT_DEVICE, canonical_best_model_path
+from mas_battle.config import (
+    BattleConfig,
+    DEFAULT_DEVICE,
+    DEFAULT_EVAL_SCALES,
+    canonical_best_model_path,
+    normalize_scale_specs,
+    parse_scale_spec,
+    scale_key,
+)
 from mas_battle.league import read_league_pool_entries
 from mas_battle.mappo import _read_file_bytes_exact, _validate_checkpoint_payload_bytes, _validate_team_checkpoint_dict
 from mas_battle.self_play import JointTeamPolicy, evaluate_matchup
@@ -22,27 +30,35 @@ from mas_battle.visualize import render_battle_gif, render_battle_keyframes
 def evaluate_checkpoint_suite(
     ckpt_path: str,
     *,
-    scales: Tuple[int, ...] = (6, 10, 20),
+    scales: Tuple[int | str | Tuple[int, int], ...] = DEFAULT_EVAL_SCALES,
     games_per_anchor: int = 12,
-    ablation_scale: int = 10,
+    ablation_scale: int | str | Tuple[int, int] = (12, 3),
     ablation_games: int = 16,
     seed: int = 3000,
     device: str | torch.device = DEFAULT_DEVICE,
     replay_gif_path: Optional[str] = None,
     keyframes_png_path: Optional[str] = None,
-    replay_scale: int = 10,
+    replay_scale: int | str | Tuple[int, int] = (12, 3),
     cfg: Optional[BattleConfig] = None,
+    arena_half: Optional[float] = None,
+    max_steps: Optional[int] = None,
     pool_dir: Optional[str] = None,
     pool_games: int = 8,
 ) -> Dict[str, object]:
-    """Run comprehensive multi-scale + paired Gossip vs Ideal Broadcast evaluation."""
+    """Run comprehensive multi-(N, M) scale + paired Gossip vs Ideal Broadcast evaluation."""
     dev = torch.device(device)
+    norm_scales = normalize_scale_specs(scales)
+    ab_n, ab_m = parse_scale_spec(ablation_scale)
+    rep_n, rep_m = parse_scale_spec(replay_scale)
+
     # P1-3: Read & freeze main checkpoint bytes ONCE so Gossip, Ideal, and H2H ALWAYS evaluate identical weights!
     raw_main_bytes = _read_file_bytes_exact(str(ckpt_path))
     if cfg is None:
         frozen_main_ckpt = _validate_checkpoint_payload_bytes(raw_main_bytes)
         base_cfg = BattleConfig(
             ideal_broadcast=False,
+            hidden_dim=int(frozen_main_ckpt["hidden_dim"]),
+            num_heads=int(frozen_main_ckpt["num_heads"]),
             max_cache_age=int(frozen_main_ckpt["max_cache_age"]),
             min_adaptive_ttl=float(frozen_main_ckpt["min_adaptive_ttl"]),
             scripted_leader_ttl=float(frozen_main_ckpt["scripted_leader_ttl"]),
@@ -55,6 +71,10 @@ def evaluate_checkpoint_suite(
             expected_min_adaptive_ttl=base_cfg.min_adaptive_ttl,
             expected_scripted_leader_ttl=base_cfg.scripted_leader_ttl,
         )
+    if arena_half is not None:
+        base_cfg = replace(base_cfg, arena_half=float(arena_half))
+    if max_steps is not None:
+        base_cfg = replace(base_cfg, max_steps=int(max_steps))
 
     # Pre-validate ALL explicit pool_dir entries against base_cfg TTL 3-tuple BEFORE materializing main or opponents!
     pool_entries_raw: Optional[List[Tuple[dict, dict]]] = None
@@ -118,7 +138,7 @@ def evaluate_checkpoint_suite(
     scale_reports: List[dict] = []
     replay_frames: List[dict] = []
 
-    for s_idx, n in enumerate(scales):
+    for s_idx, (n, m) in enumerate(norm_scales):
         per_anchor = {}
         wrs, kos, srs, margins, comms, dels, up_dels, team_up_dels, dir_es, rel_es, rel_as, covs, ages, heals, dmgs, lens, vps, col_fbs = ([] for _ in range(18))
         rel_age_num = 0.0
@@ -135,10 +155,11 @@ def evaluate_checkpoint_suite(
                 max_cache_age=base_cfg.max_cache_age,
                 scripted_leader_ttl=base_cfg.scripted_leader_ttl,
             )
-            want_replay = (replay_gif_path is not None or keyframes_png_path is not None) and (n == replay_scale) and (style == "balanced") and (not replay_frames)
+            want_replay = (replay_gif_path is not None or keyframes_png_path is not None) and ((n, m) == (rep_n, rep_m)) and (style == "balanced") and (not replay_frames)
             res = evaluate_matchup(
                 policy_gossip, opp,
                 num_followers=n,
+                num_squads=m,
                 num_games=games_per_anchor,
                 cfg=base_cfg,
                 device=dev,
@@ -183,6 +204,8 @@ def evaluate_checkpoint_suite(
 
         scale_reports.append({
             "N": int(n),
+            "M": int(m),
+            "scale_key": scale_key(n, m),
             "team_size": f"{1 + int(n)}v{1 + int(n)}",
             "win_rate": float(np.mean(wrs)),
             "ko_win_rate": float(np.mean(kos)),
@@ -222,12 +245,12 @@ def evaluate_checkpoint_suite(
 
     ab_gossip = evaluate_matchup(
         policy_gossip, opp_bal,
-        num_followers=ablation_scale, num_games=ablation_games,
+        num_followers=ab_n, num_squads=ab_m, num_games=ablation_games,
         cfg=cfg_gossip, device=dev, seed=seed + 900, deterministic=True, swap_sides=True,
     )
     ab_ideal = evaluate_matchup(
         policy_ideal, opp_bal,
-        num_followers=ablation_scale, num_games=ablation_games,
+        num_followers=ab_n, num_squads=ab_m, num_games=ablation_games,
         cfg=cfg_ideal, device=dev, seed=seed + 900, deterministic=True, swap_sides=True,
     )
 
@@ -236,12 +259,12 @@ def evaluate_checkpoint_suite(
         if replay_gif_path:
             artifacts["replay_gif"] = render_battle_gif(
                 replay_frames, replay_gif_path,
-                title_prefix=f"MAS {1+replay_scale}v{1+replay_scale} ({policy_gossip.leader_kind} leader)",
+                title_prefix=f"MAS {1+rep_n}v{1+rep_n} M={rep_m} ({policy_gossip.leader_kind} leader)",
             )
         if keyframes_png_path:
             artifacts["keyframes_png"] = render_battle_keyframes(
                 replay_frames, keyframes_png_path,
-                suptitle=f"MAS_team_battle — {1+replay_scale}v{1+replay_scale} ({policy_gossip.leader_kind} Leader) vs Scripted Balanced",
+                suptitle=f"MAS_team_battle — {1+rep_n}v{1+rep_n} M={rep_m} ({policy_gossip.leader_kind} Leader) vs Scripted Balanced",
             )
 
     league_h2h_report: Optional[Dict[str, object]] = None
@@ -254,14 +277,14 @@ def evaluate_checkpoint_suite(
                 eid = str(rec["entry_id"])
                 by_scale: Dict[str, dict] = {}
                 e_srs, e_wrs, e_mgs = [], [], []
-                for s_idx, n in enumerate(scales):
+                for s_idx, (n, m) in enumerate(norm_scales):
                     rh = evaluate_matchup(
                         policy_gossip, opp_p,
-                        num_followers=n, num_games=int(pool_games),
+                        num_followers=n, num_squads=m, num_games=int(pool_games),
                         cfg=base_cfg, device=dev, seed=seed + 5000 + 100 * p_idx + 17 * s_idx,
                         deterministic=True, swap_sides=True,
                     )
-                    by_scale[str(n)] = {k: v for k, v in rh.items() if k != "replay_frames"}
+                    by_scale[scale_key(n, m)] = {k: v for k, v in rh.items() if k != "replay_frames"}
                     e_srs.append(float(rh["score_rate"]))
                     e_wrs.append(float(rh["win_rate"]))
                     e_mgs.append(float(rh["mean_hp_margin"]))
@@ -297,9 +320,13 @@ def evaluate_checkpoint_suite(
     return {
         "checkpoint": str(ckpt_path),
         "leader_kind": policy_gossip.leader_kind,
+        "arena_half": float(base_cfg.arena_half),
+        "max_steps": int(base_cfg.max_steps),
         "scales": scale_reports,
         "comm_ablation": {
-            "N": int(ablation_scale),
+            "N": int(ab_n),
+            "M": int(ab_m),
+            "scale_key": scale_key(ab_n, ab_m),
             "gossip": {k: v for k, v in ab_gossip.items() if k != "replay_frames"},
             "ideal": {k: v for k, v in ab_ideal.items() if k != "replay_frames"},
         },
@@ -309,13 +336,15 @@ def evaluate_checkpoint_suite(
 
 
 def main():
-    p = argparse.ArgumentParser(description="Evaluate MAS_team_battle checkpoint")
+    p = argparse.ArgumentParser(description="Evaluate MAS_team_battle v6 checkpoint")
     p.add_argument("--checkpoint", default=canonical_best_model_path())
-    p.add_argument("--scales", type=int, nargs="+", default=[6, 10, 20])
+    p.add_argument("--scales", nargs="+", default=["6:2", "12:3", "20:4"])
     p.add_argument("--games", type=int, default=12)
-    p.add_argument("--ablation-scale", type=int, default=10)
+    p.add_argument("--ablation-scale", default="12:3")
     p.add_argument("--ablation-games", type=int, default=16)
-    p.add_argument("--replay-scale", type=int, default=10)
+    p.add_argument("--replay-scale", default="12:3")
+    p.add_argument("--arena-half", type=float, default=None)
+    p.add_argument("--max-steps", type=int, default=None)
     p.add_argument("--replay-gif", default=None)
     p.add_argument("--keyframes-png", default=None)
     p.add_argument("--pool-dir", default=None)
@@ -327,15 +356,17 @@ def main():
 
     report = evaluate_checkpoint_suite(
         args.checkpoint,
-        scales=tuple(args.scales),
+        scales=normalize_scale_specs(args.scales),
         games_per_anchor=args.games,
-        ablation_scale=args.ablation_scale,
+        ablation_scale=parse_scale_spec(args.ablation_scale),
         ablation_games=args.ablation_games,
         seed=args.seed,
         device=args.device,
         replay_gif_path=args.replay_gif,
         keyframes_png_path=args.keyframes_png,
-        replay_scale=args.replay_scale,
+        replay_scale=parse_scale_spec(args.replay_scale),
+        arena_half=args.arena_half,
+        max_steps=args.max_steps,
         pool_dir=args.pool_dir,
         pool_games=args.pool_games,
     )

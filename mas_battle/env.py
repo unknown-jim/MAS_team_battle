@@ -28,7 +28,9 @@ from .config import (
     BattleConfig,
     CRITIC_ENTITY_DIM,
     CRITIC_GLOBAL_DIM,
+    CRITIC_SQUAD_DIM,
     DEFAULT_DEVICE,
+    DEFAULT_NUM_SQUADS,
     ENTITY_FEAT_DIM,
     FOLLOWER_SELF_DIM,
     K_CTX_ALLIES,
@@ -36,8 +38,8 @@ from .config import (
     K_SKILL_CANDS,
     LEADER_ENTITY_FEAT_DIM,
     LEADER_SELF_DIM,
+    LEADER_SQUAD_FEAT_DIM,
     MAX_VANTAGE_POINTS,
-    NUM_SQUADS,
     ROLE_ATTACKER,
     ROLE_HEALER,
     ROLE_LEADER,
@@ -46,8 +48,18 @@ from .config import (
     deterministic_vantage_fallback_points,
 )
 
-# Canonical default initial waypoints before seq=1 is issued
-DEFAULT_CANONICAL_WAYPOINTS = ((0.0, 3.0), (0.0, -3.0))
+
+def _default_canonical_waypoints(num_squads: int, arena_half: float, device: torch.device) -> torch.Tensor:
+    """Build C_2-equivariant default canonical waypoints of shape (M, 2) before seq=1 is issued."""
+    m = int(num_squads)
+    ah = float(arena_half)
+    wp_scale = max(1.0, 0.20 * ah) / 2.0
+    if m == 1:
+        return torch.zeros((1, 2), dtype=torch.float32, device=device)
+    y_amp = min(max(0.5, ah - 1.5), 3.0 * wp_scale * (1.0 + 0.25 * max(0, m - 2)))
+    ys = torch.linspace(y_amp, -y_amp, m, dtype=torch.float32, device=device)
+    xs = torch.zeros_like(ys)
+    return torch.stack([xs, ys], dim=-1)
 
 
 def _clip_norm_2d(vec: torch.Tensor, max_norm: torch.Tensor) -> torch.Tensor:
@@ -93,7 +105,7 @@ def _build_c2_tie_directions(num_agents: int, device: torch.device) -> torch.Ten
 
 
 class BatchedTeamBattleEnv:
-    """Vectorized 2D two-team battle environment for arbitrary follower count N >= 4."""
+    """Vectorized 2D two-team battle environment for arbitrary follower count N >= 2*M and squad count M >= 1."""
 
     def __init__(
         self,
@@ -102,9 +114,12 @@ class BatchedTeamBattleEnv:
         config: BattleConfig | None = None,
         device: torch.device | str = DEFAULT_DEVICE,
         auto_reset: bool = True,
+        num_squads: int = DEFAULT_NUM_SQUADS,
     ):
         self.cfg = config if config is not None else BattleConfig()
+        roles_tup, squads_tup = assign_squads_and_roles(num_followers, num_squads)
         self.num_followers = int(num_followers)
+        self.num_squads = int(num_squads)
         self.num_agents = 1 + self.num_followers  # 0=Leader, 1..N=Followers
         self.num_envs = int(num_envs)
         if self.num_envs < 1:
@@ -112,19 +127,27 @@ class BatchedTeamBattleEnv:
         self.device = torch.device(device)
         self.auto_reset = bool(auto_reset)
 
-        roles_tup, squads_tup = assign_squads_and_roles(self.num_followers)
         self.roles = torch.tensor(roles_tup, dtype=torch.long, device=self.device)  # (A,)
         self.squads = torch.tensor(squads_tup, dtype=torch.long, device=self.device)  # (A,)
         self.follower_roles = self.roles[1:]  # (N,)
         self.follower_squads = self.squads[1:]  # (N,)
 
-        # Role & squad one-hots for followers
+        # Role one-hots & static per-squad membership/roster fractions (zero alive leak!)
         self._follower_role_oh = torch.zeros(self.num_followers, 3, device=self.device)
         self._follower_role_oh.scatter_(1, self.follower_roles.unsqueeze(1), 1.0)
-        self._follower_squad_oh = torch.zeros(self.num_followers, NUM_SQUADS, device=self.device)
-        self._follower_squad_oh.scatter_(1, self.follower_squads.unsqueeze(1), 1.0)
         self._agent_role_oh = torch.zeros(self.num_agents, 3, device=self.device)
         self._agent_role_oh.scatter_(1, self.roles.unsqueeze(1), 1.0)
+
+        M = self.num_squads
+        sq_ids_m = torch.arange(M, dtype=torch.long, device=self.device)
+        self._follower_squad_mem = (self.follower_squads.unsqueeze(1) == sq_ids_m.unsqueeze(0))  # (N, M) bool
+        self._squad_roster_counts = self._follower_squad_mem.to(torch.float32).sum(dim=0).clamp(min=1.0)  # (M,)
+        self._squad_size_frac = self._squad_roster_counts / float(max(1, self.num_followers))  # (M,)
+        # Pairwise same-squad lookup (N, A): True iff follower i and agent j >= 1 belong to the same squad
+        self._ally_same_squad_mat = (
+            (self.follower_squads.unsqueeze(1) == self.squads.unsqueeze(0))
+            & (self.squads.unsqueeze(0) >= 0)
+        )  # (N, A) bool
 
         # Per-unit static stat vectors (A,)
         max_hp = torch.empty(self.num_agents, dtype=torch.float32, device=self.device)
@@ -160,9 +183,8 @@ class BatchedTeamBattleEnv:
         self._tie_dirs = _build_c2_tie_directions(self.num_agents, self.device)  # (2A, 2A, 2)
 
         self._team_signs = torch.tensor([1.0, -1.0], dtype=torch.float32, device=self.device)
-        self._default_wp_world = torch.zeros(2, NUM_SQUADS, 2, dtype=torch.float32, device=self.device)
-        wp_scale = max(1.0, 0.20 * self.cfg.arena_half) / 2.0
-        base_wp = torch.tensor(DEFAULT_CANONICAL_WAYPOINTS, dtype=torch.float32, device=self.device) * wp_scale
+        self._default_wp_world = torch.zeros(2, M, 2, dtype=torch.float32, device=self.device)
+        base_wp = _default_canonical_waypoints(M, self.cfg.arena_half, self.device)
         self._default_wp_world[0] = base_wp
         self._default_wp_world[1] = -base_wp
 
@@ -180,11 +202,11 @@ class BatchedTeamBattleEnv:
         self.vantage_mask = torch.zeros(E, MAX_VANTAGE_POINTS, dtype=torch.bool, device=self.device)
 
         # Command & multi-hop event-triggered gossip state
-        self.leader_waypoints = torch.zeros(E, 2, NUM_SQUADS, 2, dtype=torch.float32, device=self.device)
+        self.leader_waypoints = torch.zeros(E, 2, M, 2, dtype=torch.float32, device=self.device)
         self.leader_cmd_seq = torch.zeros(E, 2, dtype=torch.long, device=self.device)
         self.leader_cmd_issued_tick = torch.zeros(E, 2, dtype=torch.long, device=self.device)
 
-        self.known_waypoints = torch.zeros(E, 2, A, NUM_SQUADS, 2, dtype=torch.float32, device=self.device)
+        self.known_waypoints = torch.zeros(E, 2, A, M, 2, dtype=torch.float32, device=self.device)
         self.known_cmd_seq = torch.zeros(E, 2, A, dtype=torch.long, device=self.device)
         self.known_cmd_issued_tick = torch.zeros(E, 2, A, dtype=torch.long, device=self.device)
 
@@ -532,28 +554,69 @@ class BatchedTeamBattleEnv:
         blue_pos[:, 0, 0] = -l_x_mag + (_rand((k,)) - 0.5) * l_x_jit
         blue_pos[:, 0, 1] = (_rand((k,)) - 0.5) * l_y_jit
 
-        # Place followers on 2 squad grids (Alpha y>0, Bravo y<0) with positive squad center amplitude even on tiny arenas
-        sq0_idx = [i for i in range(1, A) if int(self.squads[i].item()) == 0]
-        sq1_idx = [i for i in range(1, A) if int(self.squads[i].item()) == 1]
-        x_front_mag = min(max(0.3, lim_f - 0.6), 0.54 * ah)
-        y_squad_mag = max(0.5 * spacing, min(max(0.5 * spacing, lim_f - 0.5), 0.28 * ah))
+        # Place followers on M squad grids symmetrically along y with guaranteed inter-squad separation
+        # and cohesive staging distance from Leader (stays connected at t=0 even on 80m x 80m arenas!).
+        M = self.num_squads
+        sq_members = [[i for i in range(1, A) if int(self.squads[i].item()) == m] for m in range(M)]
+        avail_y = 2.0 * max(0.5, lim_f - 0.45)
+        band_h = avail_y / float(max(1, M))
+        max_rows = max(1, min(4, int(math.floor(band_h / spacing))))
+        sq_shapes = []
+        for members in sq_members:
+            sz = max(1, len(members))
+            cols = max(1, int(math.ceil(sz / float(max_rows))))
+            rows = max(1, int(math.ceil(sz / float(cols))))
+            sq_shapes.append((rows, cols))
+        max_used_rows = max(r for r, _ in sq_shapes)
+        max_used_cols = max(c for _, c in sq_shapes)
+
+        # Keep staging offset behind front line bounded by radio range so t=0 opening orders propagate cleanly
+        staging_gap = min(0.28 * ah, 0.72 * float(self.cfg.comm_radius))
+        x_front_base = max(0.3, min(lim_f - 0.6, l_x_mag - staging_gap))
+        # Ensure back columns stay inside [-lim_f + 0.4, ...]
+        x_front_mag = max(0.3, min(x_front_base, lim_f - 0.4 - (max_used_cols - 1) * spacing))
+        # Odd M has a center squad on y=0: ensure its back column stays strictly clear of own Leader!
+        if M % 2 == 1:
+            mid_cols = sq_shapes[M // 2][1]
+            leader_clear = float(self.cfg.leader_radius) + float(self.cfg.follower_radius) + 0.5
+            max_x_front_for_mid = l_x_mag - (mid_cols - 1) * spacing - leader_clear
+            if max_x_front_for_mid >= 0.3:
+                x_front_mag = min(x_front_mag, max_x_front_for_mid)
+            else:
+                x_front_mag = max(0.3, min(x_front_mag, max_x_front_for_mid))
+                l_x_mag = min(lim_l - 0.15, x_front_mag + (mid_cols - 1) * spacing + leader_clear)
+                blue_pos[:, 0, 0] = -l_x_mag + (_rand((k,)) - 0.5) * min(l_x_jit, 0.25)
+
+        if M == 1:
+            y_centers = [0.0]
+        else:
+            y_cap = max(0.0, lim_f - 0.4 - 0.5 * (max_used_rows - 1) * spacing)
+            y_needed = 0.5 * float(M - 1) * float(max_used_rows) * spacing
+            y_target_raw = min(lim_f - 0.5, 0.28 * ah * min(2.1, 1.0 + 0.35 * max(0, M - 2)))
+            comm_y_cap = (
+                0.70 * float(self.cfg.comm_radius)
+                if M == 2
+                else 0.5 * float(M - 1) * 0.80 * float(self.cfg.comm_radius)
+            )
+            y_preferred = min(y_target_raw, comm_y_cap)
+            y_outer = min(y_cap, max(y_needed, y_preferred))
+            y_centers = [y_outer * (1.0 - 2.0 * m / float(M - 1)) for m in range(M)]
+
         f_jit = min(0.20, max(0.05, 0.15 * spacing))
 
-        def _place_squad(member_ids, y_sign: float, out_buf: torch.Tensor):
-            cols = max(1, int(math.ceil(len(member_ids) / 4.0)))
-            rows = max(1, int(math.ceil(len(member_ids) / float(cols))))
+        def _place_squad(member_ids, y_center: float, rows: int, out_buf: torch.Tensor):
             for m_i, a_idx in enumerate(member_ids):
                 c_i = m_i // rows
                 r_i = m_i % rows
                 # Attackers slightly ahead, healers slightly back via column ordering
                 x_base = -x_front_mag - c_i * spacing
                 y_offset = (r_i - 0.5 * (rows - 1)) * spacing
-                y_base = y_sign * y_squad_mag + y_offset
+                y_base = y_center + y_offset
                 out_buf[:, a_idx, 0] = x_base + (_rand((k,)) - 0.5) * f_jit
                 out_buf[:, a_idx, 1] = y_base + (_rand((k,)) - 0.5) * f_jit
 
-        _place_squad(sq0_idx, 1.0, blue_pos)
-        _place_squad(sq1_idx, -1.0, blue_pos)
+        for m in range(M):
+            _place_squad(sq_members[m], y_centers[m], sq_shapes[m][0], blue_pos)
         blue_pos[:, 0] = torch.clamp(blue_pos[:, 0], -lim_l, lim_l)
         blue_pos[:, 1:] = torch.clamp(blue_pos[:, 1:], -lim_f, lim_f)
 
@@ -563,8 +626,8 @@ class BatchedTeamBattleEnv:
             red_pos = torch.zeros(k, A, 2, dtype=torch.float32, device=self.device)
             red_pos[:, 0, 0] = l_x_mag + (_rand((k,)) - 0.5) * l_x_jit
             red_pos[:, 0, 1] = (_rand((k,)) - 0.5) * l_y_jit
-            _place_squad(sq0_idx, 1.0, red_pos)
-            _place_squad(sq1_idx, -1.0, red_pos)
+            for m in range(M):
+                _place_squad(sq_members[m], y_centers[m], sq_shapes[m][0], red_pos)
             red_pos[:, 1:, 0] = -red_pos[:, 1:, 0]
             red_pos[:, 1:, 1] = -red_pos[:, 1:, 1]
             red_pos[:, 0] = torch.clamp(red_pos[:, 0], -lim_l, lim_l)
@@ -579,7 +642,7 @@ class BatchedTeamBattleEnv:
             or not bool((spawn_pen <= float(self.cfg.collision_tol)).all().item())
         ):
             raise ValueError(
-                f"Infeasible non-overlapping spawn layout for N={self.num_followers}, "
+                f"Infeasible non-overlapping spawn layout for N={self.num_followers}, M={self.num_squads}, "
                 f"arena_half={self.cfg.arena_half}, leader_radius={self.cfg.leader_radius}, "
                 f"follower_radius={self.cfg.follower_radius}: "
                 f"max_penetration={float(spawn_pen.max().item()):.4f} > collision_tol={self.cfg.collision_tol}"
@@ -596,11 +659,11 @@ class BatchedTeamBattleEnv:
         self.step_count[ids] = 0
 
         # Command state: reset starts at seq=0 (no command yet); step(t=0) issues seq=1
-        self.leader_waypoints[ids] = self._default_wp_world.unsqueeze(0).expand(k, 2, NUM_SQUADS, 2)
+        self.leader_waypoints[ids] = self._default_wp_world.unsqueeze(0).expand(k, 2, M, 2)
         self.leader_cmd_seq[ids] = 0
         self.leader_cmd_issued_tick[ids] = 0
 
-        self.known_waypoints[ids] = self._default_wp_world.view(1, 2, 1, NUM_SQUADS, 2).expand(k, 2, A, NUM_SQUADS, 2)
+        self.known_waypoints[ids] = self._default_wp_world.view(1, 2, 1, M, 2).expand(k, 2, A, M, 2)
         self.known_cmd_seq[ids] = 0
         self.known_cmd_issued_tick[ids] = 0
 
@@ -828,10 +891,12 @@ class BatchedTeamBattleEnv:
         range_limit: float,
         k_slots: int,
         prioritize_low_hp: bool = False,
+        same_squad_mask: Optional[torch.Tensor] = None,  # (N, A) or (E, N, A) bool; None -> hard 0.0 (enemies)
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Select Top-K entities deterministically by canonical observable keys.
 
         Invalid slots receive sentinel ID `-1` so zero out-of-FOV entity IDs ever leak.
+        Channel 9 is `same_squad` (strictly 0.0 for enemies/Leader), channel 10 (-1) is `valid_f`.
         """
         E, N, _ = src_pos_c.shape
         A = tgt_pos_c.shape[1]
@@ -876,6 +941,15 @@ class BatchedTeamBattleEnv:
         is_healer = (sel_role == ROLE_HEALER).to(torch.float32)
         in_range = (sel_dist <= range_limit).to(torch.float32)
         valid_f = top_valid.to(torch.float32)
+        if same_squad_mask is not None:
+            ss_exp = (
+                same_squad_mask.unsqueeze(0).expand(E, N, A)
+                if same_squad_mask.ndim == 2
+                else same_squad_mask
+            )
+            same_sq_f = torch.gather(ss_exp, 2, top_idx).to(torch.float32)
+        else:
+            same_sq_f = torch.zeros_like(valid_f)
 
         feats_eff = torch.stack(
             [
@@ -888,6 +962,7 @@ class BatchedTeamBattleEnv:
                 is_leader,
                 is_healer,
                 in_range,
+                same_sq_f,
                 valid_f,
             ],
             dim=-1,
@@ -1003,7 +1078,7 @@ class BatchedTeamBattleEnv:
 
     def get_observations(self) -> Dict[str, torch.Tensor]:
         """Build strictly local team-canonical observations for actors + full centralized critic state."""
-        E, N, A = self.num_envs, self.num_followers, self.num_agents
+        E, N, A, M = self.num_envs, self.num_followers, self.num_agents, self.num_squads
         out: Dict[str, torch.Tensor] = {}
 
         follower_self_all = torch.zeros(E, 2, N, FOLLOWER_SELF_DIM, device=self.device)
@@ -1017,15 +1092,22 @@ class BatchedTeamBattleEnv:
         leader_self_all = torch.zeros(E, 2, LEADER_SELF_DIM, device=self.device)
         leader_ally_feats_all = torch.zeros(E, 2, N, LEADER_ENTITY_FEAT_DIM, device=self.device)
         leader_ally_mask_all = torch.zeros(E, 2, N, dtype=torch.bool, device=self.device)
+        leader_ally_squad_idx_all = torch.full((E, 2, N), -1, dtype=torch.long, device=self.device)
         leader_enemy_feats_all = torch.zeros(E, 2, A, LEADER_ENTITY_FEAT_DIM, device=self.device)
         leader_enemy_mask_all = torch.zeros(E, 2, A, dtype=torch.bool, device=self.device)
         leader_vantage_feats_all = torch.zeros(E, 2, MAX_VANTAGE_POINTS, VANTAGE_FEAT_DIM, device=self.device)
         leader_vantage_mask_all = torch.zeros(E, 2, MAX_VANTAGE_POINTS, dtype=torch.bool, device=self.device)
+        leader_squad_feats_all = torch.zeros(E, 2, M, LEADER_SQUAD_FEAT_DIM, device=self.device)
+        leader_squad_mask_all = torch.zeros(E, 2, M, dtype=torch.bool, device=self.device)
 
         critic_self_entities = torch.zeros(E, 2, A, CRITIC_ENTITY_DIM, device=self.device)
         critic_opp_entities = torch.zeros(E, 2, A, CRITIC_ENTITY_DIM, device=self.device)
         critic_self_mask = torch.zeros(E, 2, A, dtype=torch.bool, device=self.device)
         critic_opp_mask = torch.zeros(E, 2, A, dtype=torch.bool, device=self.device)
+        critic_self_squads = torch.zeros(E, 2, M, CRITIC_SQUAD_DIM, device=self.device)
+        critic_opp_squads = torch.zeros(E, 2, M, CRITIC_SQUAD_DIM, device=self.device)
+        critic_self_squad_mask = torch.ones(E, 2, M, dtype=torch.bool, device=self.device)
+        critic_opp_squad_mask = torch.ones(E, 2, M, dtype=torch.bool, device=self.device)
         critic_global = torch.zeros(E, 2, CRITIC_GLOBAL_DIM, device=self.device)
         critic_vantage_feats = torch.zeros(E, 2, MAX_VANTAGE_POINTS, VANTAGE_FEAT_DIM, device=self.device)
         critic_vantage_mask = torch.zeros(E, 2, MAX_VANTAGE_POINTS, dtype=torch.bool, device=self.device)
@@ -1039,12 +1121,17 @@ class BatchedTeamBattleEnv:
 
         hp_frac_all = self.hp / self.max_hp.view(1, 1, A)  # (E, 2, A)
         age_norm_denom = math.log1p(float(self.cfg.max_steps))
+        cnt_log_denom = math.log1p(32.0)
         on_vantage_all = self._leader_on_vantage(self.pos, self.alive)  # (E, 2) bool
 
         sq_idx = self.follower_squads  # (N,)
-        other_sq_idx = 1 - sq_idx  # (N,)
+        inv_m_val = 1.0 / float(M)
         f_arange = torch.arange(N, device=self.device)
+        m_arange = torch.arange(M, device=self.device)
+        other_sq_mask = m_arange.view(1, 1, M) != sq_idx.view(1, N, 1)  # (1, N, M) bool
         zero_origin = torch.zeros((E, 2), dtype=torch.float32, device=self.device)
+        has_sq_agent = (self.squads >= 0).view(1, A, 1).to(torch.float32)
+        sq_mem_f = self._follower_squad_mem.to(torch.float32)  # (N, M)
 
         for team in (0, 1):
             opp = 1 - team
@@ -1063,9 +1150,8 @@ class BatchedTeamBattleEnv:
             f_hp_frac = hp_frac_all[:, team, 1:]  # (E, N)
             f_cd_frac = self.skill_cd[:, team, 1:].to(torch.float32) / float(max(1, self.cfg.skill_cooldown))
 
-            known_wp_c = self.known_waypoints[:, team, 1:] * sign  # (E, N, 2, 2)
+            known_wp_c = self.known_waypoints[:, team, 1:] * sign  # (E, N, M, 2)
             own_wp_c = known_wp_c[:, f_arange, sq_idx]  # (E, N, 2)
-            other_wp_c = known_wp_c[:, f_arange, other_sq_idx]  # (E, N, 2)
 
             has_cmd = (self.known_cmd_seq[:, team, 1:] > 0).to(torch.float32)  # (E, N)
             raw_age = torch.where(
@@ -1086,7 +1172,29 @@ class BatchedTeamBattleEnv:
             comm_cd_frac = self.comm_cd[:, team, 1:].to(torch.float32) / float(max(1, self.cfg.comm_cooldown))
 
             rel_own_wp = (own_wp_c - f_pos_c) / self.cfg.arena_half * has_cmd.unsqueeze(-1)
-            rel_other_wp = (other_wp_c - f_pos_c) / self.cfg.arena_half * has_cmd.unsqueeze(-1)
+            if M > 1:
+                rel_all_wp = known_wp_c - f_pos_c.unsqueeze(2)  # (E, N, M, 2)
+                wp_dist_sq = (rel_all_wp ** 2).sum(dim=-1)      # (E, N, M)
+                other_m = other_sq_mask.expand(E, N, M)
+                o_idx = m_arange.view(1, 1, M).expand(E, N, M)
+
+                def _wp_pass(cur_idx: torch.Tensor, key: torch.Tensor) -> torch.Tensor:
+                    g = torch.gather(key, -1, cur_idx)
+                    ord_i = torch.argsort(g, dim=-1, stable=True)
+                    return torch.gather(cur_idx, -1, ord_i)
+
+                # Strictly squad-ID-permutation-invariant canonical tie-break: (other DESC, dist_sq ASC, rel_x ASC, rel_y ASC)
+                o_idx = _wp_pass(o_idx, rel_all_wp[..., 1])
+                o_idx = _wp_pass(o_idx, rel_all_wp[..., 0])
+                o_idx = _wp_pass(o_idx, wp_dist_sq)
+                o_idx = _wp_pass(o_idx, (~other_m).to(torch.int8))
+                best_other_idx = o_idx[..., 0:1].unsqueeze(-1).expand(E, N, 1, 2)
+                nearest_other_rel = torch.gather(rel_all_wp, 2, best_other_idx).squeeze(2)
+                rel_other_wp = (nearest_other_rel / self.cfg.arena_half) * has_cmd.unsqueeze(-1)
+                has_other_sq = has_cmd
+            else:
+                rel_other_wp = torch.zeros((E, N, 2), dtype=torch.float32, device=self.device)
+                has_other_sq = torch.zeros((E, N), dtype=torch.float32, device=self.device)
 
             # Canonical nearest vantage point relative to each follower (static terrain landmark)
             f_vp_rel, f_vp_dist, f_vp_mask, _ = self._sort_canonical_vantage(f_pos_c, vp_pos_c, self.vantage_mask)
@@ -1101,7 +1209,8 @@ class BatchedTeamBattleEnv:
                     f_hp_frac.unsqueeze(-1),                                        # 4
                     f_cd_frac.unsqueeze(-1),                                        # 5
                     self._follower_role_oh.unsqueeze(0).expand(E, N, 3),            # 6:9
-                    self._follower_squad_oh.unsqueeze(0).expand(E, N, NUM_SQUADS),  # 9:11
+                    has_other_sq.unsqueeze(-1),                                     # 9
+                    torch.full((E, N, 1), inv_m_val, device=self.device),           # 10
                     rel_own_wp,                                                     # 11:13
                     rel_other_wp,                                                   # 13:15
                     age_norm.unsqueeze(-1),                                         # 15
@@ -1130,6 +1239,7 @@ class BatchedTeamBattleEnv:
                 f_pos_c, f_vel_c, ally_pos_c, ally_vel_c,
                 hp_frac_all[:, team], self.roles, ally_vis,
                 range_limit=self.cfg.heal_range, k_slots=K_CTX_ALLIES, prioritize_low_hp=False,
+                same_squad_mask=self._ally_same_squad_mat,
             )
             ally_ctx_all[:, team] = ally_ctx
 
@@ -1143,6 +1253,7 @@ class BatchedTeamBattleEnv:
                 f_pos_c, f_vel_c, opp_pos_c, opp_vel_c,
                 hp_frac_all[:, opp], self.roles, enemy_vis,
                 range_limit=self.cfg.attack_range, k_slots=K_CTX_ENEMIES, prioritize_low_hp=False,
+                same_squad_mask=None,  # Strictly 0.0 for enemy entities!
             )
             enemy_ctx_all[:, team] = enemy_ctx
 
@@ -1154,11 +1265,13 @@ class BatchedTeamBattleEnv:
                 f_pos_c, f_vel_c, opp_pos_c, opp_vel_c,
                 hp_frac_all[:, opp], self.roles, legal_atk,
                 range_limit=self.cfg.attack_range, k_slots=K_SKILL_CANDS, prioritize_low_hp=False,
+                same_squad_mask=None,  # Strictly 0.0 for enemy targets!
             )
             heal_feats, heal_ids, heal_valid = self._select_top_k_entities(
                 f_pos_c, f_vel_c, ally_pos_c, ally_vel_c,
                 hp_frac_all[:, team], self.roles, legal_heal,
                 range_limit=self.cfg.heal_range, k_slots=K_SKILL_CANDS, prioritize_low_hp=True,
+                same_squad_mask=self._ally_same_squad_mat,
             )
 
             is_healer_mask = (self.follower_roles == ROLE_HEALER).view(1, N, 1)
@@ -1166,12 +1279,12 @@ class BatchedTeamBattleEnv:
             skill_cand_ids_all[:, team] = torch.where(is_healer_mask, heal_ids, atk_ids)
             skill_mask_all[:, team, :, 1:] = torch.where(is_healer_mask, heal_valid, atk_valid)
 
-            # Leader strictly local observation (ZERO global alive counts!)
+            # Leader strictly local observation (ZERO global alive counts & variable-M squad tokens!)
             l_alive = self.alive[:, team, 0]  # (E,)
             l_alive_f = l_alive.to(torch.float32)
             l_pos_c = ally_pos_c[:, 0]  # (E, 2)
             l_vel_c = ally_vel_c[:, 0]  # (E, 2)
-            l_wp_c = self.leader_waypoints[:, team] * sign  # (E, 2, 2)
+            l_wp_c = self.leader_waypoints[:, team] * sign  # (E, M, 2)
             l_on_vp = on_vantage_all[:, team]  # (E,) bool
             l_on_vp_f = l_on_vp.to(torch.float32)
 
@@ -1185,26 +1298,49 @@ class BatchedTeamBattleEnv:
                 torch.full((E,), self.cfg.vantage_leader_comm_radius, device=self.device),
                 torch.full((E,), self.cfg.comm_radius, device=self.device),
             )  # (E,)
+            # Normalize eff_l_vis / eff_l_comm by physical vantage maxima so values are identical across 40m & 80m maps!
+            vis_ratio = eff_l_vis / max(1e-6, float(self.cfg.vantage_leader_vision_radius))
+            comm_ratio = eff_l_comm / max(1e-6, float(self.cfg.vantage_leader_comm_radius))
 
             leader_self_all[:, team] = torch.cat(
                 [
-                    l_pos_c / self.cfg.arena_half,                    # 0:2
-                    l_vel_c / self.cfg.leader_max_speed,              # 2:4
-                    hp_frac_all[:, team, 0:1],                        # 4
-                    l_wp_c[:, 0] / self.cfg.arena_half,               # 5:7
-                    l_wp_c[:, 1] / self.cfg.arena_half,               # 7:9
-                    steps_to_cmd.unsqueeze(-1),                       # 9
-                    rem_time.unsqueeze(-1),                           # 10
-                    (cmd_active_now * l_alive_f).unsqueeze(-1),       # 11
-                    l_on_vp_f.unsqueeze(-1),                          # 12
-                    (eff_l_vis / self.cfg.arena_half).unsqueeze(-1),  # 13
-                    (eff_l_comm / self.cfg.arena_half).unsqueeze(-1), # 14
+                    l_pos_c / self.cfg.arena_half,                            # 0:2
+                    l_vel_c / self.cfg.leader_max_speed,                      # 2:4
+                    hp_frac_all[:, team, 0:1],                                # 4
+                    steps_to_cmd.unsqueeze(-1),                               # 5
+                    rem_time.unsqueeze(-1),                                   # 6
+                    (cmd_active_now * l_alive_f).unsqueeze(-1),               # 7
+                    l_on_vp_f.unsqueeze(-1),                                  # 8
+                    vis_ratio.unsqueeze(-1),                                  # 9
+                    comm_ratio.unsqueeze(-1),                                 # 10
+                    torch.full((E, 1), inv_m_val, device=self.device),        # 11
                 ],
                 dim=-1,
             ) * l_alive_f.unsqueeze(-1)
 
-            # Leader ally set (v5): read-only view of Leader's local belief table (direct FOV + multi-hop uplink)
-            # Zero global leak: NEVER ANDed with global self.alive; is_direct strictly from current-tick direct_ally_seen!
+            # Leader variable-M squad tokens (strictly local memory + static roster frac; zeroed if Leader dead!)
+            l_sq_mask = l_alive.unsqueeze(1).expand(E, M)
+            l_sq_valid_f = l_sq_mask.to(torch.float32)
+            l_sq_rel = (l_wp_c - l_pos_c.unsqueeze(1)) / self.cfg.arena_half  # (E, M, 2)
+            l_sq_dist = torch.linalg.norm(l_wp_c - l_pos_c.unsqueeze(1), dim=-1) / (2.0 * self.cfg.arena_half)
+            l_has_issued = (self.leader_cmd_seq[:, team] > 0).to(torch.float32).unsqueeze(1).expand(E, M)
+            leader_squad_mask_all[:, team] = l_sq_mask
+            leader_squad_feats_all[:, team] = torch.stack(
+                [
+                    l_wp_c[..., 0] / self.cfg.arena_half,
+                    l_wp_c[..., 1] / self.cfg.arena_half,
+                    l_sq_rel[..., 0],
+                    l_sq_rel[..., 1],
+                    l_sq_dist,
+                    l_has_issued,
+                    self._squad_size_frac.unsqueeze(0).expand(E, M),
+                    l_sq_valid_f,
+                ],
+                dim=-1,
+            ) * l_sq_valid_f.unsqueeze(-1)
+
+            # Leader ally set (v6): read-only view of Leader's local belief table (direct FOV + multi-hop uplink)
+            # Zero global leak: NEVER ANDed with global self.alive; squad_idx masked to -1 on invalid slots!
             la_bel_pos_c = self.bel_ally_pos[:, team, 0] * sign  # (E, N, 2)
             la_bel_vel_c = self.bel_ally_vel[:, team, 0] * sign  # (E, N, 2)
             la_bel_hp = self.bel_ally_hp[:, team, 0]             # (E, N)
@@ -1223,6 +1359,11 @@ class BatchedTeamBattleEnv:
             la_rel_vel = (la_bel_vel_c - l_vel_c.unsqueeze(1)) / self.cfg.attacker_max_speed
             la_dist = torch.linalg.norm(la_bel_pos_c - l_pos_c.unsqueeze(1), dim=-1)
             leader_ally_mask_all[:, team] = la_valid
+            leader_ally_squad_idx_all[:, team] = torch.where(
+                la_valid,
+                self.follower_squads.unsqueeze(0).expand(E, N),
+                torch.full((E, N), -1, dtype=torch.long, device=self.device),
+            )
             leader_ally_feats_all[:, team] = torch.stack(
                 [
                     la_rel_pos[..., 0],
@@ -1231,7 +1372,7 @@ class BatchedTeamBattleEnv:
                     la_rel_vel[..., 1],
                     la_dist / (2.0 * self.cfg.arena_half),
                     la_bel_hp,
-                    (self.follower_squads == 0).to(torch.float32).unsqueeze(0).expand(E, N),
+                    (self.follower_roles == ROLE_ATTACKER).to(torch.float32).unsqueeze(0).expand(E, N),
                     (self.follower_roles == ROLE_HEALER).to(torch.float32).unsqueeze(0).expand(E, N),
                     (la_dist <= eff_l_comm.unsqueeze(1)).to(torch.float32),
                     la_valid.to(torch.float32),
@@ -1241,7 +1382,7 @@ class BatchedTeamBattleEnv:
                 dim=-1,
             ) * la_valid.to(torch.float32).unsqueeze(-1)
 
-            # Leader enemy set (v5): read-only view of Leader's local belief table (direct FOV + multi-hop uplink)
+            # Leader enemy set (v6): read-only view of Leader's local belief table (direct FOV + multi-hop uplink)
             le_bel_pos_c = self.bel_enemy_pos[:, team, 0] * sign  # (E, A, 2)
             le_bel_vel_c = self.bel_enemy_vel[:, team, 0] * sign  # (E, A, 2)
             le_bel_hp = self.bel_enemy_hp[:, team, 0]             # (E, A)
@@ -1295,10 +1436,10 @@ class BatchedTeamBattleEnv:
                 dim=-1,
             ) * lv_valid_f.unsqueeze(-1)
 
-            # Centralized CTDE Critic features (full state + global vantage occupancy)
-            for t_id, ent_buf, mask_buf in (
-                (team, critic_self_entities, critic_self_mask),
-                (opp, critic_opp_entities, critic_opp_mask),
+            # Centralized CTDE Critic features (full state + variable-M squad sets + global vantage occupancy)
+            for t_id, ent_buf, mask_buf, sq_buf in (
+                (team, critic_self_entities, critic_self_mask, critic_self_squads),
+                (opp, critic_opp_entities, critic_opp_mask, critic_opp_squads),
             ):
                 p_c = self.pos[:, t_id] * sign
                 v_c = self.vel[:, t_id] * sign
@@ -1314,10 +1455,11 @@ class BatchedTeamBattleEnv:
                 )
                 k_age_n = torch.log1p(k_age.to(torch.float32)) / age_norm_denom
                 k_unrel = (k_seq > self.bcast_cmd_seq[:, t_id]).to(torch.float32)
-                kwp_c = self.known_waypoints[:, t_id] * sign  # (E, A, 2, 2)
+                kwp_c = self.known_waypoints[:, t_id] * sign  # (E, A, M, 2)
                 sq_safe = self.squads.clamp(min=0)
                 rep_wp = kwp_c[:, torch.arange(A, device=self.device), sq_safe] / self.cfg.arena_half
-                rep_wp = rep_wp * k_has.unsqueeze(-1)
+                # Leader has squads[0] == -1: strictly zero Leader's rep_wp for exact Squad-ID permutation invariance!
+                rep_wp = rep_wp * k_has.unsqueeze(-1) * has_sq_agent
                 mask_buf[:, team] = al
                 ent_buf[:, team] = torch.cat(
                     [
@@ -1326,7 +1468,7 @@ class BatchedTeamBattleEnv:
                         hpf.unsqueeze(-1),
                         cdf.unsqueeze(-1),
                         self._agent_role_oh.unsqueeze(0).expand(E, A, 3),
-                        (self.squads == 1).to(torch.float32).view(1, A, 1).expand(E, A, 1),
+                        torch.full((E, A, 1), inv_m_val, device=self.device),
                         rep_wp,
                         k_age_n.unsqueeze(-1),
                         k_has.unsqueeze(-1),
@@ -1334,6 +1476,31 @@ class BatchedTeamBattleEnv:
                     ],
                     dim=-1,
                 ) * al.to(torch.float32).unsqueeze(-1)
+
+                # Per-squad centralized critic features: (E, M, 6)
+                t_wp_c = self.leader_waypoints[:, t_id] * sign  # (E, M, 2)
+                f_al_t = al[:, 1:].to(torch.float32)  # (E, N)
+                f_hp_t = hpf[:, 1:] * f_al_t          # (E, N)
+                f_p_t = p_c[:, 1:]                    # (E, N, 2)
+                sq_al_cnt = torch.matmul(f_al_t, sq_mem_f)  # (E, M)
+                sq_al_frac = sq_al_cnt / self._squad_roster_counts.unsqueeze(0)
+                sq_mean_hp = torch.matmul(f_hp_t, sq_mem_f) / self._squad_roster_counts.unsqueeze(0)
+                # Alive centroid per squad: (E, M, 2)
+                sq_pos_sum = torch.einsum("eni,nm->emi", f_p_t * f_al_t.unsqueeze(-1), sq_mem_f)
+                sq_centroid = torch.where(
+                    (sq_al_cnt > 0.5).unsqueeze(-1),
+                    sq_pos_sum / sq_al_cnt.clamp(min=1.0).unsqueeze(-1),
+                    torch.zeros_like(sq_pos_sum),
+                ) / self.cfg.arena_half
+                sq_buf[:, team] = torch.cat(
+                    [
+                        t_wp_c / self.cfg.arena_half,   # 0:2
+                        sq_al_frac.unsqueeze(-1),       # 2
+                        sq_mean_hp.unsqueeze(-1),       # 3
+                        sq_centroid,                    # 4:6
+                    ],
+                    dim=-1,
+                )
 
             # Critic vantage set (canonical coords relative to origin + explicit self/opp leader occupancy)
             cv_pos, _, cv_mask, _ = self._sort_canonical_vantage(zero_origin, vp_pos_c, self.vantage_mask)
@@ -1354,7 +1521,8 @@ class BatchedTeamBattleEnv:
                 dim=-1,
             ) * cv_valid_f.unsqueeze(-1)
 
-            opp_wp_c = self.leader_waypoints[:, opp] * sign
+            self_alive_log = torch.log1p(self.alive[:, team, 1:].to(torch.float32).sum(dim=-1, keepdim=True)) / cnt_log_denom
+            opp_alive_log = torch.log1p(self.alive[:, opp, 1:].to(torch.float32).sum(dim=-1, keepdim=True)) / cnt_log_denom
             critic_global[:, team] = torch.cat(
                 [
                     rem_time.unsqueeze(-1),
@@ -1362,15 +1530,12 @@ class BatchedTeamBattleEnv:
                     hp_frac_all[:, opp, 0:1],
                     hp_frac_all[:, team, 1:].mean(dim=-1, keepdim=True),
                     hp_frac_all[:, opp, 1:].mean(dim=-1, keepdim=True),
-                    self.alive[:, team, 1:].to(torch.float32).sum(dim=-1, keepdim=True) / 20.0,
-                    self.alive[:, opp, 1:].to(torch.float32).sum(dim=-1, keepdim=True) / 20.0,
+                    self_alive_log,
+                    opp_alive_log,
                     steps_to_cmd.unsqueeze(-1),
-                    l_wp_c[:, 0] / self.cfg.arena_half,
-                    l_wp_c[:, 1] / self.cfg.arena_half,
-                    opp_wp_c[:, 0] / self.cfg.arena_half,
-                    opp_wp_c[:, 1] / self.cfg.arena_half,
                     on_vantage_all[:, team].to(torch.float32).unsqueeze(-1),
                     on_vantage_all[:, opp].to(torch.float32).unsqueeze(-1),
+                    torch.full((E, 1), inv_m_val, device=self.device),
                 ],
                 dim=-1,
             )
@@ -1392,14 +1557,21 @@ class BatchedTeamBattleEnv:
         out["leader_self"] = leader_self_all
         out["leader_ally_feats"] = leader_ally_feats_all
         out["leader_ally_mask"] = leader_ally_mask_all
+        out["leader_ally_squad_idx"] = leader_ally_squad_idx_all
         out["leader_enemy_feats"] = leader_enemy_feats_all
         out["leader_enemy_mask"] = leader_enemy_mask_all
         out["leader_vantage_feats"] = leader_vantage_feats_all
         out["leader_vantage_mask"] = leader_vantage_mask_all
+        out["leader_squad_feats"] = leader_squad_feats_all
+        out["leader_squad_mask"] = leader_squad_mask_all
         out["critic_self_entities"] = critic_self_entities
         out["critic_opp_entities"] = critic_opp_entities
         out["critic_self_mask"] = critic_self_mask
         out["critic_opp_mask"] = critic_opp_mask
+        out["critic_self_squads"] = critic_self_squads
+        out["critic_opp_squads"] = critic_opp_squads
+        out["critic_self_squad_mask"] = critic_self_squad_mask
+        out["critic_opp_squad_mask"] = critic_opp_squad_mask
         out["critic_global"] = critic_global
         out["critic_vantage_feats"] = critic_vantage_feats
         out["critic_vantage_mask"] = critic_vantage_mask
@@ -1411,10 +1583,14 @@ class BatchedTeamBattleEnv:
         follower_theta_norm: torch.Tensor,    # (E, 2, N) in [0, 1]
         follower_skill_slot: torch.Tensor,    # (E, 2, N) int64 in [0, K_SKILL_CANDS]
         leader_move: torch.Tensor,            # (E, 2, 2) in [-1, 1], canonical
-        leader_waypoints_c: torch.Tensor,     # (E, 2, 2, 2) in [-1, 1], canonical
+        leader_waypoints_c: torch.Tensor,     # (E, 2, M, 2) in [-1, 1], canonical
     ) -> Tuple[Dict[str, torch.Tensor], torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
         """Advance both teams synchronously by one tick."""
-        E, N, A = self.num_envs, self.num_followers, self.num_agents
+        E, N, A, M = self.num_envs, self.num_followers, self.num_agents, self.num_squads
+        if tuple(leader_waypoints_c.shape) != (E, 2, M, 2):
+            raise ValueError(
+                f"leader_waypoints_c must have shape {(E, 2, M, 2)}, got {tuple(leader_waypoints_c.shape)}"
+            )
         signs = self._team_signs.view(1, 2, 1, 1)  # (1, 2, 1, 1)
 
         # (a) Snapshot start-of-tick state
@@ -1533,7 +1709,7 @@ class BatchedTeamBattleEnv:
             ideal_improved = can_deliver & (self.leader_cmd_seq.unsqueeze(-1) > self.known_cmd_seq[:, :, 1:])
             self.known_waypoints[:, :, 1:] = torch.where(
                 can_deliver.view(E, 2, N, 1, 1),
-                self.leader_waypoints.unsqueeze(2).expand(E, 2, N, NUM_SQUADS, 2),
+                self.leader_waypoints.unsqueeze(2).expand(E, 2, N, M, 2),
                 self.known_waypoints[:, :, 1:],
             )
             self.known_cmd_seq[:, :, 1:] = torch.where(
@@ -1656,7 +1832,7 @@ class BatchedTeamBattleEnv:
             improved = alive_next[:, :, 1:] & (best_seq > snap_seq[:, :, 1:])
             best_tick = torch.gather(snap_tick, -1, best_tx)
             best_wp = torch.gather(
-                snap_wp, 2, best_tx.view(E, 2, N, 1, 1).expand(E, 2, N, NUM_SQUADS, 2)
+                snap_wp, 2, best_tx.view(E, 2, N, 1, 1).expand(E, 2, N, M, 2)
             )
             self.known_cmd_seq[:, :, 1:] = torch.where(improved, best_seq, self.known_cmd_seq[:, :, 1:])
             self.known_cmd_issued_tick[:, :, 1:] = torch.where(improved, best_tick, self.known_cmd_issued_tick[:, :, 1:])
@@ -1854,6 +2030,7 @@ class BatchedTeamBattleEnv:
         le_rel = le_val & (~le_dir) & self.bel_enemy_from_uplink[e, :, 0]
         return {
             "step": step_e,
+            "num_squads": int(self.num_squads),
             "arena_half": float(self.cfg.arena_half),
             "ideal_broadcast": bool(self.cfg.ideal_broadcast),
             "leader_radius": float(self.cfg.leader_radius),

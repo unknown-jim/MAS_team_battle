@@ -7,7 +7,7 @@ import math
 import numbers
 import os
 from pathlib import Path
-from typing import Tuple
+from typing import Sequence, Tuple
 
 import numpy as np
 import torch
@@ -21,46 +21,69 @@ ROLE_ATTACKER = 1
 ROLE_HEALER = 2
 
 # Observation & network layout schema version
-OBS_VERSION = 5
-OBS_LAYOUT = "v5_40m_hier_et_gossip_ptr_vantage_fov_collision_league_uplink_ttl"
+OBS_VERSION = 6
+OBS_LAYOUT = "v6_40m_hier_et_gossip_ptr_vantage_fov_collision_league_uplink_ttl_varsquads"
 
-# Fixed feature dimensions (completely decoupled from follower count N and vantage count K)
-NUM_SQUADS = 2
+# Fixed feature dimensions (completely decoupled from follower count N, squad count M, and vantage count K)
+DEFAULT_NUM_SQUADS = 2
+NUM_SQUADS = DEFAULT_NUM_SQUADS  # Default fallback ONLY; never used as a network/tensor shape dimension!
 K_CTX_ALLIES = 6
 K_CTX_ENEMIES = 6
 K_SKILL_CANDS = 6
 MAX_VANTAGE_POINTS = 6
 VANTAGE_FEAT_DIM = 5
 
-# Follower self: original 21 local features + 3 canonical nearest-vantage features (rel_x, rel_y, dist)
+# Follower self: 24 strictly local, squad-ID-permutation-invariant features
 FOLLOWER_SELF_DIM = 24
-ENTITY_FEAT_DIM = 10
-# Leader entity feats: 10 base entity channels + age_norm + is_direct_sight
+# Follower entity context: 9 geometric/role/range + same_squad (ch 9) + valid_f (ch 10, always last)
+ENTITY_FEAT_DIM = 11
+# Leader entity feats: 10 base entity channels (ch 6 = is_attacker for allies / is_leader for enemies) + age_norm + is_direct_sight
 LEADER_ENTITY_FEAT_DIM = 12
-# Leader self: 15 purely local/self features (NO global alive counts!)
-LEADER_SELF_DIM = 15
+# Leader self: 12 purely local/self features (fixed squad waypoints moved to variable-M leader_squad_feats!)
+LEADER_SELF_DIM = 12
+# Per-squad Leader token features (strictly local: current wp, rel_wp, dist, has_cmd, static roster frac, valid)
+LEADER_SQUAD_FEAT_DIM = 8
 CRITIC_ENTITY_DIM = 15
-# Critic global: original 16 + self_leader_on_vantage + opp_leader_on_vantage
-CRITIC_GLOBAL_DIM = 18
+# Critic global: 11 squad-count-invariant global scalars (squad waypoints moved to variable-M critic_*_squads!)
+CRITIC_GLOBAL_DIM = 11
+# Per-squad centralized critic features: wp (2), alive_frac (1), mean_hp (1), alive_centroid (2)
+CRITIC_SQUAD_DIM = 6
+
+DEFAULT_TRAIN_SCALES: Tuple[Tuple[int, int], ...] = ((6, 2), (12, 3))
+DEFAULT_EVAL_SCALES: Tuple[Tuple[int, int], ...] = ((6, 2), (12, 3), (20, 4))
 
 
-def assign_squads_and_roles(num_followers: int) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
-    """Deterministically assign N >= 4 followers into M=2 mixed (Attacker + Healer) squads.
+def assign_squads_and_roles(
+    num_followers: int,
+    num_squads: int = DEFAULT_NUM_SQUADS,
+) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
+    """Deterministically assign N >= 2*M followers into M >= 1 mixed (Attacker + Healer) squads.
 
     Returns:
         roles: length-(1+N) tuple where index 0 is ROLE_LEADER and indices 1..N are ATTACKER/HEALER.
-        squads: length-(1+N) tuple where index 0 is -1 and indices 1..N are 0 (Alpha) or 1 (Bravo).
+        squads: length-(1+N) tuple where index 0 is -1 and indices 1..N are in 0..M-1.
     """
-    n = int(num_followers)
-    if n < 4:
-        raise ValueError(f"num_followers must be >= 4 to form 2 mixed squads, got {num_followers}")
+    if isinstance(num_squads, (bool, np.bool_)) or not isinstance(num_squads, numbers.Integral):
+        raise ValueError(f"num_squads must be a positive integer, got {num_squads!r}")
+    m = int(num_squads)
+    if m < 1:
+        raise ValueError(f"num_squads must be >= 1, got {num_squads!r}")
 
-    squad0_size = (n + 1) // 2
-    squad1_size = n - squad0_size
+    if isinstance(num_followers, (bool, np.bool_)) or not isinstance(num_followers, numbers.Integral):
+        raise ValueError(f"num_followers must be an integer >= 2*num_squads, got {num_followers!r}")
+    n = int(num_followers)
+    if n < 2 * m:
+        raise ValueError(
+            f"num_followers ({num_followers}) must be >= 2 * num_squads ({2 * m}) to form {m} mixed squad(s)"
+        )
+
+    base = n // m
+    rem = n % m
     roles = [ROLE_LEADER]
     squads = [-1]
 
-    for squad_id, sz in ((0, squad0_size), (1, squad1_size)):
+    for squad_id in range(m):
+        sz = base + (1 if squad_id < rem else 0)
         num_healers = max(1, min(sz - 1, round(sz / 3.0)))
         num_attackers = sz - num_healers
         roles.extend([ROLE_ATTACKER] * num_attackers)
@@ -68,6 +91,78 @@ def assign_squads_and_roles(num_followers: int) -> Tuple[Tuple[int, ...], Tuple[
         squads.extend([squad_id] * sz)
 
     return tuple(roles), tuple(squads)
+
+
+def parse_scale_spec(
+    spec: int | str | Tuple[int, int] | Sequence[int],
+    *,
+    default_num_squads: int = DEFAULT_NUM_SQUADS,
+) -> Tuple[int, int]:
+    """Parse a single scale specification (`N`, `'N'`, `'N:M'`, or `(N, M)`) into a validated `(N, M)` tuple."""
+    if isinstance(default_num_squads, (bool, np.bool_)) or not isinstance(default_num_squads, numbers.Integral) or int(default_num_squads) < 1:
+        raise ValueError(f"default_num_squads must be a positive integer, got {default_num_squads!r}")
+    def_m = int(default_num_squads)
+
+    if isinstance(spec, (bool, np.bool_)):
+        raise ValueError(f"Invalid boolean scale spec: {spec!r}")
+    if isinstance(spec, numbers.Integral):
+        n, m = int(spec), def_m
+    elif isinstance(spec, str):
+        s = spec.strip()
+        if not s:
+            raise ValueError("Empty scale spec string")
+        if ":" in s:
+            parts = s.split(":")
+            if len(parts) != 2 or not parts[0].strip().isdigit() or not parts[1].strip().isdigit():
+                raise ValueError(f"Invalid scale spec {spec!r}; expected 'N' or 'N:M'")
+            n, m = int(parts[0].strip()), int(parts[1].strip())
+        elif "x" in s.lower():
+            parts = s.lower().split("x")
+            if len(parts) != 2 or not parts[0].strip().isdigit() or not parts[1].strip().isdigit():
+                raise ValueError(f"Invalid scale spec {spec!r}; expected 'N' or 'N:M'")
+            n, m = int(parts[0].strip()), int(parts[1].strip())
+        else:
+            if not s.isdigit():
+                raise ValueError(f"Invalid scale spec {spec!r}; expected 'N' or 'N:M'")
+            n, m = int(s), def_m
+    elif isinstance(spec, (tuple, list)) and len(spec) == 2:
+        n_raw, m_raw = spec[0], spec[1]
+        if (
+            isinstance(n_raw, (bool, np.bool_)) or not isinstance(n_raw, numbers.Integral)
+            or isinstance(m_raw, (bool, np.bool_)) or not isinstance(m_raw, numbers.Integral)
+        ):
+            raise ValueError(f"Scale spec tuple must contain two integers, got {spec!r}")
+        n, m = int(n_raw), int(m_raw)
+    else:
+        raise ValueError(f"Unsupported scale spec {spec!r}; expected int, 'N:M', or (N, M)")
+
+    if m < 1 or n < 2 * m:
+        raise ValueError(f"Illegal scale spec (N={n}, M={m}): requires M >= 1 and N >= 2*M")
+    return (n, m)
+
+
+def normalize_scale_specs(
+    scales: Sequence[int | str | Tuple[int, int]],
+    *,
+    default_num_squads: int = DEFAULT_NUM_SQUADS,
+) -> Tuple[Tuple[int, int], ...]:
+    """Normalize a non-empty sequence of scale specs into unique validated `((N, M), ...)` tuples."""
+    if isinstance(scales, (str, bytes, dict)) or not isinstance(scales, Sequence) or len(scales) == 0:
+        raise ValueError(f"scales must be a non-empty sequence of N or (N, M) specs, got {scales!r}")
+    out = []
+    seen = set()
+    for item in scales:
+        pair = parse_scale_spec(item, default_num_squads=default_num_squads)
+        if pair in seen:
+            raise ValueError(f"Duplicate scale spec {pair} in scales={scales!r}")
+        seen.add(pair)
+        out.append(pair)
+    return tuple(out)
+
+
+def scale_key(num_followers: int, num_squads: int) -> str:
+    """Canonical collision-free dictionary key for a `(N, M)` scale pair."""
+    return f"{int(num_followers)}x{int(num_squads)}"
 
 
 def canonical_best_model_path(models_dir: str | Path | None = None) -> str:
@@ -377,7 +472,11 @@ class BattleConfig:
         out["k_ctx_allies"] = K_CTX_ALLIES
         out["k_ctx_enemies"] = K_CTX_ENEMIES
         out["k_skill_cands"] = K_SKILL_CANDS
+        out["entity_feat_dim"] = ENTITY_FEAT_DIM
+        out["leader_self_dim"] = LEADER_SELF_DIM
         out["leader_entity_feat_dim"] = LEADER_ENTITY_FEAT_DIM
+        out["leader_squad_feat_dim"] = LEADER_SQUAD_FEAT_DIM
+        out["critic_squad_dim"] = CRITIC_SQUAD_DIM
         out["max_vantage_points"] = MAX_VANTAGE_POINTS
         out["vantage_feat_dim"] = VANTAGE_FEAT_DIM
         return out

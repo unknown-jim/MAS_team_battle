@@ -568,16 +568,20 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
         self.assertTrue(torch.equal(p_big16, torch.ones(1, 4, dtype=torch.float16)))
 
         # 2) LeaderActor gradients: pure-direct -> ZERO ttl_head grad; relayed ally / enemy -> non-zero finite grad!
+        from mas_battle.config import LEADER_SQUAD_FEAT_DIM
         torch.manual_seed(11)
-        actor = LeaderActor(hidden_dim=32, max_cache_age=80, min_adaptive_ttl=5.0)
+        actor = LeaderActor(hidden_dim=32, num_heads=4, max_cache_age=80, min_adaptive_ttl=5.0)
         B = 4
         l_self = torch.randn(B, LEADER_SELF_DIM)
         af = torch.randn(B, 6, LEADER_ENTITY_FEAT_DIM)
         ef = torch.randn(B, 7, LEADER_ENTITY_FEAT_DIM)
         am = torch.ones(B, 6, dtype=torch.bool)
+        asq = torch.tensor([[0, 0, 0, 1, 1, 1]] * B, dtype=torch.long)
         em = torch.ones(B, 7, dtype=torch.bool)
         vf = torch.randn(B, MAX_VANTAGE_POINTS, VANTAGE_FEAT_DIM)
         vm = torch.tensor([[True, True, False, False, False, False]] * B)
+        sqf = torch.randn(B, 2, LEADER_SQUAD_FEAT_DIM)
+        sqm = torch.ones(B, 2, dtype=torch.bool)
 
         # Pure direct batch -> exact zero grad on ttl_head
         af_dir = af.clone()
@@ -587,7 +591,7 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
         ef_dir[..., 10] = 0.0
         ef_dir[..., 11] = 1.0
         actor.zero_grad(set_to_none=True)
-        out_dir = actor.distribution_params(l_self, af_dir, am, ef_dir, em, vf, vm)
+        out_dir = actor.distribution_params(l_self, af_dir, am, asq, ef_dir, em, vf, vm, sqf, sqm)
         sum(x.pow(2).mean() for x in out_dir).backward()
         ttl_grad_dir = actor.ttl_head[-1].bias.grad
         self.assertTrue(ttl_grad_dir is None or float(ttl_grad_dir.abs().max().item()) == 0.0)
@@ -597,7 +601,7 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
         af_rel[:, 0, 10] = 0.45
         af_rel[:, 0, 11] = 0.0
         actor.zero_grad(set_to_none=True)
-        out_ra = actor.distribution_params(l_self, af_rel, am, ef_dir, em, vf, vm)
+        out_ra = actor.distribution_params(l_self, af_rel, am, asq, ef_dir, em, vf, vm, sqf, sqm)
         sum(x.pow(2).mean() for x in out_ra).backward()
         g_ra = actor.ttl_head[-1].bias.grad
         self.assertIsNotNone(g_ra)
@@ -610,7 +614,7 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
         ef_rel[:, 0, 10] = 0.45
         ef_rel[:, 0, 11] = 0.0
         actor.zero_grad(set_to_none=True)
-        out_re = actor.distribution_params(l_self, af_dir, am, ef_rel, em, vf, vm)
+        out_re = actor.distribution_params(l_self, af_dir, am, asq, ef_rel, em, vf, vm, sqf, sqm)
         sum(x.pow(2).mean() for x in out_re).backward()
         g_re = actor.ttl_head[-1].bias.grad
         self.assertIsNotNone(g_re)
@@ -621,10 +625,10 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
         # Direct-sight protection: even pushing ttl_head bias to -20 leaves pure-direct outputs IDENTICAL!
         actor.eval()
         with torch.no_grad():
-            ref_direct = actor.distribution_params(l_self, af_dir, am, ef_dir, em, vf, vm)
+            ref_direct = actor.distribution_params(l_self, af_dir, am, asq, ef_dir, em, vf, vm, sqf, sqm)
             old_bias = actor.ttl_head[-1].bias.clone()
             actor.ttl_head[-1].bias.fill_(-20.0)
-            after_direct = actor.distribution_params(l_self, af_dir, am, ef_dir, em, vf, vm)
+            after_direct = actor.distribution_params(l_self, af_dir, am, asq, ef_dir, em, vf, vm, sqf, sqm)
             for a_t, b_t in zip(ref_direct, after_direct):
                 self.assertLess((a_t - b_t).abs().max().item(), 1e-6)
             actor.ttl_head[-1].bias.copy_(old_bias)
@@ -632,9 +636,9 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
         # 3) Exact PPO act() vs evaluate_actions() logp parity on mixed cmd_active batch (bitwise torch.equal!)
         cmd_active = torch.tensor([True, False, True, False])
         with torch.no_grad():
-            act_out = actor.act(l_self, af_rel, am, ef_rel, em, vf, vm, cmd_active, deterministic=False)
+            act_out = actor.act(l_self, af_rel, am, asq, ef_rel, em, vf, vm, sqf, sqm, cmd_active, deterministic=False)
             ev_out = actor.evaluate_actions(
-                l_self, af_rel, am, ef_rel, em, vf, vm,
+                l_self, af_rel, am, asq, ef_rel, em, vf, vm, sqf, sqm,
                 act_out["pre_move"], act_out["pre_wp"], cmd_active,
             )
         for k in ("logp_move", "logp_wp", "logp"):
@@ -816,7 +820,7 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
         """P0-4 + P1-9 + P2-3: Full round-trip with custom (40, 7.0), strict conflict rejection with zero
         weight/RNG mutation, signature sensitivity, TTL telemetry, and frozen v4 protection.
         """
-        self.assertEqual(OBS_VERSION, 5)
+        self.assertEqual(OBS_VERSION, 6)
         cfg_custom = BattleConfig(
             hidden_dim=32, num_heads=4, max_steps=20,
             max_cache_age=40, min_adaptive_ttl=7.0, scripted_leader_ttl=15.0,

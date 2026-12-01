@@ -61,9 +61,9 @@ class MAPPOInvariantTests(unittest.TestCase):
             B = 4 * 6
             ev0 = actor.evaluate_actions(
                 obs["follower_self"][:, 0].reshape(B, -1),
-                obs["ally_ctx"][:, 0].reshape(B, 6, 10),
-                obs["enemy_ctx"][:, 0].reshape(B, 6, 10),
-                obs["skill_cand_feats"][:, 0].reshape(B, 6, 10),
+                obs["ally_ctx"][:, 0].reshape(B, 6, -1),
+                obs["enemy_ctx"][:, 0].reshape(B, 6, -1),
+                obs["skill_cand_feats"][:, 0].reshape(B, 6, -1),
                 obs["skill_mask"][:, 0].reshape(B, 7),
                 out["pre_move"].reshape(B, 2),
                 out["theta"].reshape(B),
@@ -78,9 +78,9 @@ class MAPPOInvariantTests(unittest.TestCase):
                 actor.comm_alpha.bias.add_(0.8)
             ev1 = actor.evaluate_actions(
                 obs["follower_self"][:, 0].reshape(B, -1),
-                obs["ally_ctx"][:, 0].reshape(B, 6, 10),
-                obs["enemy_ctx"][:, 0].reshape(B, 6, 10),
-                obs["skill_cand_feats"][:, 0].reshape(B, 6, 10),
+                obs["ally_ctx"][:, 0].reshape(B, 6, -1),
+                obs["enemy_ctx"][:, 0].reshape(B, 6, -1),
+                obs["skill_cand_feats"][:, 0].reshape(B, 6, -1),
                 obs["skill_mask"][:, 0].reshape(B, 7),
                 out["pre_move"].reshape(B, 2),
                 out["theta"].reshape(B),

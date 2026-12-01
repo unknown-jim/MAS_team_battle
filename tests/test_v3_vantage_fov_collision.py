@@ -315,7 +315,7 @@ class V3VantageFOVCollisionTests(unittest.TestCase):
         env._refresh_direct_beliefs()
         obs_c = env.get_observations()
         self.assertTrue(bool(obs_c["leader_enemy_mask"][0, 0, 2].item()))
-        self.assertGreater(float(obs_c["enemy_ctx"][0, 0, 0, 0, 9].item()), 0.5)
+        self.assertGreater(float(obs_c["enemy_ctx"][0, 0, 0, 0, -1].item()), 0.5)
 
         # Ideal broadcast dead-Leader gate: dead Leader stops delivering new commands while followers keep old cache!
         cfg_id = BattleConfig(ideal_broadcast=True)
@@ -498,18 +498,22 @@ class V3VantageFOVCollisionTests(unittest.TestCase):
         #    + scripted & neural actions bitwise invariant to distant unit mutations + dead observer zeroing
         env_p = BatchedTeamBattleEnv(num_followers=6, num_envs=2, config=cfg, device="cpu", auto_reset=False)
         obs_p = env_p.reset(seed=44)
-        l_actor = LeaderActor(hidden_dim=32)
+        l_actor = LeaderActor(hidden_dim=32, num_heads=4)
         l_actor.eval()
         out_l = l_actor.act(
             obs_p["leader_self"][:, 0], obs_p["leader_ally_feats"][:, 0], obs_p["leader_ally_mask"][:, 0],
+            obs_p["leader_ally_squad_idx"][:, 0],
             obs_p["leader_enemy_feats"][:, 0], obs_p["leader_enemy_mask"][:, 0],
             obs_p["leader_vantage_feats"][:, 0], obs_p["leader_vantage_mask"][:, 0],
+            obs_p["leader_squad_feats"][:, 0], obs_p["leader_squad_mask"][:, 0],
             obs_p["cmd_active"][:, 0], deterministic=False,
         )
         ev_l = l_actor.evaluate_actions(
             obs_p["leader_self"][:, 0], obs_p["leader_ally_feats"][:, 0], obs_p["leader_ally_mask"][:, 0],
+            obs_p["leader_ally_squad_idx"][:, 0],
             obs_p["leader_enemy_feats"][:, 0], obs_p["leader_enemy_mask"][:, 0],
             obs_p["leader_vantage_feats"][:, 0], obs_p["leader_vantage_mask"][:, 0],
+            obs_p["leader_squad_feats"][:, 0], obs_p["leader_squad_mask"][:, 0],
             out_l["pre_move"], out_l["pre_wp"], obs_p["cmd_active"][:, 0],
         )
         self.assertLess(float((ev_l["logp"] - out_l["logp"]).abs().max().item()), 1e-5)
@@ -521,8 +525,10 @@ class V3VantageFOVCollisionTests(unittest.TestCase):
             vp_feats_mut[~vp_mask_0] = 999.0
             ev_mut = l_actor.evaluate_actions(
                 obs_p["leader_self"][:, 0], obs_p["leader_ally_feats"][:, 0], obs_p["leader_ally_mask"][:, 0],
+                obs_p["leader_ally_squad_idx"][:, 0],
                 obs_p["leader_enemy_feats"][:, 0], obs_p["leader_enemy_mask"][:, 0],
                 vp_feats_mut, vp_mask_0,
+                obs_p["leader_squad_feats"][:, 0], obs_p["leader_squad_mask"][:, 0],
                 out_l["pre_move"], out_l["pre_wp"], obs_p["cmd_active"][:, 0],
             )
             self.assertTrue(torch.allclose(ev_mut["logp"], ev_l["logp"], atol=1e-6))

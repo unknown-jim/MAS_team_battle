@@ -27,8 +27,9 @@ from train import collect_leader_bc_dataset, collect_on_policy_rollout, run_trai
 
 class Stage3UpgradeTests(unittest.TestCase):
     def test_leader_distribution_params_and_padding_invariance(self):
+        from mas_battle.config import LEADER_SQUAD_FEAT_DIM
         torch.manual_seed(7)
-        actor = LeaderActor(hidden_dim=32)
+        actor = LeaderActor(hidden_dim=32, num_heads=4)
         actor.eval()
         B = 4
         l_self = torch.randn(B, LEADER_SELF_DIM)
@@ -36,45 +37,55 @@ class Stage3UpgradeTests(unittest.TestCase):
         af6[..., 10] = 0.0
         af6[..., 11] = 1.0
         am6 = torch.tensor([[True, True, False, True, False, False]] * B)
+        asq6 = torch.tensor([[0, 0, -1, 1, -1, -1]] * B, dtype=torch.long)
         ef7 = torch.randn(B, 7, LEADER_ENTITY_FEAT_DIM)
         ef7[..., 10] = 0.0
         ef7[..., 11] = 1.0
         em7 = torch.tensor([[True, False, True, False, True, False, False]] * B)
         vf = torch.randn(B, MAX_VANTAGE_POINTS, VANTAGE_FEAT_DIM)
         vm = torch.tensor([[True, True, True, False, False, False]] * B)
+        sqf2 = torch.randn(B, 2, LEADER_SQUAD_FEAT_DIM)
+        sqm2 = torch.ones(B, 2, dtype=torch.bool)
 
-        mm6, mls6, wm6, wls6 = actor.distribution_params(l_self, af6, am6, ef7, em7, vf, vm)
-        m_dist, w_dist = actor._distributions(l_self, af6, am6, ef7, em7, vf, vm)
+        mm6, mls6, wm6, wls6 = actor.distribution_params(l_self, af6, am6, asq6, ef7, em7, vf, vm, sqf2, sqm2)
+        m_dist, wp_loc, wp_scale, _, _ = actor._distributions_with_ttl(l_self, af6, am6, asq6, ef7, em7, vf, vm, sqf2, sqm2)
         self.assertLess((mm6 - m_dist.loc).abs().max().item(), 1e-6)
-        self.assertLess((wm6 - w_dist.loc).abs().max().item(), 1e-6)
+        self.assertLess((wm6 - wp_loc).abs().max().item(), 1e-6)
         self.assertLess((torch.exp(torch.clamp(mls6, -4.0, 1.0)) - m_dist.scale).abs().max().item(), 1e-6)
-        self.assertLess((torch.exp(torch.clamp(wls6, -4.0, 1.0)) - w_dist.scale).abs().max().item(), 1e-6)
+        self.assertLess((torch.exp(torch.clamp(wls6, -4.0, 1.0)) - wp_scale).abs().max().item(), 1e-6)
 
         # Invalid vantage slots mutated with extreme values must NOT alter outputs
         vf_mut = vf.clone()
         vf_mut[:, 3:] = 999.0
-        out_mut = actor.distribution_params(l_self, af6, am6, ef7, em7, vf_mut, vm)
+        out_mut = actor.distribution_params(l_self, af6, am6, asq6, ef7, em7, vf_mut, vm, sqf2, sqm2)
         for a, b in zip((mm6, mls6, wm6, wls6), out_mut):
             self.assertLess((a - b).abs().max().item(), 1e-6)
 
-        # Zero-pad N=6 -> N=10 with mask=False: outputs must match within 1e-6
+        # Zero-pad N=6 -> N=10 (and M=2 -> M=3) with mask=False & squad_idx=-1: outputs on real squads must match within 1e-6
         af10 = torch.cat([af6, torch.zeros(B, 4, LEADER_ENTITY_FEAT_DIM)], dim=1)
         am10 = torch.cat([am6, torch.zeros(B, 4, dtype=torch.bool)], dim=1)
+        asq10 = torch.cat([asq6, torch.full((B, 4), -1, dtype=torch.long)], dim=1)
         ef11 = torch.cat([ef7, torch.zeros(B, 4, LEADER_ENTITY_FEAT_DIM)], dim=1)
         em11 = torch.cat([em7, torch.zeros(B, 4, dtype=torch.bool)], dim=1)
+        sqf3 = torch.cat([sqf2, torch.full((B, 1, LEADER_SQUAD_FEAT_DIM), 99.0)], dim=1)
+        sqm3 = torch.cat([sqm2, torch.zeros(B, 1, dtype=torch.bool)], dim=1)
 
-        mm10, mls10, wm10, wls10 = actor.distribution_params(l_self, af10, am10, ef11, em11, vf, vm)
-        for a, b in ((mm6, mm10), (mls6, mls10), (wm6, wm10), (wls6, wls10)):
+        mm10, mls10, wm10, wls10 = actor.distribution_params(l_self, af10, am10, asq10, ef11, em11, vf, vm, sqf3, sqm3)
+        for a, b in ((mm6, mm10), (mls6, mls10), (wm6, wm10[:, :2]), (wls6, wls10[:, :2])):
             self.assertLess((a - b).abs().max().item(), 1e-6)
+        self.assertEqual(float(wm10[:, 2].abs().max().item()), 0.0)
+        self.assertEqual(float(wls10[:, 2].abs().max().item()), 0.0)
 
         # All-empty masks padded from N=6 -> N=10 must also match exactly
         empty_a6 = torch.zeros(B, 6, dtype=torch.bool)
+        empty_asq6 = torch.full((B, 6), -1, dtype=torch.long)
         empty_e7 = torch.zeros(B, 7, dtype=torch.bool)
         empty_a10 = torch.zeros(B, 10, dtype=torch.bool)
+        empty_asq10 = torch.full((B, 10), -1, dtype=torch.long)
         empty_e11 = torch.zeros(B, 11, dtype=torch.bool)
         empty_v = torch.zeros(B, MAX_VANTAGE_POINTS, dtype=torch.bool)
-        out_e6 = actor.distribution_params(l_self, af6, empty_a6, ef7, empty_e7, vf, empty_v)
-        out_e10 = actor.distribution_params(l_self, af10, empty_a10, ef11, empty_e11, vf, empty_v)
+        out_e6 = actor.distribution_params(l_self, af6, empty_a6, empty_asq6, ef7, empty_e7, vf, empty_v, sqf2, sqm2)
+        out_e10 = actor.distribution_params(l_self, af10, empty_a10, empty_asq10, ef11, empty_e11, vf, empty_v, sqf2, sqm2)
         for a, b in zip(out_e6, out_e10):
             self.assertLess((a - b).abs().max().item(), 1e-6)
 

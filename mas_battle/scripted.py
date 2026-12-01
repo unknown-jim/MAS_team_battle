@@ -15,12 +15,16 @@ from .config import BattleConfig
 
 
 class ScriptedLeaderPolicy:
-    """Heuristic battlefield commander: leverages safe vantage points, stays behind frontline, issues 2 waypoints.
+    """Heuristic battlefield commander: leverages safe vantage points, stays behind frontline, issues M waypoints.
+
+    Strictly Squad-ID permutation-equivariant and C_2-equivariant for arbitrary M >= 1:
+    assigns tactical roles by canonical geometric rank `(y DESC, x DESC)` derived purely from
+    observed squad anchors (visible members or own current waypoint), never hardcoded squad IDs.
 
     Styles:
-    - "balanced": Anchors on nearest safe vantage point; Alpha pushes enemy / midfield, Bravo escorts/flanks.
-    - "aggressive": Pushes closer to midfield vantage points; both squads pincer visible enemy leader/centroid.
-    - "defensive": Prefers safer backline vantage points, holds tighter formation near leader.
+    - "balanced": Anchors on nearest safe vantage point; lead squad pushes enemy leader, rear flank escorts on danger, middle squads pincer.
+    - "aggressive": Pushes closer to midfield vantage points; all M squads fan/pincer around visible enemy leader.
+    - "defensive": Prefers safer backline vantage points, holds defensive line while rear squad escorts Leader (M >= 2).
     """
 
     def __init__(
@@ -51,14 +55,18 @@ class ScriptedLeaderPolicy:
 
     @torch.no_grad()
     def act(self, obs: dict, team: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        l_self = obs["leader_self"][:, team]              # (E, 15)
+        l_self = obs["leader_self"][:, team]              # (E, 12)
         l_ally = obs["leader_ally_feats"][:, team]        # (E, N, 12)
         l_ally_m_raw = obs["leader_ally_mask"][:, team]   # (E, N)
+        l_ally_sq = obs["leader_ally_squad_idx"][:, team] # (E, N) int64
         l_enemy = obs["leader_enemy_feats"][:, team]      # (E, A, 12)
         l_enemy_m_raw = obs["leader_enemy_mask"][:, team] # (E, A)
         l_vp = obs["leader_vantage_feats"][:, team]       # (E, MAX_VP, 5)
         l_vp_m = obs["leader_vantage_mask"][:, team]      # (E, MAX_VP)
+        l_sq_feats = obs["leader_squad_feats"][:, team]   # (E, M, 8)
+        l_sq_m = obs["leader_squad_mask"][:, team]        # (E, M) bool
         E = l_self.shape[0]
+        M = l_sq_feats.shape[1]
         device = l_self.device
         ah = self.arena_half
 
@@ -109,7 +117,6 @@ class ScriptedLeaderPolicy:
         vp_rel = l_vp[..., 0:2] * ah  # (E, V, 2)
         vp_world = l_pos.unsqueeze(1) + vp_rel  # (E, V, 2)
         vp_dist_self = torch.linalg.norm(vp_rel, dim=-1)  # (E, V)
-        # Check distance from each vantage point to nearest VISIBLE enemy
         if l_enemy_m.any():
             e_world = l_pos.unsqueeze(1) + enemy_rel  # (E, A, 2)
             vp_to_e = torch.cdist(vp_world, e_world)  # (E, V, A)
@@ -118,8 +125,6 @@ class ScriptedLeaderPolicy:
         else:
             vp_min_e = torch.full_like(vp_dist_self, 999.0)
 
-        # Prefer nearby vantage points that are safe from visible enemies (min_e >= 5.2)
-        # Defensive prefers own-side vantage points (smaller canonical x); aggressive prefers forward x
         x_bias = 0.0
         if self.style == "defensive":
             x_bias = 0.35
@@ -147,47 +152,93 @@ class ScriptedLeaderPolicy:
         move_norm = torch.linalg.norm(move_vec, dim=-1, keepdim=True).clamp(min=1e-6)
         leader_move = torch.where(move_norm > 0.3, move_vec / move_norm, move_vec / 0.3).clamp(-1.0, 1.0)
 
-        # Squad waypoints: actively scout across midfield into enemy half when no enemies visible;
-        # scales cleanly to 40m x 40m while remaining strictly x > 0 on compact arenas.
+        if M == 0:
+            return leader_move, torch.zeros((E, 0, 2), dtype=l_self.dtype, device=device)
+
+        # Compute Squad-ID permutation-equivariant geometric rank (y DESC, x DESC) strictly from observed anchors!
+        m_ids = torch.arange(M, dtype=torch.long, device=device).view(1, M, 1)
+        sq_mem_m = l_sq_m.unsqueeze(-1) & l_ally_m.unsqueeze(1) & (l_ally_sq.unsqueeze(1) == m_ids)  # (E, M, N)
+        sq_mem_cnt = sq_mem_m.to(torch.float32).sum(dim=-1, keepdim=True)  # (E, M, 1)
+        ally_world = l_pos.unsqueeze(1) + ally_rel  # (E, N, 2)
+        sq_mem_pos = (ally_world.unsqueeze(1) * sq_mem_m.unsqueeze(-1).to(torch.float32)).sum(dim=2) / sq_mem_cnt.clamp(min=1.0)
+        sq_wp_anchor = l_sq_feats[..., 0:2] * ah  # (E, M, 2)
+        sq_anchor = torch.where(sq_mem_cnt > 0.5, sq_mem_pos, sq_wp_anchor)  # (E, M, 2)
+
+        order = torch.arange(M, dtype=torch.long, device=device).unsqueeze(0).expand(E, M)
+
+        def _sq_sort_pass(cur_ord: torch.Tensor, key: torch.Tensor) -> torch.Tensor:
+            g = torch.gather(key, -1, cur_ord)
+            sub = torch.argsort(g, dim=-1, stable=True)
+            return torch.gather(cur_ord, -1, sub)
+
+        # Sort by (valid DESC, y DESC, x DESC)
+        order = _sq_sort_pass(order, -sq_anchor[..., 0])
+        order = _sq_sort_pass(order, -sq_anchor[..., 1])
+        order = _sq_sort_pass(order, (~l_sq_m).to(torch.int8))
+        rank = torch.zeros((E, M), dtype=torch.long, device=device)
+        rank.scatter_(1, order, torch.arange(M, dtype=torch.long, device=device).unsqueeze(0).expand(E, M))
+
+        # Per-env active squad count m_eff (handles padded multi-M batches cleanly; >= 1)
+        m_eff = l_sq_m.to(torch.long).sum(dim=-1, keepdim=True).clamp(min=1)  # (E, 1)
+        rank_f = rank.to(torch.float32)
+        m_eff_f = m_eff.to(torch.float32)
+        # Canonical fan coordinate u in [+1.0 (topmost), ..., -1.0 (bottommost)]; 0.0 when m_eff == 1
+        u = torch.where(
+            m_eff > 1,
+            1.0 - 2.0 * rank_f / (m_eff_f - 1.0).clamp(min=1.0),
+            torch.zeros_like(rank_f),
+        )  # (E, M)
+
+        # Variable-M scout waypoints (actively push across midfield into enemy half; exact M=2 parity!)
         scout_x_max = max(0.5, ah - 1.5)
         scout_x_min = min(0.5, scout_x_max)
-        scout_y_mag = min(max(2.4, 0.26 * ah), max(0.5, ah - 1.2))
+        extra_m = (m_eff_f - 2.0).clamp(min=0.0, max=4.0)
+        scout_y_mag = torch.clamp(
+            torch.maximum(torch.full_like(extra_m, 2.4), (0.26 + 0.05 * extra_m) * ah),
+            max=max(0.5, ah - 1.5),
+        )  # (E, 1)
         style_dx = (1.0 if self.style == "aggressive" else (-1.2 if self.style == "defensive" else 0.0)) * min(1.5, max(1.0, ah / 10.0))
-        base_scout_0 = max(3.2, 0.32 * ah)
-        base_scout_1 = max(2.4, 0.24 * ah)
-        vp_push_0 = max(3.0, 0.22 * ah)
-        vp_push_1 = max(2.2, 0.18 * ah)
-        scout_x0 = torch.clamp(
-            torch.maximum(best_vp_pos[:, 0:1] + vp_push_0, torch.full((E, 1), base_scout_0, device=device)) + style_dx,
-            scout_x_min, scout_x_max,
-        )
-        scout_x1 = torch.clamp(
-            torch.maximum(best_vp_pos[:, 0:1] + vp_push_1, torch.full((E, 1), base_scout_1, device=device)) + style_dx,
-            scout_x_min, scout_x_max,
-        )
-        scout_wp0 = torch.cat([scout_x0, torch.full((E, 1), scout_y_mag, device=device)], dim=-1)
-        scout_wp1 = torch.cat([scout_x1, torch.full((E, 1), -scout_y_mag, device=device)], dim=-1)
+        base_scout_hi = max(3.2, 0.32 * ah)
+        base_scout_lo = max(2.4, 0.24 * ah)
+        vp_push_hi = max(3.0, 0.22 * ah)
+        vp_push_lo = max(2.2, 0.18 * ah)
+        # Rank 0 (lead flank) pushes slightly deeper; higher ranks stagger gently (exact M=2 match!)
+        stagger = torch.where(m_eff > 1, rank_f / (m_eff_f - 1.0).clamp(min=1.0), torch.zeros_like(rank_f))
+        base_scout_m = base_scout_hi * (1.0 - stagger) + base_scout_lo * stagger
+        vp_push_m = vp_push_hi * (1.0 - stagger) + vp_push_lo * stagger
+        scout_x = torch.clamp(
+            torch.maximum(best_vp_pos[:, 0:1] + vp_push_m, base_scout_m) + style_dx,
+            scout_x_min,
+            scout_x_max,
+        )  # (E, M)
+        scout_y = u * scout_y_mag  # (E, M)
+        scout_wps = torch.stack([scout_x, scout_y], dim=-1)  # (E, M, 2)
+
+        # Combat waypoints per style (M=1 always attacks/pushes; M>=3 widens pincer fan gently)
+        fan_scale = 1.0 + 0.35 * (m_eff_f - 2.0).clamp(min=0.0)  # (E, 1); exact 1.0 for M <= 2
+        is_lead = rank == 0
+        is_rear = (m_eff > 1) & (rank == (m_eff - 1))
 
         if self.style == "aggressive":
-            wp0_vis = e_leader_pos + torch.tensor([[0.0, 1.6]], device=device)
-            wp1_vis = e_leader_pos + torch.tensor([[0.0, -1.6]], device=device)
-            wp0 = torch.where(has_enemy, wp0_vis, scout_wp0)
-            wp1 = torch.where(has_enemy, wp1_vis, scout_wp1)
+            y_off = u * (1.6 * fan_scale)
+            vis_wps = e_leader_pos.unsqueeze(1) + torch.stack([torch.zeros_like(y_off), y_off], dim=-1)
         elif self.style == "defensive":
-            wp0_vis = 0.5 * ally_center + 0.5 * enemy_center + torch.tensor([[0.0, 1.4]], device=device)
-            wp1_vis = desired_l_pos + torch.tensor([[2.2, -1.2]], device=device)
-            wp0 = torch.where(has_enemy, wp0_vis, scout_wp0)
-            wp1 = torch.where(has_enemy, wp1_vis, scout_wp1)
+            mid = 0.5 * ally_center + 0.5 * enemy_center  # (E, 2)
+            line_y = torch.where(m_eff == 1, torch.zeros_like(u), u * (1.4 * fan_scale))
+            line_wps = mid.unsqueeze(1) + torch.stack([torch.zeros_like(line_y), line_y], dim=-1)
+            escort_wp = (desired_l_pos + torch.tensor([[2.2, -1.2]], device=device)).unsqueeze(1).expand(E, M, 2)
+            vis_wps = torch.where(is_rear.unsqueeze(-1), escort_wp, line_wps)
         else:  # balanced
-            wp0_vis = e_leader_pos + torch.tensor([[-0.6, 1.2]], device=device)
-            guard_wp = l_pos + torch.tensor([[1.8, -0.5]], device=device)
-            flank_wp = enemy_center + torch.tensor([[-0.6, -2.0]], device=device)
-            wp1_vis = torch.where(danger, guard_wp, flank_wp)
-            wp0 = torch.where(has_enemy, wp0_vis, scout_wp0)
-            wp1 = torch.where(has_enemy, wp1_vis, scout_wp1)
+            lead_y = torch.where(m_eff == 1, torch.zeros_like(u), torch.full_like(u, 1.2))
+            lead_wps = e_leader_pos.unsqueeze(1) + torch.stack([torch.full_like(lead_y, -0.6), lead_y], dim=-1)
+            mid_y = u * (2.0 * fan_scale)
+            flank_wps = enemy_center.unsqueeze(1) + torch.stack([torch.full_like(mid_y, -0.6), mid_y], dim=-1)
+            guard_wp = (l_pos + torch.tensor([[1.8, -0.5]], device=device)).unsqueeze(1).expand(E, M, 2)
+            rear_wps = torch.where(danger.unsqueeze(1), guard_wp, flank_wps)
+            vis_wps = torch.where(is_lead.unsqueeze(-1), lead_wps, torch.where(is_rear.unsqueeze(-1), rear_wps, flank_wps))
 
-        wps = torch.stack([wp0, wp1], dim=1)  # (E, 2, 2)
-        wps_norm = torch.clamp(wps / max(1.0, ah - 1.0), -1.0, 1.0)
+        wps = torch.where(has_enemy.unsqueeze(-1), vis_wps, scout_wps)
+        wps_norm = torch.clamp(wps / max(1.0, ah - 1.0), -1.0, 1.0) * l_sq_m.unsqueeze(-1).to(wps.dtype)
         return leader_move, wps_norm
 
 
@@ -230,12 +281,12 @@ class ScriptedFollowerPolicy:
         skill_slot = torch.where(has_legal, best_idx + 1, torch.zeros_like(best_idx))
 
         # Recover true nearest enemy distance directly from relative displacement (never hardcoded ×12!)
-        e_valid = enemy_ctx[..., 9] > 0.5
+        e_valid = enemy_ctx[..., -1] > 0.5
         e_has = e_valid.any(dim=-1)
         nearest_e_rel = enemy_ctx[..., 0, 0:2] * ah
         nearest_e_dist = torch.linalg.norm(nearest_e_rel, dim=-1)
 
-        a_valid = ally_ctx[..., 9] > 0.5
+        a_valid = ally_ctx[..., -1] > 0.5
         a_hp = ally_ctx[..., 5]
         a_lead = ally_ctx[..., 6]
         a_heal_prio = torch.where(

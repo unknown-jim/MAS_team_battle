@@ -15,13 +15,19 @@ import torch
 from .config import (
     BattleConfig,
     DEFAULT_DEVICE,
+    DEFAULT_NUM_SQUADS,
+    ENTITY_FEAT_DIM,
     K_CTX_ALLIES,
     K_CTX_ENEMIES,
     K_SKILL_CANDS,
     LEADER_ENTITY_FEAT_DIM,
+    LEADER_SELF_DIM,
+    LEADER_SQUAD_FEAT_DIM,
     MAX_VANTAGE_POINTS,
     OBS_LAYOUT,
     OBS_VERSION,
+    normalize_scale_specs,
+    scale_key,
 )
 from .env import BatchedTeamBattleEnv
 from .mappo import (
@@ -93,10 +99,13 @@ class JointTeamPolicy:
                 obs["leader_self"][:, team],
                 obs["leader_ally_feats"][:, team],
                 obs["leader_ally_mask"][:, team],
+                obs["leader_ally_squad_idx"][:, team],
                 obs["leader_enemy_feats"][:, team],
                 obs["leader_enemy_mask"][:, team],
                 obs["leader_vantage_feats"][:, team],
                 obs["leader_vantage_mask"][:, team],
+                obs["leader_squad_feats"][:, team],
+                obs["leader_squad_mask"][:, team],
                 obs["cmd_active"][:, team],
                 deterministic=deterministic,
             )
@@ -224,6 +233,7 @@ class JointTeamPolicy:
             with torch.device("meta"):
                 tmp_l = LeaderActor(
                     hidden_dim=int(h),
+                    num_heads=int(nh),
                     max_cache_age=ckpt_max_age,
                     min_adaptive_ttl=ckpt_min_ttl,
                     scripted_leader_ttl=ckpt_scripted_ttl,
@@ -388,7 +398,10 @@ class PFSPOpponentPool:
             "k_ctx_allies": int(K_CTX_ALLIES),
             "k_ctx_enemies": int(K_CTX_ENEMIES),
             "k_skill_cands": int(K_SKILL_CANDS),
+            "entity_feat_dim": int(ENTITY_FEAT_DIM),
+            "leader_self_dim": int(LEADER_SELF_DIM),
             "leader_entity_feat_dim": int(LEADER_ENTITY_FEAT_DIM),
+            "leader_squad_feat_dim": int(LEADER_SQUAD_FEAT_DIM),
             "max_vantage_points": int(MAX_VANTAGE_POINTS),
             "max_cache_age": int(self.max_cache_age),
             "min_adaptive_ttl": float(self.min_adaptive_ttl),
@@ -428,8 +441,11 @@ class PFSPOpponentPool:
             raise ValueError("leader_actor is required when leader_kind='learned'")
         if int(follower_actor.hidden_dim) != self.hidden_dim or int(follower_actor.num_heads) != self.num_heads:
             raise ValueError("follower_actor dimensions do not match PFSP pool")
-        if leader_kind == "learned" and int(leader_actor.hidden_dim) != self.hidden_dim:
-            raise ValueError("leader_actor hidden_dim does not match PFSP pool")
+        if leader_kind == "learned":
+            if int(leader_actor.hidden_dim) != self.hidden_dim:
+                raise ValueError("leader_actor hidden_dim does not match PFSP pool")
+            if int(leader_actor.num_heads) != self.num_heads:
+                raise ValueError("leader_actor num_heads does not match PFSP pool")
 
         expected_schema = self._expected_snapshot_schema(leader_kind)
         if schema is not None:
@@ -448,6 +464,7 @@ class PFSPOpponentPool:
             f_state,
             l_state,
             leader_kind=leader_kind,
+            num_heads=self.num_heads,
             max_cache_age=self.max_cache_age,
             min_adaptive_ttl=self.min_adaptive_ttl,
             scripted_leader_ttl=self.scripted_leader_ttl,
@@ -655,6 +672,7 @@ class PFSPOpponentPool:
             entry.follower_state,
             entry.leader_state,
             leader_kind=entry.leader_kind,
+            num_heads=self.num_heads,
             max_cache_age=self.max_cache_age,
             min_adaptive_ttl=self.min_adaptive_ttl,
             scripted_leader_ttl=self.scripted_leader_ttl,
@@ -684,6 +702,7 @@ class PFSPOpponentPool:
             with torch.device("meta"):
                 tmp_l = LeaderActor(
                     hidden_dim=self.hidden_dim,
+                    num_heads=self.num_heads,
                     max_cache_age=self.max_cache_age,
                     min_adaptive_ttl=self.min_adaptive_ttl,
                     scripted_leader_ttl=self.scripted_leader_ttl,
@@ -730,6 +749,7 @@ def evaluate_matchup(
     red_policy: JointTeamPolicy,
     *,
     num_followers: int = 6,
+    num_squads: int = DEFAULT_NUM_SQUADS,
     num_games: int = 16,
     cfg: Optional[BattleConfig] = None,
     device: torch.device | str = DEFAULT_DEVICE,
@@ -784,7 +804,14 @@ def evaluate_matchup(
     replay_frames = []
 
     for p_blue, p_red, n_g, swapped in sides_plan:
-        env = BatchedTeamBattleEnv(num_followers=num_followers, num_envs=n_g, config=c, device=dev, auto_reset=False)
+        env = BatchedTeamBattleEnv(
+            num_followers=num_followers,
+            num_squads=num_squads,
+            num_envs=n_g,
+            config=c,
+            device=dev,
+            auto_reset=False,
+        )
         obs = env.reset(seed=seed, symmetric=True)
         finished = torch.zeros(n_g, dtype=torch.bool, device=dev)
         p0_team = 1 if swapped else 0
@@ -970,21 +997,23 @@ def evaluate_matchup(
 
 def compute_base_protocol_signature(
     cfg: BattleConfig,
-    scales: Tuple[int, ...] = (6, 10),
+    scales: Tuple[int | Tuple[int, int], ...] = ((6, 2), (12, 3)),
     games_per_anchor: int = 8,
     seed: int = 2000,
 ) -> str:
-    """Hash of base environment, scales, seeds, and scripted anchor version (independent of league panel)."""
+    """Hash of base environment, `(N, M)` scales, seeds, and scripted anchor version (independent of league panel)."""
+    norm_scales = normalize_scale_specs(scales)
     payload = {
         "cfg": cfg.to_signature_dict(),
-        "scales": [int(s) for s in scales],
+        "scales": [[int(n), int(m)] for n, m in norm_scales],
         "games_per_anchor": int(games_per_anchor),
         "seed": int(seed),
         "anchors": ["balanced", "aggressive", "defensive"],
-        "scripted_anchor_version": "v5_40m_uplink_ttl_scout",
+        "scripted_anchor_version": "v6_40m_varsquads_uplink_ttl_scout",
     }
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
-    return f"battle_v1:{digest}:N={'-'.join(map(str, scales))}:g={games_per_anchor}:s={seed}"
+    sc_str = "-".join(scale_key(n, m) for n, m in norm_scales)
+    return f"battle_v1:{digest}:NM={sc_str}:g={games_per_anchor}:s={seed}"
 
 
 SCORE_FORMULA_VERSION = "v4_disjoint_dual_axis_v2"
@@ -1016,7 +1045,7 @@ def _policy_weight_digest_short(policy: JointTeamPolicy) -> str:
 
 def compute_canonical_eval_signature(
     cfg: BattleConfig,
-    scales: Tuple[int, ...] = (6, 10),
+    scales: Tuple[int | Tuple[int, int], ...] = ((6, 2), (12, 3)),
     games_per_anchor: int = 8,
     seed: int = 2000,
     *,
@@ -1026,7 +1055,8 @@ def compute_canonical_eval_signature(
 ) -> str:
     if isinstance(anchor_floor, (bool, np.bool_)) or not isinstance(anchor_floor, (int, float, np.number)) or not math.isfinite(float(anchor_floor)) or not (0.0 <= float(anchor_floor) <= 1.0):
         raise ValueError(f"anchor_floor must be finite in [0, 1], got {anchor_floor!r}")
-    base_sig = compute_base_protocol_signature(cfg, scales=scales, games_per_anchor=games_per_anchor, seed=seed)
+    norm_scales = normalize_scale_specs(scales)
+    base_sig = compute_base_protocol_signature(cfg, scales=norm_scales, games_per_anchor=games_per_anchor, seed=seed)
     meta_payload = {
         "formula": SCORE_FORMULA_VERSION,
         "anchor_floor": repr(float(anchor_floor)),
@@ -1044,7 +1074,7 @@ def evaluate_canonical_team_score(
     policy: JointTeamPolicy,
     *,
     cfg: Optional[BattleConfig] = None,
-    scales: Tuple[int, ...] = (6, 10),
+    scales: Tuple[int | Tuple[int, int], ...] = ((6, 2), (12, 3)),
     games_per_anchor: int = 8,
     seed: int = 2000,
     device: torch.device | str = DEFAULT_DEVICE,
@@ -1060,8 +1090,7 @@ def evaluate_canonical_team_score(
     A model failing `anchor_win_rate >= anchor_floor` can NEVER outrank a qualified model regardless
     of draw-heavy score_rate or HP margin.
     """
-    if not scales or any(isinstance(s, (bool, np.bool_)) or not isinstance(s, (int, np.integer)) or int(s) < 1 for s in scales):
-        raise ValueError(f"scales must be a non-empty sequence of positive integers, got {scales!r}")
+    norm_scales = normalize_scale_specs(scales)
     if isinstance(games_per_anchor, (bool, np.bool_)) or int(games_per_anchor) < 2 or (int(games_per_anchor) % 2 != 0):
         raise ValueError(f"games_per_anchor must be an even integer >= 2, got {games_per_anchor!r}")
     if isinstance(anchor_floor, (bool, np.bool_)) or not isinstance(anchor_floor, (int, float, np.number)) or not math.isfinite(float(anchor_floor)) or not (0.0 <= float(anchor_floor) <= 1.0):
@@ -1073,9 +1102,9 @@ def evaluate_canonical_team_score(
     hp_margins = []
     comm_rates = []
     coverages = []
-    per_scale_win_rate: Dict[int, float] = {}
+    per_scale_win_rate: Dict[str, float] = {}
 
-    for s_idx, n in enumerate(scales):
+    for s_idx, (n, m) in enumerate(norm_scales):
         scale_wrs = []
         for a_idx, style in enumerate(anchors):
             opp = JointTeamPolicy.scripted(
@@ -1087,6 +1116,7 @@ def evaluate_canonical_team_score(
             res = evaluate_matchup(
                 policy, opp,
                 num_followers=n,
+                num_squads=m,
                 num_games=games_per_anchor,
                 cfg=c,
                 device=device,
@@ -1100,14 +1130,14 @@ def evaluate_canonical_team_score(
             hp_margins.append(res["mean_hp_margin"])
             comm_rates.append(res["mean_comm_attempt_rate"])
             coverages.append(res["mean_cmd_coverage"])
-        per_scale_win_rate[int(n)] = float(np.mean(scale_wrs))
+        per_scale_win_rate[scale_key(n, m)] = float(np.mean(scale_wrs))
 
     mean_sr = float(np.mean(score_rates))
     mean_wr = float(np.mean(win_rates))
     mean_margin = float(np.mean(hp_margins))
     clamped_anchor_margin = max(-1.0, min(1.0, mean_margin))
     qualified = bool(mean_wr >= float(anchor_floor))
-    base_sig = compute_base_protocol_signature(c, scales=scales, games_per_anchor=games_per_anchor, seed=seed)
+    base_sig = compute_base_protocol_signature(c, scales=norm_scales, games_per_anchor=games_per_anchor, seed=seed)
 
     # Optional frozen League Benchmark Panel (breaks 100% scripted anchor saturation!)
     league_panel_tokens: List[str] = []
@@ -1124,10 +1154,11 @@ def evaluate_canonical_team_score(
             weight_tok = _policy_weight_digest_short(opp_pol)
             league_panel_tokens.append(f"{opp_id}:{weight_tok}")
             opp_s_wrs, opp_s_srs, opp_s_margins = [], [], []
-            for s_idx, n in enumerate(scales):
+            for s_idx, (n, m) in enumerate(norm_scales):
                 res_l = evaluate_matchup(
                     policy, opp_pol,
                     num_followers=n,
+                    num_squads=m,
                     num_games=league_games_per_opp,
                     cfg=c,
                     device=device,
@@ -1177,7 +1208,7 @@ def evaluate_canonical_team_score(
 
     eval_sig = compute_canonical_eval_signature(
         c,
-        scales=scales,
+        scales=norm_scales,
         games_per_anchor=games_per_anchor,
         seed=seed,
         league_panel_ids=league_panel_tokens if league_panel_tokens else None,
