@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 import math
 import numbers
 import os
 from pathlib import Path
-from typing import Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -163,6 +163,140 @@ def normalize_scale_specs(
 def scale_key(num_followers: int, num_squads: int) -> str:
     """Canonical collision-free dictionary key for a `(N, M)` scale pair."""
     return f"{int(num_followers)}x{int(num_squads)}"
+
+
+@dataclass(frozen=True)
+class ScenarioSpec:
+    """Single battle scenario specification `(N, M, arena_half, max_steps)` for multi-map curriculum & eval."""
+
+    num_followers: int
+    num_squads: int
+    arena_half: float = 20.0
+    max_steps: int = 450
+
+    def __post_init__(self):
+        if isinstance(self.num_squads, (bool, np.bool_)) or not isinstance(self.num_squads, numbers.Integral) or int(self.num_squads) < 1:
+            raise ValueError(f"ScenarioSpec.num_squads must be an int >= 1, got {self.num_squads!r}")
+        if isinstance(self.num_followers, (bool, np.bool_)) or not isinstance(self.num_followers, numbers.Integral) or int(self.num_followers) < 2 * int(self.num_squads):
+            raise ValueError(
+                f"ScenarioSpec.num_followers ({self.num_followers!r}) must be an int >= 2*num_squads ({2 * int(self.num_squads)})"
+            )
+        if isinstance(self.arena_half, (bool, np.bool_)) or not isinstance(self.arena_half, numbers.Real) or not math.isfinite(float(self.arena_half)) or float(self.arena_half) <= 2.0:
+            raise ValueError(f"ScenarioSpec.arena_half must be a finite real > 2.0, got {self.arena_half!r}")
+        if isinstance(self.max_steps, (bool, np.bool_)) or not isinstance(self.max_steps, numbers.Integral) or int(self.max_steps) < 1:
+            raise ValueError(f"ScenarioSpec.max_steps must be an int >= 1, got {self.max_steps!r}")
+        object.__setattr__(self, "num_followers", int(self.num_followers))
+        object.__setattr__(self, "num_squads", int(self.num_squads))
+        object.__setattr__(self, "arena_half", float(self.arena_half))
+        object.__setattr__(self, "max_steps", int(self.max_steps))
+
+    @property
+    def nm(self) -> Tuple[int, int]:
+        return (self.num_followers, self.num_squads)
+
+    def config_for(self, base_cfg: "BattleConfig") -> "BattleConfig":
+        """Return a validated BattleConfig overriding only `arena_half` and `max_steps` for this scenario."""
+        if float(base_cfg.arena_half) == self.arena_half and int(base_cfg.max_steps) == self.max_steps:
+            return base_cfg
+        return replace(base_cfg, arena_half=self.arena_half, max_steps=self.max_steps)
+
+    def key(self, *, base_arena_half: float = 20.0, base_max_steps: int = 450) -> str:
+        """Return legacy `NxM` key when matching base map, or collision-free `NxM@<ah>m<steps>` otherwise."""
+        base_k = scale_key(self.num_followers, self.num_squads)
+        if abs(self.arena_half - float(base_arena_half)) <= 1e-9 and self.max_steps == int(base_max_steps):
+            return base_k
+        ah_str = f"{self.arena_half:g}"
+        return f"{base_k}@{ah_str}m{self.max_steps}"
+
+
+def parse_scenario_spec(
+    spec: int | str | Tuple[int, int] | Tuple[int, int, float, int] | ScenarioSpec | Sequence[object],
+    *,
+    base_cfg: Optional["BattleConfig"] = None,
+    default_num_squads: int = DEFAULT_NUM_SQUADS,
+) -> ScenarioSpec:
+    """Parse a single scale/scenario spec into a validated `ScenarioSpec`.
+
+    Accepted forms:
+    - `ScenarioSpec`
+    - Legacy scale specs: `N`, `'N'`, `'N:M'`, `'NxM'`, `(N, M)` (inherits `base_cfg.arena_half` & `max_steps`)
+    - Multi-map specs: `'N:M@<arena_half>'` (scales `max_steps` proportionally) or `'N:M@<arena_half>:<max_steps>'`
+    - 4-tuple `(N, M, arena_half, max_steps)`
+    """
+    cfg_ref = base_cfg if base_cfg is not None else BattleConfig()
+    if isinstance(spec, ScenarioSpec):
+        spec.config_for(cfg_ref)  # Validate map geometry against cfg_ref (vantage/collision feasibility)
+        return spec
+
+    if isinstance(spec, str):
+        s = spec.strip()
+        if not s:
+            raise ValueError("Empty scenario spec string")
+        if "@" in s:
+            parts = s.split("@")
+            if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+                raise ValueError(f"Invalid multi-map scenario spec {spec!r}; expected 'N:M@ah' or 'N:M@ah:max_steps'")
+            n, m = parse_scale_spec(parts[0].strip(), default_num_squads=default_num_squads)
+            map_part = parts[1].strip()
+            if ":" in map_part:
+                m_parts = map_part.split(":")
+                if len(m_parts) != 2 or not m_parts[0].strip() or not m_parts[1].strip():
+                    raise ValueError(f"Invalid map suffix in scenario spec {spec!r}")
+                ah = float(m_parts[0].strip())
+                if not m_parts[1].strip().isdigit():
+                    raise ValueError(f"Invalid max_steps in scenario spec {spec!r}")
+                ms = int(m_parts[1].strip())
+            else:
+                ah = float(map_part)
+                if not math.isfinite(ah) or ah <= 2.0:
+                    raise ValueError(f"Invalid arena_half in scenario spec {spec!r}")
+                ms = max(1, int(round(float(cfg_ref.max_steps) * (ah / float(cfg_ref.arena_half)))))
+            sc = ScenarioSpec(num_followers=n, num_squads=m, arena_half=ah, max_steps=ms)
+            sc.config_for(cfg_ref)
+            return sc
+        n, m = parse_scale_spec(s, default_num_squads=default_num_squads)
+        return ScenarioSpec(num_followers=n, num_squads=m, arena_half=float(cfg_ref.arena_half), max_steps=int(cfg_ref.max_steps))
+
+    if isinstance(spec, (tuple, list)) and len(spec) == 4:
+        n_raw, m_raw, ah_raw, ms_raw = spec
+        n, m = parse_scale_spec((n_raw, m_raw), default_num_squads=default_num_squads)
+        sc = ScenarioSpec(num_followers=n, num_squads=m, arena_half=ah_raw, max_steps=ms_raw)
+        sc.config_for(cfg_ref)
+        return sc
+
+    n, m = parse_scale_spec(spec, default_num_squads=default_num_squads)
+    return ScenarioSpec(num_followers=n, num_squads=m, arena_half=float(cfg_ref.arena_half), max_steps=int(cfg_ref.max_steps))
+
+
+def normalize_scenario_specs(
+    specs: Sequence[int | str | Tuple[int, int] | Tuple[int, int, float, int] | ScenarioSpec],
+    *,
+    base_cfg: Optional["BattleConfig"] = None,
+    default_num_squads: int = DEFAULT_NUM_SQUADS,
+) -> Tuple[ScenarioSpec, ...]:
+    """Normalize a non-empty sequence of scale/scenario specs into unique validated `ScenarioSpec` tuples."""
+    if isinstance(specs, (str, bytes, dict)) or not isinstance(specs, Sequence) or len(specs) == 0:
+        raise ValueError(f"scales/scenarios must be a non-empty sequence, got {specs!r}")
+    cfg_ref = base_cfg if base_cfg is not None else BattleConfig()
+    out = []
+    seen = set()
+    for item in specs:
+        sc = parse_scenario_spec(item, base_cfg=cfg_ref, default_num_squads=default_num_squads)
+        key_tup = (sc.num_followers, sc.num_squads, sc.arena_half, sc.max_steps)
+        if key_tup in seen:
+            raise ValueError(f"Duplicate scenario spec {sc} in specs={specs!r}")
+        seen.add(key_tup)
+        out.append(sc)
+    return tuple(out)
+
+
+def scenario_key(
+    sc: ScenarioSpec,
+    *,
+    base_arena_half: float = 20.0,
+    base_max_steps: int = 450,
+) -> str:
+    return sc.key(base_arena_half=base_arena_half, base_max_steps=base_max_steps)
 
 
 def canonical_best_model_path(models_dir: str | Path | None = None) -> str:
@@ -339,6 +473,7 @@ class BattleConfig:
     ko_win_reward: float = 5.0
     timeout_win_reward: float = 2.5
     comm_penalty: float = 0.015
+    cmd_disconnect_penalty: float = 0.0
 
     # Network & PPO defaults
     hidden_dim: int = 128
@@ -435,12 +570,16 @@ class BattleConfig:
             raise ValueError("uplink_enemy_weight and uplink_ally_weight must be >= 0")
         if isinstance(self.uplink_refresh_ticks, bool) or not isinstance(self.uplink_refresh_ticks, int) or self.uplink_refresh_ticks < 1:
             raise ValueError(f"uplink_refresh_ticks must be an int >= 1, got {self.uplink_refresh_ticks!r}")
+        if self.cmd_disconnect_penalty < 0.0:
+            raise ValueError(f"cmd_disconnect_penalty must be >= 0, got {self.cmd_disconnect_penalty!r}")
 
     def to_signature_dict(self) -> dict:
         out = {}
         for f in fields(self):
             val = getattr(self, f.name)
             default_val = f.default
+            if f.name == "cmd_disconnect_penalty" and float(val) == 0.0:
+                continue
             if isinstance(default_val, bool):
                 if not isinstance(val, (bool, np.bool_)):
                     raise ValueError(f"BattleConfig.{f.name} must be a bool for signature, got {val!r}")

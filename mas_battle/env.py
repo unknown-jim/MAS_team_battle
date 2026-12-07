@@ -1938,8 +1938,12 @@ class BatchedTeamBattleEnv:
         r_term[:, 0] = torch.where(red_to_win, torch.full_like(r_term[:, 0], -self.cfg.timeout_win_reward), r_term[:, 0])
         r_term[:, 1] = torch.where(red_to_win, torch.full_like(r_term[:, 1], self.cfg.timeout_win_reward), r_term[:, 1])
 
+        has_latest = (self.known_cmd_seq[:, :, 1:] == self.leader_cmd_seq.unsqueeze(-1)) & (self.leader_cmd_seq.unsqueeze(-1) > 0) & alive_next[:, :, 1:]
+        cmd_coverage = has_latest.to(torch.float32).sum(dim=-1) / alive_f_count
+
         if self.cfg.ideal_broadcast:
             r_comm = torch.zeros_like(comm_attempt_rate)
+            r_disc = torch.zeros_like(comm_attempt_rate)
         else:
             comm_cost_scale = torch.where(
                 leader_on_vantage,
@@ -1947,11 +1951,14 @@ class BatchedTeamBattleEnv:
                 torch.ones_like(comm_attempt_rate),
             )
             r_comm = -self.cfg.comm_penalty * comm_cost_scale * comm_attempt_rate
+            if self.cfg.cmd_disconnect_penalty > 0.0:
+                has_active_cmd = alive_next[:, :, 0] & (self.leader_cmd_seq > 0) & alive_next[:, :, 1:].any(dim=-1)
+                r_disc = -self.cfg.cmd_disconnect_penalty * (1.0 - cmd_coverage) * has_active_cmd.to(torch.float32)
+            else:
+                r_disc = torch.zeros_like(comm_attempt_rate)
 
-        rewards = r_hp + r_term + r_comm  # (E, 2)
+        rewards = r_hp + r_term + r_comm + r_disc  # (E, 2)
 
-        has_latest = (self.known_cmd_seq[:, :, 1:] == self.leader_cmd_seq.unsqueeze(-1)) & (self.leader_cmd_seq.unsqueeze(-1) > 0) & alive_next[:, :, 1:]
-        cmd_coverage = has_latest.to(torch.float32).sum(dim=-1) / alive_f_count
         has_any_cmd = (self.known_cmd_seq[:, :, 1:] > 0) & alive_next[:, :, 1:]
         raw_age_now = (t_next.view(E, 1, 1) - self.known_cmd_issued_tick[:, :, 1:]).clamp(min=0).to(torch.float32)
         mean_cmd_age = (raw_age_now * has_any_cmd.to(torch.float32)).sum(dim=-1) / has_any_cmd.to(torch.float32).sum(dim=-1).clamp(min=1.0)
@@ -1991,6 +1998,7 @@ class BatchedTeamBattleEnv:
             "r_hp": r_hp,
             "r_term": r_term,
             "r_comm": r_comm,
+            "r_disc": r_disc,
         }
 
         if self.auto_reset and terminated.any():

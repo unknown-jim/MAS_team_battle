@@ -26,8 +26,11 @@ from .config import (
     MAX_VANTAGE_POINTS,
     OBS_LAYOUT,
     OBS_VERSION,
+    ScenarioSpec,
     normalize_scale_specs,
+    normalize_scenario_specs,
     scale_key,
+    scenario_key,
 )
 from .env import BatchedTeamBattleEnv
 from .mappo import (
@@ -65,6 +68,39 @@ class JointTeamPolicy:
             self.scripted_leader = ScriptedLeaderPolicy("balanced")
         if self.follower_kind == "scripted" and self.scripted_follower is None:
             self.scripted_follower = ScriptedFollowerPolicy("balanced")
+
+    def for_arena_half(self, arena_half: float) -> "JointTeamPolicy":
+        """Return a view whose scripted components match `arena_half` (zero-copy no-op for pure learned teams)."""
+        ah = float(arena_half)
+        need_l = self.leader_kind == "scripted" and self.scripted_leader is not None and abs(float(self.scripted_leader.arena_half) - ah) > 1e-9
+        need_f = self.follower_kind == "scripted" and self.scripted_follower is not None and abs(float(self.scripted_follower.arena_half) - ah) > 1e-9
+        if not need_l and not need_f:
+            return self
+        new_sl = (
+            ScriptedLeaderPolicy(
+                self.scripted_leader.style,
+                arena_half=ah,
+                max_cache_age=self.scripted_leader.max_cache_age,
+                scripted_leader_ttl=self.scripted_leader.scripted_leader_ttl,
+            )
+            if need_l
+            else self.scripted_leader
+        )
+        new_sf = (
+            ScriptedFollowerPolicy(self.scripted_follower.style, arena_half=ah)
+            if need_f
+            else self.scripted_follower
+        )
+        return JointTeamPolicy(
+            policy_id=self.policy_id,
+            leader_kind=self.leader_kind,
+            follower_kind=self.follower_kind,
+            leader_actor=self.leader_actor,
+            follower_actor=self.follower_actor,
+            scripted_leader=new_sl,
+            scripted_follower=new_sf,
+            ideal_broadcast=self.ideal_broadcast,
+        )
 
     @torch.no_grad()
     def act(
@@ -630,6 +666,7 @@ class PFSPOpponentPool:
         min_exploiter_prob: float = 0.0,
         priority_entry_id: Optional[str] = None,
         priority_prob: float = 0.0,
+        arena_half: Optional[float] = None,
     ) -> Tuple[PFSPPoolEntry, JointTeamPolicy]:
         chosen = self.sample_entry_readonly(
             self.entries,
@@ -638,10 +675,18 @@ class PFSPOpponentPool:
             priority_entry_id=priority_entry_id,
             priority_prob=priority_prob,
         )
-        return chosen, self.materialize(chosen, device=device, ideal_broadcast=ideal_broadcast)
+        return chosen, self.materialize(chosen, device=device, ideal_broadcast=ideal_broadcast, arena_half=arena_half)
 
-    def materialize(self, entry: PFSPPoolEntry, device: torch.device | str, ideal_broadcast: bool = False) -> JointTeamPolicy:
+    def materialize(
+        self,
+        entry: PFSPPoolEntry,
+        device: torch.device | str,
+        ideal_broadcast: bool = False,
+        *,
+        arena_half: Optional[float] = None,
+    ) -> JointTeamPolicy:
         dev = torch.device(device)
+        eff_ah = self.arena_half if arena_half is None else float(arena_half)
         if entry.leader_kind not in ("scripted", "learned"):
             raise ValueError(f"Invalid PFSP entry leader_kind: {entry.leader_kind!r}")
         if entry.leader_style not in ("balanced", "aggressive", "defensive"):
@@ -654,7 +699,7 @@ class PFSPOpponentPool:
             return JointTeamPolicy.scripted(
                 entry.follower_style,
                 policy_id=entry.policy_id,
-                arena_half=self.arena_half,
+                arena_half=eff_ah,
                 max_cache_age=self.max_cache_age,
                 scripted_leader_ttl=self.scripted_leader_ttl,
             )
@@ -716,7 +761,7 @@ class PFSPOpponentPool:
         else:
             s_leader = ScriptedLeaderPolicy(
                 entry.leader_style,
-                arena_half=self.arena_half,
+                arena_half=eff_ah,
                 max_cache_age=self.max_cache_age,
                 scripted_leader_ttl=self.scripted_leader_ttl,
             )
@@ -997,22 +1042,33 @@ def evaluate_matchup(
 
 def compute_base_protocol_signature(
     cfg: BattleConfig,
-    scales: Tuple[int | Tuple[int, int], ...] = ((6, 2), (12, 3)),
+    scales: Tuple[int | str | Tuple[int, int] | ScenarioSpec, ...] = ((6, 2), (12, 3)),
     games_per_anchor: int = 8,
     seed: int = 2000,
 ) -> str:
-    """Hash of base environment, `(N, M)` scales, seeds, and scripted anchor version (independent of league panel)."""
-    norm_scales = normalize_scale_specs(scales)
+    """Hash of base environment, `(N, M)` or multi-map scenarios, seeds, and scripted anchor version."""
+    norm_scenarios = normalize_scenario_specs(scales, base_cfg=cfg)
+    all_base_map = all(
+        abs(sc.arena_half - float(cfg.arena_half)) <= 1e-9 and sc.max_steps == int(cfg.max_steps)
+        for sc in norm_scenarios
+    )
     payload = {
         "cfg": cfg.to_signature_dict(),
-        "scales": [[int(n), int(m)] for n, m in norm_scales],
+        "scales": [[int(sc.num_followers), int(sc.num_squads)] for sc in norm_scenarios],
         "games_per_anchor": int(games_per_anchor),
         "seed": int(seed),
         "anchors": ["balanced", "aggressive", "defensive"],
         "scripted_anchor_version": "v6_40m_varsquads_uplink_ttl_scout",
     }
+    if not all_base_map:
+        payload["scenarios"] = [
+            [int(sc.num_followers), int(sc.num_squads), repr(float(sc.arena_half)), int(sc.max_steps)]
+            for sc in norm_scenarios
+        ]
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
-    sc_str = "-".join(scale_key(n, m) for n, m in norm_scales)
+    sc_str = "-".join(
+        sc.key(base_arena_half=cfg.arena_half, base_max_steps=cfg.max_steps) for sc in norm_scenarios
+    )
     return f"battle_v1:{digest}:NM={sc_str}:g={games_per_anchor}:s={seed}"
 
 
@@ -1045,7 +1101,7 @@ def _policy_weight_digest_short(policy: JointTeamPolicy) -> str:
 
 def compute_canonical_eval_signature(
     cfg: BattleConfig,
-    scales: Tuple[int | Tuple[int, int], ...] = ((6, 2), (12, 3)),
+    scales: Tuple[int | str | Tuple[int, int] | ScenarioSpec, ...] = ((6, 2), (12, 3)),
     games_per_anchor: int = 8,
     seed: int = 2000,
     *,
@@ -1055,8 +1111,8 @@ def compute_canonical_eval_signature(
 ) -> str:
     if isinstance(anchor_floor, (bool, np.bool_)) or not isinstance(anchor_floor, (int, float, np.number)) or not math.isfinite(float(anchor_floor)) or not (0.0 <= float(anchor_floor) <= 1.0):
         raise ValueError(f"anchor_floor must be finite in [0, 1], got {anchor_floor!r}")
-    norm_scales = normalize_scale_specs(scales)
-    base_sig = compute_base_protocol_signature(cfg, scales=norm_scales, games_per_anchor=games_per_anchor, seed=seed)
+    norm_scenarios = normalize_scenario_specs(scales, base_cfg=cfg)
+    base_sig = compute_base_protocol_signature(cfg, scales=norm_scenarios, games_per_anchor=games_per_anchor, seed=seed)
     meta_payload = {
         "formula": SCORE_FORMULA_VERSION,
         "anchor_floor": repr(float(anchor_floor)),
@@ -1074,7 +1130,7 @@ def evaluate_canonical_team_score(
     policy: JointTeamPolicy,
     *,
     cfg: Optional[BattleConfig] = None,
-    scales: Tuple[int | Tuple[int, int], ...] = ((6, 2), (12, 3)),
+    scales: Tuple[int | str | Tuple[int, int] | ScenarioSpec, ...] = ((6, 2), (12, 3)),
     games_per_anchor: int = 8,
     seed: int = 2000,
     device: torch.device | str = DEFAULT_DEVICE,
@@ -1090,12 +1146,12 @@ def evaluate_canonical_team_score(
     A model failing `anchor_win_rate >= anchor_floor` can NEVER outrank a qualified model regardless
     of draw-heavy score_rate or HP margin.
     """
-    norm_scales = normalize_scale_specs(scales)
+    c = cfg if cfg is not None else BattleConfig()
+    norm_scenarios = normalize_scenario_specs(scales, base_cfg=c)
     if isinstance(games_per_anchor, (bool, np.bool_)) or int(games_per_anchor) < 2 or (int(games_per_anchor) % 2 != 0):
         raise ValueError(f"games_per_anchor must be an even integer >= 2, got {games_per_anchor!r}")
     if isinstance(anchor_floor, (bool, np.bool_)) or not isinstance(anchor_floor, (int, float, np.number)) or not math.isfinite(float(anchor_floor)) or not (0.0 <= float(anchor_floor) <= 1.0):
         raise ValueError(f"anchor_floor must be finite in [0, 1], got {anchor_floor!r}")
-    c = cfg if cfg is not None else BattleConfig()
     anchors = ("balanced", "aggressive", "defensive")
     score_rates = []
     win_rates = []
@@ -1103,22 +1159,29 @@ def evaluate_canonical_team_score(
     comm_rates = []
     coverages = []
     per_scale_win_rate: Dict[str, float] = {}
+    per_scale_cmd_coverage: Dict[str, float] = {}
+    per_scale_hp_margin: Dict[str, float] = {}
 
-    for s_idx, (n, m) in enumerate(norm_scales):
+    for s_idx, sc in enumerate(norm_scenarios):
+        sc_cfg = sc.config_for(c)
+        sc_k = sc.key(base_arena_half=c.arena_half, base_max_steps=c.max_steps)
+        pol_sc = policy.for_arena_half(sc_cfg.arena_half)
         scale_wrs = []
+        scale_covs = []
+        scale_mgs = []
         for a_idx, style in enumerate(anchors):
             opp = JointTeamPolicy.scripted(
                 style,
-                arena_half=c.arena_half,
-                max_cache_age=c.max_cache_age,
-                scripted_leader_ttl=c.scripted_leader_ttl,
+                arena_half=sc_cfg.arena_half,
+                max_cache_age=sc_cfg.max_cache_age,
+                scripted_leader_ttl=sc_cfg.scripted_leader_ttl,
             )
             res = evaluate_matchup(
-                policy, opp,
-                num_followers=n,
-                num_squads=m,
+                pol_sc, opp,
+                num_followers=sc.num_followers,
+                num_squads=sc.num_squads,
                 num_games=games_per_anchor,
-                cfg=c,
+                cfg=sc_cfg,
                 device=device,
                 seed=seed + 100 * s_idx + 17 * a_idx,
                 deterministic=True,
@@ -1128,16 +1191,20 @@ def evaluate_canonical_team_score(
             win_rates.append(res["win_rate"])
             scale_wrs.append(res["win_rate"])
             hp_margins.append(res["mean_hp_margin"])
+            scale_mgs.append(res["mean_hp_margin"])
             comm_rates.append(res["mean_comm_attempt_rate"])
             coverages.append(res["mean_cmd_coverage"])
-        per_scale_win_rate[scale_key(n, m)] = float(np.mean(scale_wrs))
+            scale_covs.append(res["mean_cmd_coverage"])
+        per_scale_win_rate[sc_k] = float(np.mean(scale_wrs))
+        per_scale_cmd_coverage[sc_k] = float(np.mean(scale_covs))
+        per_scale_hp_margin[sc_k] = float(np.mean(scale_mgs))
 
     mean_sr = float(np.mean(score_rates))
     mean_wr = float(np.mean(win_rates))
     mean_margin = float(np.mean(hp_margins))
     clamped_anchor_margin = max(-1.0, min(1.0, mean_margin))
     qualified = bool(mean_wr >= float(anchor_floor))
-    base_sig = compute_base_protocol_signature(c, scales=norm_scales, games_per_anchor=games_per_anchor, seed=seed)
+    base_sig = compute_base_protocol_signature(c, scales=norm_scenarios, games_per_anchor=games_per_anchor, seed=seed)
 
     # Optional frozen League Benchmark Panel (breaks 100% scripted anchor saturation!)
     league_panel_tokens: List[str] = []
@@ -1154,13 +1221,15 @@ def evaluate_canonical_team_score(
             weight_tok = _policy_weight_digest_short(opp_pol)
             league_panel_tokens.append(f"{opp_id}:{weight_tok}")
             opp_s_wrs, opp_s_srs, opp_s_margins = [], [], []
-            for s_idx, (n, m) in enumerate(norm_scales):
+            for s_idx, sc in enumerate(norm_scenarios):
+                sc_cfg = sc.config_for(c)
                 res_l = evaluate_matchup(
-                    policy, opp_pol,
-                    num_followers=n,
-                    num_squads=m,
+                    policy.for_arena_half(sc_cfg.arena_half),
+                    opp_pol.for_arena_half(sc_cfg.arena_half),
+                    num_followers=sc.num_followers,
+                    num_squads=sc.num_squads,
                     num_games=league_games_per_opp,
-                    cfg=c,
+                    cfg=sc_cfg,
                     device=device,
                     seed=seed + 5000 + 100 * s_idx + 23 * o_idx,
                     deterministic=True,
@@ -1208,7 +1277,7 @@ def evaluate_canonical_team_score(
 
     eval_sig = compute_canonical_eval_signature(
         c,
-        scales=norm_scales,
+        scales=norm_scenarios,
         games_per_anchor=games_per_anchor,
         seed=seed,
         league_panel_ids=league_panel_tokens if league_panel_tokens else None,
@@ -1222,6 +1291,8 @@ def evaluate_canonical_team_score(
         "anchor_score_rate": mean_sr,
         "anchor_win_rate": mean_wr,
         "per_scale_win_rate": per_scale_win_rate,
+        "per_scale_cmd_coverage": per_scale_cmd_coverage,
+        "per_scale_hp_margin": per_scale_hp_margin,
         "mean_hp_margin": mean_margin,
         "mean_comm_attempt_rate": float(np.mean(comm_rates)),
         "mean_cmd_coverage": float(np.mean(coverages)),

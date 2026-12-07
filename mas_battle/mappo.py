@@ -58,7 +58,9 @@ from .config import (
     MAX_VANTAGE_POINTS,
     OBS_LAYOUT,
     OBS_VERSION,
+    ScenarioSpec,
     normalize_scale_specs,
+    normalize_scenario_specs,
     scale_key,
 )
 from .networks import (
@@ -1072,6 +1074,7 @@ def save_stage_checkpoint(
     leader_style: str = "balanced",
     score: float,
     eval_signature: str,
+    base_protocol_signature: str = "",
     metrics: Optional[dict] = None,
     max_cache_age: Optional[int] = None,
     min_adaptive_ttl: Optional[float] = None,
@@ -1142,6 +1145,7 @@ def save_stage_checkpoint(
         "leader": l_state_cpu,
         "canonical_score": float(score),
         "eval_signature": "" if eval_signature is None else str(eval_signature),
+        "base_protocol_signature": "" if base_protocol_signature is None else str(base_protocol_signature),
         "canonical_metrics": clean_metrics,
     }
     with _canonical_file_lock(path_str):
@@ -1314,7 +1318,7 @@ def promote_canonical_via_h2h(
             raise ValueError("leader_actor.hidden_dim must match follower_actor.hidden_dim")
         if int(leader_actor.num_heads) != int(follower_actor.num_heads):
             raise ValueError("leader_actor.num_heads must match follower_actor.num_heads")
-    norm_scales = normalize_scale_specs(scales)
+    norm_scales = normalize_scenario_specs(scales, base_cfg=cfg)
     if isinstance(games_per_anchor, (bool, np.bool_)) or int(games_per_anchor) < 2 or (int(games_per_anchor) % 2 != 0):
         raise ValueError(f"games_per_anchor must be an even integer >= 2, got {games_per_anchor!r}")
     if h2h_games_per_scale < 2 or (h2h_games_per_scale % 2 != 0):
@@ -1599,13 +1603,16 @@ def promote_canonical_via_h2h(
 
         h2h_srs, h2h_wrs, h2h_margins = [], [], []
         h2h_by_scale = {}
-        for s_idx, (n, m) in enumerate(norm_scales):
+        for s_idx, sc in enumerate(norm_scales):
+            sc_cfg = sc.config_for(cfg)
+            sc_k = sc.key(base_arena_half=cfg.arena_half, base_max_steps=cfg.max_steps)
             r_h = evaluate_matchup(
-                cand_policy, incumbent_policy,
-                num_followers=int(n),
-                num_squads=int(m),
+                cand_policy.for_arena_half(sc_cfg.arena_half),
+                incumbent_policy.for_arena_half(sc_cfg.arena_half),
+                num_followers=int(sc.num_followers),
+                num_squads=int(sc.num_squads),
                 num_games=int(h2h_games_per_scale),
-                cfg=cfg,
+                cfg=sc_cfg,
                 device=dev,
                 seed=seed + 7700 + 37 * s_idx,
                 deterministic=True,
@@ -1614,9 +1621,11 @@ def promote_canonical_via_h2h(
             h2h_srs.append(float(r_h["score_rate"]))
             h2h_wrs.append(float(r_h["win_rate"]))
             h2h_margins.append(float(r_h["mean_hp_margin"]))
-            h2h_by_scale[scale_key(n, m)] = {
-                "N": int(n),
-                "M": int(m),
+            h2h_by_scale[sc_k] = {
+                "N": int(sc.num_followers),
+                "M": int(sc.num_squads),
+                "arena_half": float(sc.arena_half),
+                "max_steps": int(sc.max_steps),
                 "win_rate": float(r_h["win_rate"]),
                 "score_rate": float(r_h["score_rate"]),
                 "ko_win_rate": float(r_h["ko_win_rate"]),
