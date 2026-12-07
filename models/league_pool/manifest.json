@@ -5,7 +5,7 @@
   "entries": [
     {
       "entry_id": "gen0_main",
-      "filename": "gen0_main_5dd09a93e2d3.pt",
+      "filename": "gen0_main_a84a5ff2d3bb.pt",
       "role": "main_snapshot",
       "generation": 0,
       "leader_kind": "learned",
@@ -16,17 +16,17 @@
       "min_adaptive_ttl": 5.0,
       "scripted_leader_ttl": 35.0,
       "elo": 1000.0,
-      "anchor_win_rate": 0.9166666666666666,
+      "anchor_win_rate": 0.8333333333333334,
       "league_score_rate": null,
-      "canonical_score": 1.9026442776123682,
-      "eval_signature": "battle_v1:33fb67f01a7c581a:NM=6x2-12x3-20x4@40m900:g=8:s=2000:ev=c42e5c06ae19",
-      "base_protocol_signature": "battle_v1:33fb67f01a7c581a:NM=6x2-12x3-20x4@40m900:g=8:s=2000",
-      "sha256": "5dd09a93e2d33029d273d1c3ceff7092c590f746c292ee9c0d1a0fa2b3e8c8c5",
-      "created_at": "2026-12-07T06:39:57.154760+00:00"
+      "canonical_score": 1.8305348078823753,
+      "eval_signature": "battle_v1:de70b010ce3cec0d:NM=6x2-12x3-20x4@40m900:g=8:s=2000:ev=c42e5c06ae19",
+      "base_protocol_signature": "battle_v1:de70b010ce3cec0d:NM=6x2-12x3-20x4@40m900:g=8:s=2000",
+      "sha256": "a84a5ff2d3bbd53d5323ae720ce27f54adf361fe2ec53c52403df633d648d674",
+      "created_at": "2026-12-07T14:59:00.209407+00:00"
     },
     {
       "entry_id": "gen1_exploiter",
-      "filename": "gen1_exploiter_2c7362141a53.pt",
+      "filename": "gen1_exploiter_3e2312cec8da.pt",
       "role": "exploiter",
       "generation": 1,
       "leader_kind": "learned",
@@ -39,17 +39,17 @@
       "elo": 997.9166666666666,
       "anchor_win_rate": 0.75,
       "league_score_rate": 0.4583333333333333,
-      "canonical_score": 1.750594676285982,
-      "eval_signature": "battle_v1:33fb67f01a7c581a:NM=6x2-12x3-20x4@40m900:g=8:s=2000:ev=c42e5c06ae19",
-      "base_protocol_signature": "battle_v1:33fb67f01a7c581a:NM=6x2-12x3-20x4@40m900:g=8:s=2000",
-      "sha256": "2c7362141a53510fd62c99da16bf031e6d022d325475d32c97e9e45c31ea981a",
-      "created_at": "2026-12-07T07:03:49.129486+00:00"
+      "canonical_score": 1.7628868481351267,
+      "eval_signature": "battle_v1:de70b010ce3cec0d:NM=6x2-12x3-20x4@40m900:g=8:s=2000:ev=c42e5c06ae19",
+      "base_protocol_signature": "battle_v1:de70b010ce3cec0d:NM=6x2-12x3-20x4@40m900:g=8:s=2000",
+      "sha256": "3e2312cec8da76c5b66dbefb0af9ece7d326eabb6d1fd1084b76edd7d7cd00ae",
+      "created_at": "2026-12-07T15:23:21.188253+00:00"
     },
     {
-      "entry_id": "gen2_exploiter",
-      "filename": "gen2_exploiter_fb25af9aea23.pt",
-      "role": "exploiter",
-      "generation": 2,
+      "entry_id": "gen1_main",
+      "filename": "gen1_main_e57c12b66c25.pt",
+      "role": "main_snapshot",
+      "generation": 1,
       "leader_kind": "learned",
       "leader_style": "balanced",
       "hidden_dim": 128,
@@ -57,14 +57,14 @@
       "max_cache_age": 80,
       "min_adaptive_ttl": 5.0,
       "scripted_leader_ttl": 35.0,
-      "elo": 966.6871861433333,
-      "anchor_win_rate": 0.875,
-      "league_score_rate": 0.7916666666666666,
-      "canonical_score": 1.8657623223546478,
-      "eval_signature": "battle_v1:33fb67f01a7c581a:NM=6x2-12x3-20x4@40m900:g=8:s=2000:ev=c42e5c06ae19",
-      "base_protocol_signature": "battle_v1:33fb67f01a7c581a:NM=6x2-12x3-20x4@40m900:g=8:s=2000",
-      "sha256": "fb25af9aea23302ecf45976b34ac05315de28ea982c95bf47cef46afa8cd8156",
-      "created_at": "2026-12-07T08:41:46.848592+00:00"
+      "elo": 954.8151812167584,
+      "anchor_win_rate": 0.8472222222222222,
+      "league_score_rate": 0.9166666666666667,
+      "canonical_score": 2.028043431058112,
+      "eval_signature": "battle_v1:de70b010ce3cec0d:NM=6x2-12x3-20x4@40m900:g=8:s=2000:panel=e5cb685b1901:lg=8",
+      "base_protocol_signature": "battle_v1:de70b010ce3cec0d:NM=6x2-12x3-20x4@40m900:g=8:s=2000",
+      "sha256": "e57c12b66c25b47bc01cf8d93392a02bc736589b46d36e9cd5e8c5c1fe55ac6f",
+      "created_at": "2026-12-07T16:46:05.244297+00:00"
     }
   ]
 }
