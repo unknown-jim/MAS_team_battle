@@ -517,7 +517,7 @@ class BattleConfig:
                     or not math.isfinite(float(val))
                 ):
                     raise ValueError(f"BattleConfig.{f.name} must be a finite real number, got {val!r}")
-                object.__setattr__(self, f.name, float(val))
+                object.__setattr__(self, f.name, float(val) + 0.0)
             elif not isinstance(val, (bool, np.bool_)) and isinstance(val, numbers.Real):
                 if not math.isfinite(float(val)):
                     raise ValueError(f"BattleConfig.{f.name} must be finite, got {val!r}")
@@ -558,6 +558,17 @@ class BattleConfig:
         if self.vantage_leader_vision_arena_scale < 0.0:
             raise ValueError(
                 f"vantage_leader_vision_arena_scale must be >= 0, got {self.vantage_leader_vision_arena_scale!r}"
+            )
+        f32_max = float(np.finfo(np.float32).max)
+        eff_vp_vis = self.effective_vantage_leader_vision_radius
+        eff_vp_comm = self.effective_vantage_leader_comm_radius
+        if not math.isfinite(eff_vp_vis) or eff_vp_vis > f32_max:
+            raise ValueError(
+                f"effective_vantage_leader_vision_radius ({eff_vp_vis!r}) must be finite and <= float32 max"
+            )
+        if not math.isfinite(eff_vp_comm) or eff_vp_comm > f32_max:
+            raise ValueError(
+                f"effective_vantage_leader_comm_radius ({eff_vp_comm!r}) must be finite and <= float32 max"
             )
         if not (0.0 <= self.vantage_comm_cost_scale <= 1.0):
             raise ValueError(f"vantage_comm_cost_scale must be in [0, 1], got {self.vantage_comm_cost_scale}")
@@ -642,7 +653,7 @@ class BattleConfig:
                     or not math.isfinite(float(val))
                 ):
                     raise ValueError(f"BattleConfig.{f.name} must be a finite real for signature, got {val!r}")
-                out[f.name] = repr(float(val))
+                out[f.name] = repr(float(val) + 0.0)
             elif isinstance(val, (bool, np.bool_)):
                 out[f.name] = bool(val)
             elif isinstance(val, numbers.Integral):
@@ -650,7 +661,7 @@ class BattleConfig:
             elif isinstance(val, numbers.Real):
                 if not math.isfinite(float(val)):
                     raise ValueError(f"BattleConfig.{f.name} must be finite for signature, got {val!r}")
-                out[f.name] = repr(float(val))
+                out[f.name] = repr(float(val) + 0.0)
             else:
                 out[f.name] = val
         out["obs_version"] = OBS_VERSION

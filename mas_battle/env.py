@@ -709,7 +709,7 @@ class BatchedTeamBattleEnv:
 
         Strictly local: each alive observer `u` writes world-frame ground truth ONLY for entities
         currently within its own local vision radius (`vision_radius` for followers,
-        `leader_vision_radius` / `vantage_leader_vision_radius` for Leader). Dead observers sense nothing
+        `leader_vision_radius` / `effective_vantage_leader_vision_radius` for Leader). Dead observers sense nothing
         and keep prior belief records while their current-tick `direct_*_seen` bits are cleared to False.
         """
         if env_ids is None:
@@ -1672,7 +1672,7 @@ class BatchedTeamBattleEnv:
         t_next = self.step_count  # (E,)
 
         # (d) Vantage-boosted directed communication graph & double-buffered gossip (max 1 hop/tick)
-        # Outbound Leader -> Follower boosts to 16.0m on vantage; inbound Follower -> Leader stays 8.0m.
+        # Outbound Leader -> Follower boosts to effective_vantage_leader_comm_radius on vantage; inbound stays comm_radius (8.0m).
         leader_on_vantage = self._leader_on_vantage(p_next, alive_next)  # (E, 2) bool
         issue_mask = cmd_active_t & alive_next[:, :, 0]  # (E, 2)
         wp_world = torch.clamp(leader_waypoints_c, -1.0, 1.0) * (self.cfg.arena_half - 1.0) * self._team_signs.view(1, 2, 1, 1)
@@ -1822,7 +1822,7 @@ class BatchedTeamBattleEnv:
                 torch.zeros_like(self.silent_steps[:, :, 1:]),
             )
 
-            # Downlink command merge (Leader -> Follower 16m on vantage, Follower -> Follower 8m)
+            # Downlink command merge (Leader -> Follower effective_vantage_leader_comm_radius on vantage, Follower -> Follower 8m)
             leader_sends = alive_next[:, :, 0:1] & (snap_seq[:, :, 0:1] > 0)  # (E, 2, 1)
             follower_sends = triggered_f & (snap_seq[:, :, 1:] > 0)  # (E, 2, N)
             sender_active = torch.cat([leader_sends, follower_sends], dim=-1)  # (E, 2, A)

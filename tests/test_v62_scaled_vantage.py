@@ -7,12 +7,21 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import shutil
 import torch
 
-from mas_battle.config import BattleConfig, OBS_VERSION, ScenarioSpec
+from mas_battle.config import BattleConfig, OBS_VERSION, ScenarioSpec, canonical_best_model_path
 from mas_battle.env import BatchedTeamBattleEnv
-from mas_battle.self_play import compute_base_protocol_signature
-from mas_battle.visualize import render_battle_keyframes
+from mas_battle.mappo import save_canonical_team_checkpoint
+from mas_battle.self_play import (
+    JointTeamPolicy,
+    compute_base_protocol_signature,
+    compute_canonical_eval_signature,
+)
+from mas_battle.visualize import _draw_arena_frame, render_battle_keyframes
 
 
 class V62ScaledVantageTests(unittest.TestCase):
@@ -46,12 +55,21 @@ class V62ScaledVantageTests(unittest.TestCase):
         self.assertEqual(cfg_sm.effective_vantage_leader_vision_radius, 2.5)
         self.assertEqual(cfg_sm.effective_vantage_leader_comm_radius, 2.5)
 
-        # Scale validation rejects negative, NaN, inf, and bool
-        for bad in (-0.1, float("nan"), float("inf"), True):
+        # Scale validation rejects negative, NaN, inf, bool, AND float64/float32 product overflow (P1-1)
+        for bad in (-0.1, float("nan"), float("inf"), True, 1e308, 1e38):
             with self.assertRaises(ValueError):
                 BattleConfig(vantage_leader_vision_arena_scale=bad)
             with self.assertRaises(ValueError):
                 BattleConfig(vantage_leader_comm_arena_scale=bad)
+
+        # -0.0 and +0.0 canonicalize identically in BattleConfig & protocol signatures (P2-1)
+        cfg_pos0 = BattleConfig(vantage_leader_vision_arena_scale=0.0, vantage_leader_comm_arena_scale=0.0)
+        cfg_neg0 = BattleConfig(vantage_leader_vision_arena_scale=-0.0, vantage_leader_comm_arena_scale=-0.0)
+        self.assertEqual(cfg_pos0.to_signature_dict(), cfg_neg0.to_signature_dict())
+        self.assertEqual(
+            compute_base_protocol_signature(cfg_pos0, scales=("6:2",), games_per_anchor=2, seed=2000),
+            compute_base_protocol_signature(cfg_neg0, scales=("6:2",), games_per_anchor=2, seed=2000),
+        )
 
         # Changing either scale changes protocol signature
         sig_def = compute_base_protocol_signature(cfg40, scales=("6:2", "20:4@40:900"), games_per_anchor=4, seed=2000)
@@ -157,6 +175,90 @@ class V62ScaledVantageTests(unittest.TestCase):
             out_png = Path(td) / "vp_ring_test.png"
             render_battle_keyframes([snap0, snap0], out_png)
             self.assertTrue(out_png.is_file() and out_png.stat().st_size > 1024)
+
+    def test_visualize_vantage_ring_boundaries_and_v61_warmstart_protocol_isolation(self):
+        cfg80 = BattleConfig(arena_half=40.0, max_steps=900)
+        env = BatchedTeamBattleEnv(num_followers=4, num_squads=2, num_envs=1, config=cfg80, device="cpu", auto_reset=False)
+        env.reset(seed=33, symmetric=True)
+        env.vantage_mask.zero_()
+        env.vantage_pos[0, 0] = torch.tensor([-24.0, 0.0])
+        env.vantage_mask[0, 0] = True
+        env.pos[0, 0, 0] = torch.tensor([-24.0, 0.0])  # Blue L ON vantage
+        env.pos[0, 1, 0] = torch.tensor([30.0, 0.0])   # Red L OFF vantage
+        snap = env.snapshot_frame(0)
+
+        def _ring_radii(frame_dict):
+            fig, ax = plt.subplots(figsize=(4, 4))
+            _draw_arena_frame(ax, frame_dict, show_legend=False)
+            radii = sorted(
+                round(float(p.get_radius()), 2)
+                for p in ax.patches
+                if hasattr(p, "get_radius") and float(p.get_radius()) > 1.0
+            )
+            plt.close(fig)
+            return radii
+
+        # Normal gossip on-vantage: VP circle (2.2) + outbound comm ring (22.0) + vision ring (36.0)
+        self.assertEqual(_ring_radii(snap), [2.2, 22.0, 36.0])
+
+        # ideal_broadcast=True: vision ring (36.0) STILL drawn, comm ring (22.0) omitted!
+        snap_ideal = dict(snap, ideal_broadcast=True)
+        self.assertEqual(_ring_radii(snap_ideal), [2.2, 36.0])
+
+        # l_eff_vision_radius=None (legacy snapshot): only VP circle (2.2) + comm ring (22.0)
+        snap_no_vis = dict(snap)
+        snap_no_vis.pop("leader_eff_vision_radius", None)
+        self.assertEqual(_ring_radii(snap_no_vis), [2.2, 22.0])
+
+        # Dead Blue Leader on vantage: neither vision ring nor comm ring drawn!
+        alive_dead = snap["alive"].copy()
+        alive_dead[0, 0] = False
+        snap_dead = dict(snap, alive=alive_dead)
+        self.assertEqual(_ring_radii(snap_dead), [2.2])
+
+        # Off-vantage Blue Leader: neither vision ring nor comm ring drawn!
+        snap_off = dict(snap, leader_on_vantage=snap["leader_on_vantage"].copy())
+        snap_off["leader_on_vantage"][:] = False
+        self.assertEqual(_ring_radii(snap_off), [2.2])
+
+        # Committed v6.1 canonical checkpoint loads cleanly for warm-start and is protected from silent overwrite
+        canon_src = Path(canonical_best_model_path())
+        if canon_src.is_file():
+            pol = JointTeamPolicy.from_checkpoint(str(canon_src), device="cpu")
+            self.assertEqual(pol.leader_kind, "learned")
+            obs = env.get_observations()
+            out = pol.act(obs, team=0, deterministic=True)
+            self.assertTrue(torch.isfinite(out["leader_move"]).all().item())
+            self.assertTrue(torch.isfinite(out["leader_wp"]).all().item())
+            with tempfile.TemporaryDirectory() as td:
+                dst = Path(td) / "best_team_mappo.pt"
+                shutil.copy2(canon_src, dst)
+                orig_bytes = dst.read_bytes()
+                v62_sig = compute_canonical_eval_signature(
+                    BattleConfig(), scales=("6:2", "12:3", "20:4@40:900"), games_per_anchor=8, seed=2000
+                )
+                from mas_battle.mappo import _read_team_checkpoint
+                raw_ckpt = _read_team_checkpoint(str(canon_src), map_location="cpu")
+                if raw_ckpt.get("eval_signature") != v62_sig:
+                    res = save_canonical_team_checkpoint(
+                        str(dst),
+                        pol.follower_actor,
+                        leader_actor=pol.leader_actor,
+                        leader_kind="learned",
+                        leader_style="balanced",
+                        score=9.9,
+                        eval_signature=v62_sig,
+                        base_protocol_signature=compute_base_protocol_signature(
+                            BattleConfig(), scales=("6:2", "12:3", "20:4@40:900"), games_per_anchor=8, seed=2000
+                        ),
+                        metrics={"anchor_win_rate": 1.0},
+                        max_cache_age=int(raw_ckpt["max_cache_age"]),
+                        min_adaptive_ttl=float(raw_ckpt["min_adaptive_ttl"]),
+                        scripted_leader_ttl=float(raw_ckpt["scripted_leader_ttl"]),
+                    )
+                    self.assertFalse(res["updated"])
+                    self.assertEqual(res["reason"], "eval_signature_mismatch")
+                    self.assertEqual(dst.read_bytes(), orig_bytes)
 
 
 if __name__ == "__main__":
