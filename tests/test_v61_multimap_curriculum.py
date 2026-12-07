@@ -51,17 +51,28 @@ class V61MultimapCurriculumTests(unittest.TestCase):
         self.assertEqual(norm[2].arena_half, 40.0)
         self.assertEqual(norm[2].max_steps, 900)
 
-        # Reject duplicates, invalid map geometry, bad suffixes
+        # Reject duplicates, invalid map geometry, bad suffixes, float overflow
         for bad in (
             ["6:2", (6, 2, 20.0, 450)],
             ["6:2@1.0"],
             ["6:2@40:0"],
             ["6:2@40:abc"],
             ["6:2@nan"],
+            ["6:2@1e308"],
             ["4:3@40"],
         ):
             with self.assertRaises(ValueError):
                 normalize_scenario_specs(bad, base_cfg=cfg)
+
+        # Near-equal arena_half must produce strictly distinct lossless keys & distinct signatures (no :g or 1e-9 collision!)
+        sc_a, sc_b = normalize_scenario_specs(["6:2@40.000001:900", "6:2@40.000002:900"], base_cfg=cfg)
+        self.assertNotEqual(sc_a.key(base_arena_half=20.0, base_max_steps=450), sc_b.key(base_arena_half=20.0, base_max_steps=450))
+        sc_base, sc_eps = normalize_scenario_specs(["6:2@20:450", "6:2@20.0000000005:450"], base_cfg=cfg)
+        self.assertEqual(sc_base.key(base_arena_half=20.0, base_max_steps=450), "6x2")
+        self.assertNotEqual(sc_eps.key(base_arena_half=20.0, base_max_steps=450), "6x2")
+        sig_exact = compute_base_protocol_signature(cfg, scales=("6:2",), games_per_anchor=2, seed=2000)
+        sig_eps = compute_base_protocol_signature(cfg, scales=("6:2@20.0000000005:450",), games_per_anchor=2, seed=2000)
+        self.assertNotEqual(sig_exact, sig_eps)
 
     def test_protocol_signature_backward_compat_and_multimap_isolation(self):
         cfg_default = BattleConfig()
@@ -239,6 +250,68 @@ class V61MultimapCurriculumTests(unittest.TestCase):
             )
             self.assertEqual(ev["base_protocol_signature"], exp_base_sig)
             self.assertIn("8x4@40m60", ev["per_scale_cmd_coverage"])
+
+    def test_stage1_anchor_rotation_no_mod3_lock_and_strict_type_validation(self):
+        from train import _lookup_scale_env
+
+        # 1) Strict type validation on run_training scalar/weight args (no silent float truncation or bool coercion)
+        for bad_kwargs in (
+            {"scale_weights": (1.9, 2.7)},
+            {"scale_weights": (True, 1)},
+            {"cmd_disconnect_penalty": True},
+            {"max_steps": True},
+        ):
+            with self.assertRaises(ValueError):
+                run_training(
+                    stage="1",
+                    scales=("6:2", "8:4@40:60"),
+                    num_envs=2,
+                    rollout_steps=8,
+                    stage1_iters=1,
+                    eval_games_per_anchor=2,
+                    device="cpu",
+                    **bad_kwargs,
+                )
+
+        # 2) Legacy env lookup rejects map mismatch
+        env20 = BatchedTeamBattleEnv(num_followers=6, num_squads=2, num_envs=2, config=BattleConfig(arena_half=20.0, max_steps=40), device="cpu")
+        with self.assertRaises(ValueError):
+            _lookup_scale_env({(6, 2): env20}, ScenarioSpec(6, 2, 40.0, 900))
+
+        # 3) Stage 1 with len(weighted_schedule) % 3 == 0 must rotate all 3 anchors per scenario (no mod-3 phase lock!)
+        seen_anchors_by_sc = {"6x2@20m16": set(), "8x4@40m16": set()}
+        orig_mat = PFSPOpponentPool.materialize
+
+        def _spy_mat(self_pool, entry, device, ideal_broadcast=False, *, arena_half=None):
+            if entry.is_anchor and arena_half is not None:
+                k = "6x2@20m16" if float(arena_half) == 20.0 else "8x4@40m16"
+                seen_anchors_by_sc[k].add(entry.policy_id)
+            return orig_mat(self_pool, entry, device, ideal_broadcast=ideal_broadcast, arena_half=arena_half)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            PFSPOpponentPool.materialize = _spy_mat  # type: ignore[method-assign]
+            try:
+                run_training(
+                    stage="1",
+                    scales=("6:2@20:16", "8:4@40:16"),
+                    scale_weights=(1, 2),  # len(weighted_schedule) == 3 (mod 3 == 0!)
+                    num_envs=2,
+                    rollout_steps=16,
+                    stage1_bc_steps=0,
+                    stage1_iters=9,  # 3 blocks for 6x2 and 6 blocks for 8x4 -> both MUST hit all 3 anchors!
+                    eval_interval=9,
+                    eval_games_per_anchor=2,
+                    seed=7,
+                    device="cpu",
+                    out_dir=str(Path(tmp) / "out"),
+                    canonical_path=str(Path(tmp) / "canon.pt"),
+                    promote_min_anchor_floor=0.0,
+                )
+            finally:
+                PFSPOpponentPool.materialize = orig_mat  # type: ignore[method-assign]
+
+        self.assertEqual(len(seen_anchors_by_sc["6x2@20m16"]), 3)
+        self.assertEqual(len(seen_anchors_by_sc["8x4@40m16"]), 3)
 
 
 if __name__ == "__main__":

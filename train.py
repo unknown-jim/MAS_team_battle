@@ -18,6 +18,7 @@ from collections import defaultdict
 import copy
 from dataclasses import replace
 import json
+import numbers
 import os
 from pathlib import Path
 import random
@@ -419,12 +420,20 @@ def _lookup_scale_env(
     else:
         n_val = int(sc)
         m_val = int(m) if m is not None else 2
+    env = None
     if (n_val, m_val) in envs:
-        return envs[(n_val, m_val)]
-    if n_val in envs:
+        env = envs[(n_val, m_val)]
+    elif n_val in envs:
         env = envs[n_val]
         if int(env.num_squads) != int(m_val):
             raise ValueError(f"Env keyed by N={n_val} has num_squads={env.num_squads}, expected M={m_val}")
+    if env is not None:
+        if isinstance(sc, ScenarioSpec):
+            if float(env.cfg.arena_half) != sc.arena_half or int(env.cfg.max_steps) != sc.max_steps:
+                raise ValueError(
+                    f"Legacy env keyed for (N={n_val}, M={m_val}) has map ({env.cfg.arena_half}, {env.cfg.max_steps}), "
+                    f"expected ({sc.arena_half}, {sc.max_steps})"
+                )
         return env
     raise KeyError(f"No environment registered for scenario {sc!r}")
 
@@ -477,7 +486,7 @@ def collect_leader_bc_dataset(
         sk = sc.key(base_arena_half=cfg_ref.arena_half, base_max_steps=cfg_ref.max_steps)
         exp_l_sc = (
             expert_leader
-            if abs(float(expert_leader.arena_half) - float(env.cfg.arena_half)) <= 1e-9
+            if float(expert_leader.arena_half) == float(env.cfg.arena_half)
             else ScriptedLeaderPolicy(
                 expert_leader.style,
                 arena_half=env.cfg.arena_half,
@@ -683,7 +692,7 @@ def collect_follower_bc_dataset(
         sk = sc.key(base_arena_half=cfg_ref.arena_half, base_max_steps=cfg_ref.max_steps)
         exp_l_sc = (
             expert_leader
-            if abs(float(expert_leader.arena_half) - float(env.cfg.arena_half)) <= 1e-9
+            if float(expert_leader.arena_half) == float(env.cfg.arena_half)
             else ScriptedLeaderPolicy(
                 expert_leader.style,
                 arena_half=env.cfg.arena_half,
@@ -693,7 +702,7 @@ def collect_follower_bc_dataset(
         )
         exp_f_sc = (
             expert_follower
-            if abs(float(expert_follower.arena_half) - float(env.cfg.arena_half)) <= 1e-9
+            if float(expert_follower.arena_half) == float(env.cfg.arena_half)
             else ScriptedFollowerPolicy(expert_follower.style, arena_half=env.cfg.arena_half)
         )
         sc_rollouts_per_block = max(
@@ -960,12 +969,12 @@ def run_training(
         cfg_kwargs: Dict[str, object] = {
             "ideal_broadcast": ideal_broadcast,
             "hidden_dim": hidden_dim,
-            "cmd_disconnect_penalty": float(cmd_disconnect_penalty),
+            "cmd_disconnect_penalty": cmd_disconnect_penalty,
         }
         if arena_half is not None:
-            cfg_kwargs["arena_half"] = float(arena_half)
+            cfg_kwargs["arena_half"] = arena_half
         if max_steps is not None:
-            cfg_kwargs["max_steps"] = int(max_steps)
+            cfg_kwargs["max_steps"] = max_steps
         battle_cfg = BattleConfig(**cfg_kwargs)
     eval_cfg = replace(battle_cfg, cmd_disconnect_penalty=0.0)
 
@@ -1130,6 +1139,7 @@ def run_training(
 
     # Pre-build persistent envs per scenario `(N, M, arena_half, max_steps)` (auto_reset=False for exact continuation)
     scale_list: List[ScenarioSpec] = list(normalize_scenario_specs(scales, base_cfg=battle_cfg))
+    scale_idx_map: Dict[ScenarioSpec, int] = {sc: idx for idx, sc in enumerate(scale_list)}
     if scale_weights is not None:
         if len(scale_weights) != len(scale_list):
             raise ValueError(
@@ -1137,7 +1147,7 @@ def run_training(
             )
         weighted_schedule: List[ScenarioSpec] = []
         for sc, w in zip(scale_list, scale_weights):
-            if isinstance(w, (bool, np.bool_)) or int(w) < 1:
+            if isinstance(w, (bool, np.bool_)) or not isinstance(w, numbers.Integral) or int(w) < 1:
                 raise ValueError(f"Each scale_weight must be a positive integer, got {w!r}")
             weighted_schedule.extend([sc] * int(w))
     else:
@@ -1739,9 +1749,11 @@ def run_training(
             # Bind one opponent per scenario for a full match block (rollouts_per_opp_block_by_sc); reset cleanly on switch
             bound = active_opp_per_scale[n_cur]
             if bound is None or bound[2] >= rollouts_per_opp_block_by_sc[n_cur]:
+                block_idx_per_scale[n_cur] += 1
                 if st == 1:
                     anchors = [e for e in pool.entries if e.is_anchor]
-                    opp_entry = anchors[(global_iter - 1) % len(anchors)]
+                    anchor_idx = (block_idx_per_scale[n_cur] + scale_idx_map[n_cur]) % len(anchors)
+                    opp_entry = anchors[anchor_idx]
                     opp_policy = pool.materialize(
                         opp_entry, device=dev, ideal_broadcast=battle_cfg.ideal_broadcast, arena_half=n_cur.arena_half
                     )
@@ -1751,7 +1763,6 @@ def run_training(
                     )
                 reset_now = True
                 used_count = 1
-                block_idx_per_scale[n_cur] += 1
             else:
                 opp_entry, opp_policy, prev_used = bound
                 reset_now = False
@@ -2592,7 +2603,6 @@ def run_training(
                 anchor_win_rate=float(ev_best["anchor_win_rate"]),
                 min_anchor_floor=float(promote_min_anchor_floor),
                 allow_schema_upgrade=bool(allow_schema_upgrade),
-                allow_eval_signature_replace=bool(allow_protocol_migration),
                 max_cache_age=battle_cfg.max_cache_age,
                 min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
                 scripted_leader_ttl=battle_cfg.scripted_leader_ttl,

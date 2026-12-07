@@ -201,11 +201,11 @@ class ScenarioSpec:
         return replace(base_cfg, arena_half=self.arena_half, max_steps=self.max_steps)
 
     def key(self, *, base_arena_half: float = 20.0, base_max_steps: int = 450) -> str:
-        """Return legacy `NxM` key when matching base map, or collision-free `NxM@<ah>m<steps>` otherwise."""
+        """Return legacy `NxM` key when matching base map exactly, or lossless `NxM@<ah>m<steps>` otherwise."""
         base_k = scale_key(self.num_followers, self.num_squads)
-        if abs(self.arena_half - float(base_arena_half)) <= 1e-9 and self.max_steps == int(base_max_steps):
+        if self.arena_half == float(base_arena_half) and self.max_steps == int(base_max_steps):
             return base_k
-        ah_str = f"{self.arena_half:g}"
+        ah_str = str(int(self.arena_half)) if self.arena_half.is_integer() else repr(self.arena_half)
         return f"{base_k}@{ah_str}m{self.max_steps}"
 
 
@@ -242,15 +242,24 @@ def parse_scenario_spec(
                 m_parts = map_part.split(":")
                 if len(m_parts) != 2 or not m_parts[0].strip() or not m_parts[1].strip():
                     raise ValueError(f"Invalid map suffix in scenario spec {spec!r}")
-                ah = float(m_parts[0].strip())
+                try:
+                    ah = float(m_parts[0].strip())
+                except (ValueError, OverflowError) as exc:
+                    raise ValueError(f"Invalid arena_half in scenario spec {spec!r}") from exc
                 if not m_parts[1].strip().isdigit():
                     raise ValueError(f"Invalid max_steps in scenario spec {spec!r}")
                 ms = int(m_parts[1].strip())
             else:
-                ah = float(map_part)
+                try:
+                    ah = float(map_part)
+                except (ValueError, OverflowError) as exc:
+                    raise ValueError(f"Invalid arena_half in scenario spec {spec!r}") from exc
                 if not math.isfinite(ah) or ah <= 2.0:
                     raise ValueError(f"Invalid arena_half in scenario spec {spec!r}")
-                ms = max(1, int(round(float(cfg_ref.max_steps) * (ah / float(cfg_ref.arena_half)))))
+                raw_ms = float(cfg_ref.max_steps) * (ah / float(cfg_ref.arena_half))
+                if not math.isfinite(raw_ms) or raw_ms > 1_000_000_000.0:
+                    raise ValueError(f"Scaled max_steps overflows valid range for scenario spec {spec!r}")
+                ms = max(1, int(round(raw_ms)))
             sc = ScenarioSpec(num_followers=n, num_squads=m, arena_half=ah, max_steps=ms)
             sc.config_for(cfg_ref)
             return sc
@@ -280,12 +289,15 @@ def normalize_scenario_specs(
     cfg_ref = base_cfg if base_cfg is not None else BattleConfig()
     out = []
     seen = set()
+    seen_keys = set()
     for item in specs:
         sc = parse_scenario_spec(item, base_cfg=cfg_ref, default_num_squads=default_num_squads)
         key_tup = (sc.num_followers, sc.num_squads, sc.arena_half, sc.max_steps)
-        if key_tup in seen:
-            raise ValueError(f"Duplicate scenario spec {sc} in specs={specs!r}")
+        sc_k = sc.key(base_arena_half=cfg_ref.arena_half, base_max_steps=cfg_ref.max_steps)
+        if key_tup in seen or sc_k in seen_keys:
+            raise ValueError(f"Duplicate scenario spec {sc} (key={sc_k!r}) in specs={specs!r}")
         seen.add(key_tup)
+        seen_keys.add(sc_k)
         out.append(sc)
     return tuple(out)
 

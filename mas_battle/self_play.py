@@ -72,8 +72,8 @@ class JointTeamPolicy:
     def for_arena_half(self, arena_half: float) -> "JointTeamPolicy":
         """Return a view whose scripted components match `arena_half` (zero-copy no-op for pure learned teams)."""
         ah = float(arena_half)
-        need_l = self.leader_kind == "scripted" and self.scripted_leader is not None and abs(float(self.scripted_leader.arena_half) - ah) > 1e-9
-        need_f = self.follower_kind == "scripted" and self.scripted_follower is not None and abs(float(self.scripted_follower.arena_half) - ah) > 1e-9
+        need_l = self.leader_kind == "scripted" and self.scripted_leader is not None and float(self.scripted_leader.arena_half) != ah
+        need_f = self.follower_kind == "scripted" and self.scripted_follower is not None and float(self.scripted_follower.arena_half) != ah
         if not need_l and not need_f:
             return self
         new_sl = (
@@ -1049,7 +1049,7 @@ def compute_base_protocol_signature(
     """Hash of base environment, `(N, M)` or multi-map scenarios, seeds, and scripted anchor version."""
     norm_scenarios = normalize_scenario_specs(scales, base_cfg=cfg)
     all_base_map = all(
-        abs(sc.arena_half - float(cfg.arena_half)) <= 1e-9 and sc.max_steps == int(cfg.max_steps)
+        sc.arena_half == float(cfg.arena_half) and sc.max_steps == int(cfg.max_steps)
         for sc in norm_scenarios
     )
     payload = {
