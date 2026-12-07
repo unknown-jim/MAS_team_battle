@@ -76,16 +76,22 @@ class V61MultimapCurriculumTests(unittest.TestCase):
 
     def test_protocol_signature_backward_compat_and_multimap_isolation(self):
         cfg_default = BattleConfig()
-        # 1) Must match the committed v6 canonical checkpoint's base_protocol_signature bit-for-bit!
+        # 1) Legacy v6.0 40m-only protocol signature must remain bit-for-bit backward-compatible,
+        #    and the committed canonical checkpoint's signature must match its declared protocol.
+        v60_sig = compute_base_protocol_signature(
+            cfg_default, scales=((6, 2), (12, 3)), games_per_anchor=8, seed=2000
+        )
+        self.assertEqual(v60_sig, "battle_v1:1875b18448c2818e:NM=6x2-12x3:g=8:s=2000")
+        v61_sig = compute_base_protocol_signature(
+            cfg_default, scales=("6:2", "12:3", "20:4@40:900"), games_per_anchor=8, seed=2000
+        )
+        self.assertEqual(v61_sig, "battle_v1:33fb67f01a7c581a:NM=6x2-12x3-20x4@40m900:g=8:s=2000")
         canon_path = Path(canonical_best_model_path())
         if canon_path.is_file():
             ckpt = _read_team_checkpoint(str(canon_path), map_location="cpu")
             saved_base_sig = str(ckpt.get("base_protocol_signature") or "")
             if saved_base_sig:
-                recomputed = compute_base_protocol_signature(
-                    cfg_default, scales=((6, 2), (12, 3)), games_per_anchor=8, seed=2000
-                )
-                self.assertEqual(recomputed, saved_base_sig)
+                self.assertIn(saved_base_sig, {v60_sig, v61_sig})
 
         # 2) Multi-map scenarios produce distinct signatures from single-map and from differing max_steps
         sig_40 = compute_base_protocol_signature(cfg_default, scales=("6:2", "20:4"), games_per_anchor=4, seed=2000)
