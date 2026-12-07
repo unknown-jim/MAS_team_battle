@@ -110,7 +110,14 @@ class V5UplinkVisionTTLTests(unittest.TestCase):
         - Tick 1->2 (F2 sends): Leader receives Enemy with original tick=0 (age=2, is_direct=0.0).
         - Loop silence: subsequent mutual relays never refresh tick=0; expires cleanly at age=max_cache_age+1.
         """
-        cfg = BattleConfig(max_cache_age=12, min_adaptive_ttl=2.0, scripted_leader_ttl=6.0, comm_cooldown=1)
+        cfg = BattleConfig(
+            max_cache_age=12,
+            min_adaptive_ttl=2.0,
+            scripted_leader_ttl=6.0,
+            comm_cooldown=1,
+            vantage_leader_vision_radius=17.0,
+            vantage_leader_vision_arena_scale=0.0,
+        )
         env = BatchedTeamBattleEnv(num_followers=4, num_envs=1, config=cfg, device="cpu", auto_reset=False)
         env.reset(seed=10, symmetric=False)
         env.vantage_mask.zero_()

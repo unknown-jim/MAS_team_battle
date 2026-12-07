@@ -275,7 +275,7 @@ class BatchedTeamBattleEnv:
         """Compute (E, 2, A, A) directed adjacency adj[e, t, rx, tx] = rx can receive from tx.
 
         When team t's Leader is on a vantage point, ONLY Leader's direct outgoing radius (tx == 0)
-        expands from comm_radius to vantage_leader_comm_radius; follower relay (tx >= 1) stays comm_radius.
+        expands from comm_radius to effective_vantage_leader_comm_radius; follower relay (tx >= 1) stays comm_radius.
         """
         E = pos.shape[0]
         A = self.num_agents
@@ -283,7 +283,7 @@ class BatchedTeamBattleEnv:
         tx_radius = torch.full((E, 2, 1, A), self.cfg.comm_radius, dtype=pos.dtype, device=pos.device)
         eff_l_comm = torch.where(
             leader_on_vantage,
-            torch.full_like(tx_radius[:, :, 0, 0], self.cfg.vantage_leader_comm_radius),
+            torch.full_like(tx_radius[:, :, 0, 0], self.cfg.effective_vantage_leader_comm_radius),
             torch.full_like(tx_radius[:, :, 0, 0], self.cfg.comm_radius),
         )
         tx_radius[:, :, 0, 0] = eff_l_comm
@@ -736,7 +736,7 @@ class BatchedTeamBattleEnv:
         eff_vis = torch.full((k, 2, A), self.cfg.vision_radius, dtype=torch.float32, device=self.device)
         eff_vis[:, :, 0] = torch.where(
             on_vp,
-            torch.full((k, 2), self.cfg.vantage_leader_vision_radius, dtype=torch.float32, device=self.device),
+            torch.full((k, 2), self.cfg.effective_vantage_leader_vision_radius, dtype=torch.float32, device=self.device),
             torch.full((k, 2), self.cfg.leader_vision_radius, dtype=torch.float32, device=self.device),
         )
 
@@ -1288,19 +1288,21 @@ class BatchedTeamBattleEnv:
             l_on_vp = on_vantage_all[:, team]  # (E,) bool
             l_on_vp_f = l_on_vp.to(torch.float32)
 
+            eff_vp_vis = self.cfg.effective_vantage_leader_vision_radius
+            eff_vp_comm = self.cfg.effective_vantage_leader_comm_radius
             eff_l_vis = torch.where(
                 l_on_vp,
-                torch.full((E,), self.cfg.vantage_leader_vision_radius, device=self.device),
+                torch.full((E,), eff_vp_vis, device=self.device),
                 torch.full((E,), self.cfg.leader_vision_radius, device=self.device),
             )  # (E,)
             eff_l_comm = torch.where(
                 l_on_vp,
-                torch.full((E,), self.cfg.vantage_leader_comm_radius, device=self.device),
+                torch.full((E,), eff_vp_comm, device=self.device),
                 torch.full((E,), self.cfg.comm_radius, device=self.device),
             )  # (E,)
-            # Normalize eff_l_vis / eff_l_comm by physical vantage maxima so values are identical across 40m & 80m maps!
-            vis_ratio = eff_l_vis / max(1e-6, float(self.cfg.vantage_leader_vision_radius))
-            comm_ratio = eff_l_comm / max(1e-6, float(self.cfg.vantage_leader_comm_radius))
+            # Normalize eff_l_vis / eff_l_comm by arena-scaled vantage maxima (1.0 on vantage, base/max off vantage)
+            vis_ratio = eff_l_vis / max(1e-6, eff_vp_vis)
+            comm_ratio = eff_l_comm / max(1e-6, eff_vp_comm)
 
             leader_self_all[:, team] = torch.cat(
                 [
@@ -2019,11 +2021,11 @@ class BatchedTeamBattleEnv:
             vantage_mask=self.vantage_mask[e : e + 1],
         )[0]  # (2,)
         eff_comm = [
-            float(self.cfg.vantage_leader_comm_radius if on_vp[t].item() else self.cfg.comm_radius)
+            float(self.cfg.effective_vantage_leader_comm_radius if on_vp[t].item() else self.cfg.comm_radius)
             for t in (0, 1)
         ]
         eff_vis = [
-            float(self.cfg.vantage_leader_vision_radius if on_vp[t].item() else self.cfg.leader_vision_radius)
+            float(self.cfg.effective_vantage_leader_vision_radius if on_vp[t].item() else self.cfg.leader_vision_radius)
             for t in (0, 1)
         ]
         step_e = int(self.step_count[e].item())

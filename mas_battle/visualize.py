@@ -36,7 +36,8 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
     vp_mask = frame.get("vantage_mask", None)
     vp_radius = float(frame.get("vantage_radius", 1.6))
     l_on_vp = frame.get("leader_on_vantage", np.zeros(2, dtype=bool))
-    l_eff_comm = frame.get("leader_eff_comm_radius", [6.5, 6.5])
+    l_eff_comm = frame.get("leader_eff_comm_radius", [8.0, 8.0])
+    l_eff_vis = frame.get("leader_eff_vision_radius", None)
     delivered_from = frame.get("delivered_from", None)
 
     pad = max(0.6, 0.04 * arena_half)
@@ -67,15 +68,22 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
                 ha="center", va="top", zorder=2,
             )
 
-    # 0b. Boosted direct Leader comm ring when on vantage (only in local gossip mode, NOT ideal_broadcast)
-    if not ideal_bcast:
-        for t_id in (0, 1):
-            if alive[t_id, 0] and bool(l_on_vp[t_id]):
-                lx, ly = float(pos[t_id, 0, 0]), float(pos[t_id, 0, 1])
+    # 0b. Boosted direct Leader vision ring (always local FOV) & outbound comm ring (gossip mode) when on vantage
+    for t_id in (0, 1):
+        if alive[t_id, 0] and bool(l_on_vp[t_id]):
+            lx, ly = float(pos[t_id, 0, 0]), float(pos[t_id, 0, 1])
+            if l_eff_vis is not None:
+                vis_ring = Circle(
+                    (lx, ly), float(l_eff_vis[t_id]),
+                    facecolor="none", edgecolor="#d97706",
+                    linewidth=1.15, linestyle=":", alpha=0.42, zorder=1,
+                )
+                ax.add_patch(vis_ring)
+            if not ideal_bcast:
                 ring = Circle(
                     (lx, ly), float(l_eff_comm[t_id]),
                     facecolor="none", edgecolor=team_colors[t_id],
-                    linewidth=0.9, linestyle="-.", alpha=0.25, zorder=1,
+                    linewidth=0.9, linestyle="-.", alpha=0.28, zorder=1,
                 )
                 ax.add_patch(ring)
 
@@ -217,6 +225,7 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
             Line2D([0], [0], marker="D", color="w", markerfacecolor="none", markeredgecolor="#2563eb", markersize=7, label="Squad Waypoint"),
             Line2D([0], [0], marker="o", color="w", markerfacecolor="#dc2626", markeredgecolor="#f59e0b", markersize=9, label="Red Leader"),
             Line2D([0], [0], marker="x", color="#94a3b8", linestyle="none", markersize=7, label="Fallen"),
+            Line2D([0], [0], color="#d97706", linestyle=":", lw=1.5, label="VP Vision Ring"),
         ]
         ax.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.5, -0.24), ncol=4, fontsize=7.6, frameon=True)
 

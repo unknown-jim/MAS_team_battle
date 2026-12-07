@@ -63,9 +63,13 @@ class V4LargeMapLeagueTests(unittest.TestCase):
         self.assertEqual(cfg.vantage_radius, 2.2)
         self.assertEqual(cfg.vision_radius, 8.5)
         self.assertEqual(cfg.leader_vision_radius, 10.5)
-        self.assertEqual(cfg.vantage_leader_vision_radius, 17.0)
+        self.assertEqual(cfg.vantage_leader_vision_radius, 26.0)
+        self.assertEqual(cfg.vantage_leader_vision_arena_scale, 0.90)
+        self.assertEqual(cfg.effective_vantage_leader_vision_radius, 26.0)
         self.assertEqual(cfg.comm_radius, 8.0)
         self.assertEqual(cfg.vantage_leader_comm_radius, 16.0)
+        self.assertEqual(cfg.vantage_leader_comm_arena_scale, 0.55)
+        self.assertEqual(cfg.effective_vantage_leader_comm_radius, 16.0)
 
         # Spawn feasibility & wide separation across N=6, 10, 20 for BOTH symmetric=True and symmetric=False
         for n in (6, 10, 20):

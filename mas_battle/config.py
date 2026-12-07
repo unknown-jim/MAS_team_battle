@@ -458,7 +458,9 @@ class BattleConfig:
     vantage_max_count: int = 6
     vantage_radius: float = 2.2
     vantage_leader_comm_radius: float = 16.0
-    vantage_leader_vision_radius: float = 17.0
+    vantage_leader_vision_radius: float = 26.0
+    vantage_leader_comm_arena_scale: float = 0.55
+    vantage_leader_vision_arena_scale: float = 0.90
     vantage_comm_cost_scale: float = 0.35
 
     ideal_broadcast: bool = False
@@ -549,6 +551,14 @@ class BattleConfig:
             raise ValueError("vantage_leader_comm_radius must be >= comm_radius")
         if self.vantage_leader_vision_radius < self.leader_vision_radius:
             raise ValueError("vantage_leader_vision_radius must be >= leader_vision_radius")
+        if self.vantage_leader_comm_arena_scale < 0.0:
+            raise ValueError(
+                f"vantage_leader_comm_arena_scale must be >= 0, got {self.vantage_leader_comm_arena_scale!r}"
+            )
+        if self.vantage_leader_vision_arena_scale < 0.0:
+            raise ValueError(
+                f"vantage_leader_vision_arena_scale must be >= 0, got {self.vantage_leader_vision_arena_scale!r}"
+            )
         if not (0.0 <= self.vantage_comm_cost_scale <= 1.0):
             raise ValueError(f"vantage_comm_cost_scale must be in [0, 1], got {self.vantage_comm_cost_scale}")
         if self.attack_range > self.vision_radius or self.heal_range > self.vision_radius:
@@ -584,6 +594,31 @@ class BattleConfig:
             raise ValueError(f"uplink_refresh_ticks must be an int >= 1, got {self.uplink_refresh_ticks!r}")
         if self.cmd_disconnect_penalty < 0.0:
             raise ValueError(f"cmd_disconnect_penalty must be >= 0, got {self.cmd_disconnect_penalty!r}")
+
+    @property
+    def effective_vantage_leader_vision_radius(self) -> float:
+        """Arena-scaled Leader direct vision radius when standing on a vantage point.
+
+        Equals `max(vantage_leader_vision_radius, vantage_leader_vision_arena_scale * arena_half)`
+        (e.g. 26.0 m on 40m arena, 36.0 m on 80m arena under defaults).
+        """
+        return max(
+            float(self.vantage_leader_vision_radius),
+            float(self.vantage_leader_vision_arena_scale) * float(self.arena_half),
+        )
+
+    @property
+    def effective_vantage_leader_comm_radius(self) -> float:
+        """Arena-scaled Leader outbound command radius when standing on a vantage point.
+
+        Equals `max(vantage_leader_comm_radius, vantage_leader_comm_arena_scale * arena_half)`
+        (e.g. 16.0 m on 40m arena, 22.0 m on 80m arena under defaults). Follower relay and
+        Follower -> Leader uplink receive radius remain strictly fixed at `comm_radius` (8.0 m).
+        """
+        return max(
+            float(self.vantage_leader_comm_radius),
+            float(self.vantage_leader_comm_arena_scale) * float(self.arena_half),
+        )
 
     def to_signature_dict(self) -> dict:
         out = {}

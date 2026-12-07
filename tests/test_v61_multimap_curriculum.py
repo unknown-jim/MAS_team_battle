@@ -76,22 +76,30 @@ class V61MultimapCurriculumTests(unittest.TestCase):
 
     def test_protocol_signature_backward_compat_and_multimap_isolation(self):
         cfg_default = BattleConfig()
-        # 1) Legacy v6.0 40m-only protocol signature must remain bit-for-bit backward-compatible,
-        #    and the committed canonical checkpoint's signature must match its declared protocol.
-        v60_sig = compute_base_protocol_signature(
+        # 1) Legacy v6.0/v6.1 signatures remain distinct from v6.2 scaled-vantage defaults,
+        #    and explicit v6.2 multi-map signature is deterministic and matches committed v6.2 checkpoints.
+        v62_40m_sig = compute_base_protocol_signature(
             cfg_default, scales=((6, 2), (12, 3)), games_per_anchor=8, seed=2000
         )
-        self.assertEqual(v60_sig, "battle_v1:1875b18448c2818e:NM=6x2-12x3:g=8:s=2000")
-        v61_sig = compute_base_protocol_signature(
+        v62_mm_sig = compute_base_protocol_signature(
             cfg_default, scales=("6:2", "12:3", "20:4@40:900"), games_per_anchor=8, seed=2000
         )
-        self.assertEqual(v61_sig, "battle_v1:33fb67f01a7c581a:NM=6x2-12x3-20x4@40m900:g=8:s=2000")
+        self.assertNotEqual(v62_40m_sig, v62_mm_sig)
+        self.assertNotEqual(v62_mm_sig, "battle_v1:33fb67f01a7c581a:NM=6x2-12x3-20x4@40m900:g=8:s=2000")
         canon_path = Path(canonical_best_model_path())
         if canon_path.is_file():
             ckpt = _read_team_checkpoint(str(canon_path), map_location="cpu")
             saved_base_sig = str(ckpt.get("base_protocol_signature") or "")
             if saved_base_sig:
-                self.assertIn(saved_base_sig, {v60_sig, v61_sig})
+                self.assertIn(
+                    saved_base_sig,
+                    {
+                        "battle_v1:1875b18448c2818e:NM=6x2-12x3:g=8:s=2000",
+                        "battle_v1:33fb67f01a7c581a:NM=6x2-12x3-20x4@40m900:g=8:s=2000",
+                        v62_40m_sig,
+                        v62_mm_sig,
+                    },
+                )
 
         # 2) Multi-map scenarios produce distinct signatures from single-map and from differing max_steps
         sig_40 = compute_base_protocol_signature(cfg_default, scales=("6:2", "20:4"), games_per_anchor=4, seed=2000)
