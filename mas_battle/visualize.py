@@ -39,6 +39,10 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
     l_eff_comm = frame.get("leader_eff_comm_radius", [8.0, 8.0])
     l_eff_vis = frame.get("leader_eff_vision_radius", None)
     delivered_from = frame.get("delivered_from", None)
+    splash_r = float(frame.get("attack_splash_radius", 0.0))
+    splash_ratio = float(frame.get("attack_splash_ratio", 0.0))
+    last_hit_mask = frame.get("last_hit_mask", None)
+    last_hit_pos = frame.get("last_hit_pos", None)
 
     pad = max(0.6, 0.04 * arena_half)
     ax.set_xlim(-arena_half - pad, arena_half + pad)
@@ -86,6 +90,20 @@ def _draw_arena_frame(ax, frame: dict, title: str = "", show_legend: bool = Fals
                     linewidth=0.9, linestyle="-.", alpha=0.28, zorder=1,
                 )
                 ax.add_patch(ring)
+
+    # 0c. Attack AoE splash burst rings on primary-hit targets from the last tick
+    if splash_r > 0.0 and splash_ratio > 0.0 and last_hit_mask is not None and last_hit_pos is not None:
+        for opp_id in (0, 1):
+            atk_id = 1 - opp_id
+            for u_idx in range(last_hit_mask.shape[1]):
+                if bool(last_hit_mask[opp_id, u_idx]):
+                    hx, hy = float(last_hit_pos[opp_id, u_idx, 0]), float(last_hit_pos[opp_id, u_idx, 1])
+                    burst = Circle(
+                        (hx, hy), splash_r,
+                        facecolor=team_colors[atk_id], edgecolor=team_colors[atk_id],
+                        linewidth=0.85, linestyle="-", alpha=0.14, zorder=2,
+                    )
+                    ax.add_patch(burst)
 
     # 1. Dynamic directed communication reachability links (skip range graph in ideal_broadcast mode)
     if not ideal_bcast:

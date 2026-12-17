@@ -140,7 +140,7 @@ def evaluate_checkpoint_suite(
 
     for s_idx, (n, m) in enumerate(norm_scales):
         per_anchor = {}
-        wrs, kos, srs, margins, comms, dels, up_dels, team_up_dels, dir_es, rel_es, rel_as, covs, ages, heals, dmgs, lens, vps, col_fbs = ([] for _ in range(18))
+        wrs, kos, srs, margins, comms, dels, up_dels, team_up_dels, dir_es, rel_es, rel_as, covs, ages, heals, dmgs, splash_dmgs, nn_ds, clumps, lens, vps, col_fbs = ([] for _ in range(21))
         rel_age_num = 0.0
         rel_age_den = 0.0
         ttl_a_num = 0.0
@@ -154,6 +154,8 @@ def evaluate_checkpoint_suite(
                 arena_half=base_cfg.arena_half,
                 max_cache_age=base_cfg.max_cache_age,
                 scripted_leader_ttl=base_cfg.scripted_leader_ttl,
+                attack_splash_radius=base_cfg.attack_splash_radius,
+                attack_splash_ratio=base_cfg.attack_splash_ratio,
             )
             want_replay = (replay_gif_path is not None or keyframes_png_path is not None) and ((n, m) == (rep_n, rep_m)) and (style == "balanced") and (not replay_frames)
             res = evaluate_matchup(
@@ -197,6 +199,9 @@ def evaluate_checkpoint_suite(
             ages.append(res["mean_cmd_age"])
             heals.append(res["mean_healing_done"])
             dmgs.append(res["mean_damage_dealt"])
+            splash_dmgs.append(res["mean_splash_damage_dealt"])
+            nn_ds.append(res["mean_follower_nn_dist"])
+            clumps.append(res["mean_follower_clump_rate"])
             lens.append(res["mean_ep_len"])
             vps.append(res["mean_leader_vantage_rate"])
             col_fbs.append(res["collision_fallback_rate"])
@@ -226,6 +231,10 @@ def evaluate_checkpoint_suite(
             "mean_cmd_age": float(np.mean(ages)),
             "mean_healing_done": float(np.mean(heals)),
             "mean_damage_dealt": float(np.mean(dmgs)),
+            "mean_splash_damage_dealt": float(np.mean(splash_dmgs)),
+            "splash_damage_share": float(np.sum(splash_dmgs) / max(1e-6, float(np.sum(dmgs)))),
+            "mean_follower_nn_dist": float(np.mean(nn_ds)),
+            "mean_follower_clump_rate": float(np.mean(clumps)),
             "mean_ep_len": float(np.mean(lens)),
             "mean_leader_vantage_rate": float(np.mean(vps)),
             "collision_fallback_rate": float(np.mean(col_fbs)),
@@ -239,6 +248,8 @@ def evaluate_checkpoint_suite(
         arena_half=base_cfg.arena_half,
         max_cache_age=base_cfg.max_cache_age,
         scripted_leader_ttl=base_cfg.scripted_leader_ttl,
+        attack_splash_radius=base_cfg.attack_splash_radius,
+        attack_splash_ratio=base_cfg.attack_splash_ratio,
     )
     cfg_gossip = replace(base_cfg, ideal_broadcast=False)
     cfg_ideal = replace(base_cfg, ideal_broadcast=True)

@@ -435,6 +435,8 @@ class BattleConfig:
     attacker_dv_scale: float = 1.5
     attack_range: float = 3.5
     attack_damage: float = 18.0
+    attack_splash_radius: float = 2.5
+    attack_splash_ratio: float = 0.50
 
     healer_max_hp: float = 110.0
     healer_max_speed: float = 2.4
@@ -569,6 +571,14 @@ class BattleConfig:
         if not math.isfinite(eff_vp_comm) or eff_vp_comm > f32_max:
             raise ValueError(
                 f"effective_vantage_leader_comm_radius ({eff_vp_comm!r}) must be finite and <= float32 max"
+            )
+        if self.attack_splash_radius < 0.0 or self.attack_splash_radius > f32_max:
+            raise ValueError(
+                f"attack_splash_radius ({self.attack_splash_radius!r}) must be in [0, float32 max]"
+            )
+        if not (0.0 <= self.attack_splash_ratio <= 1.0):
+            raise ValueError(
+                f"attack_splash_ratio ({self.attack_splash_ratio!r}) must be in [0, 1]"
             )
         if not (0.0 <= self.vantage_comm_cost_scale <= 1.0):
             raise ValueError(f"vantage_comm_cost_scale must be in [0, 1], got {self.vantage_comm_cost_scale}")

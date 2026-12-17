@@ -217,6 +217,9 @@ class BatchedTeamBattleEnv:
         self.silent_steps = torch.zeros(E, 2, A, dtype=torch.long, device=self.device)
         self.prev_comm_adj = torch.zeros(E, 2, A, A, dtype=torch.bool, device=self.device)
         self.last_delivered_from = torch.full((E, 2, A), -1, dtype=torch.long, device=self.device)
+        # v6.3: Per-tick primary attack hit epicenters (indexed by defending team) for splash visualization
+        self.last_hit_mask = torch.zeros(E, 2, A, dtype=torch.bool, device=self.device)
+        self.last_hit_pos = torch.zeros(E, 2, A, 2, dtype=torch.float32, device=self.device)
 
         # v5: Per-agent local belief tables in world-frame coordinates (strictly local FOV + max-tick Gossip relay)
         N = self.num_followers
@@ -676,6 +679,8 @@ class BatchedTeamBattleEnv:
         on_vp_all = self._leader_on_vantage(self.pos, self.alive)
         self.prev_comm_adj[ids] = self._compute_comm_adj(self.pos[ids], self.alive[ids], on_vp_all[ids])
         self.last_delivered_from[ids] = -1
+        self.last_hit_mask[ids] = False
+        self.last_hit_pos[ids] = 0.0
 
         # Reset uplink belief tables and actual-broadcast trackers strictly on `ids`, then run direct t=0 sensing
         self.bel_ally_pos[ids] = 0.0
@@ -1618,10 +1623,15 @@ class BatchedTeamBattleEnv:
 
         # (c) Synchronous net combat resolution using shared legality predicate at step-start s_t
         pending_dmg = torch.zeros(E, 2, A, dtype=torch.float32, device=self.device)
+        pending_splash_dmg = torch.zeros(E, 2, A, dtype=torch.float32, device=self.device)
         pending_heal = torch.zeros(E, 2, A, dtype=torch.float32, device=self.device)
         used_skill = torch.zeros(E, 2, A, dtype=torch.bool, device=self.device)
         invalid_skill_attempts = torch.zeros(E, 2, dtype=torch.long, device=self.device)
+        self.last_hit_mask.zero_()
+        self.last_hit_pos.zero_()
 
+        eye_A = torch.eye(A, dtype=torch.bool, device=self.device).unsqueeze(0)
+        use_splash = (self.cfg.attack_splash_radius > 0.0) and (self.cfg.attack_splash_ratio > 0.0)
         skill_slot = follower_skill_slot.to(torch.long)
         for team in (0, 1):
             opp = 1 - team
@@ -1645,7 +1655,28 @@ class BatchedTeamBattleEnv:
             used_skill[:, team, 1:] = atk_ok | heal_ok
             atk_vals = atk_ok.to(torch.float32) * self.cfg.attack_damage
             heal_vals = heal_ok.to(torch.float32) * self.cfg.heal_amount
-            pending_dmg[:, opp].scatter_add_(1, target_id, atk_vals)
+            primary_dmg_opp = torch.zeros(E, A, dtype=torch.float32, device=self.device)
+            primary_dmg_opp.scatter_add_(1, target_id, atk_vals)
+            hit_opp = primary_dmg_opp > 0.0
+            self.last_hit_mask[:, opp] = hit_opp
+            self.last_hit_pos[:, opp] = torch.where(hit_opp.unsqueeze(-1), pos_t[:, opp], torch.zeros_like(pos_t[:, opp]))
+
+            if use_splash and bool(hit_opp.any().item()):
+                # Synchronous enemy-only AoE splash centered at each primary target's pos_t (never double-hits primary target)
+                dist_opp = torch.cdist(pos_t[:, opp], pos_t[:, opp])  # (E, A_rx, A_tx)
+                splash_adj = (
+                    (dist_opp <= float(self.cfg.attack_splash_radius))
+                    & (~eye_A)
+                    & alive_t[:, opp].unsqueeze(2)
+                )
+                splash_dmg_opp = (
+                    torch.bmm(splash_adj.to(torch.float32), primary_dmg_opp.unsqueeze(-1)).squeeze(-1)
+                    * float(self.cfg.attack_splash_ratio)
+                )
+                pending_splash_dmg[:, opp] = splash_dmg_opp
+                pending_dmg[:, opp] = primary_dmg_opp + splash_dmg_opp
+            else:
+                pending_dmg[:, opp] = primary_dmg_opp
             pending_heal[:, team].scatter_add_(1, target_id, heal_vals)
 
         hp_next = torch.clamp(hp_t - pending_dmg + pending_heal, min=0.0)
@@ -1970,6 +2001,27 @@ class BatchedTeamBattleEnv:
         wp_dist = torch.linalg.norm(p_next[:, :, 1:] - own_wp_world, dim=-1)
         mean_wp_dist = (wp_dist * has_any_cmd.to(torch.float32)).sum(dim=-1) / has_any_cmd.to(torch.float32).sum(dim=-1).clamp(min=1.0)
 
+        # v6.3: Follower dispersion / anti-clump telemetry (nearest-alive-follower distance & clump rate)
+        f_pos_next = p_next[:, :, 1:]  # (E, 2, N, 2)
+        f_al_next = alive_next[:, :, 1:]  # (E, 2, N)
+        f_cnt_next = f_al_next.to(torch.long).sum(dim=-1, keepdim=True)  # (E, 2, 1)
+        has_pair_mask = f_al_next & (f_cnt_next >= 2)
+        if N >= 2:
+            f_pair_dist = torch.cdist(f_pos_next, f_pos_next)  # (E, 2, N, N)
+            eye_N = torch.eye(N, dtype=torch.bool, device=self.device).view(1, 1, N, N)
+            f_pair_dist = torch.where(eye_N | (~f_al_next.unsqueeze(-2)), torch.full_like(f_pair_dist, float("inf")), f_pair_dist)
+            f_nn_d = f_pair_dist.min(dim=-1).values  # (E, 2, N)
+            clump_r = float(self.cfg.attack_splash_radius) if self.cfg.attack_splash_radius > 0.0 else 2.5
+            safe_nn_d = torch.where(has_pair_mask, f_nn_d, torch.zeros_like(f_nn_d))
+            pair_cnt_f = has_pair_mask.to(torch.float32).sum(dim=-1)  # (E, 2)
+            follower_nn_dist = safe_nn_d.sum(dim=-1) / pair_cnt_f.clamp(min=1.0)
+            follower_clump_rate = (has_pair_mask & (f_nn_d <= clump_r)).to(torch.float32).sum(dim=-1) / pair_cnt_f.clamp(min=1.0)
+            has_follower_pair = (pair_cnt_f > 0.5).to(torch.float32)
+        else:
+            follower_nn_dist = torch.zeros(E, 2, dtype=torch.float32, device=self.device)
+            follower_clump_rate = torch.zeros(E, 2, dtype=torch.float32, device=self.device)
+            has_follower_pair = torch.zeros(E, 2, dtype=torch.float32, device=self.device)
+
         info = {
             "winner": winner,
             "ko_done": ko_done,
@@ -1991,10 +2043,14 @@ class BatchedTeamBattleEnv:
             "cmd_coverage": cmd_coverage,
             "mean_cmd_age": mean_cmd_age,
             "mean_wp_dist": mean_wp_dist,
+            "follower_nn_dist": follower_nn_dist,
+            "follower_clump_rate": follower_clump_rate,
+            "has_follower_pair": has_follower_pair,
             "leader_on_vantage": leader_on_vantage.to(torch.float32),
             "collision_fallback": col_fallback,
             "max_penetration": max_pen,
             "damage_dealt": pending_dmg.sum(dim=-1).flip(dims=[1]),
+            "splash_damage_dealt": pending_splash_dmg.sum(dim=-1).flip(dims=[1]),
             "healing_done": pending_heal.sum(dim=-1),
             "invalid_skill_attempts": invalid_skill_attempts,
             "r_hp": r_hp,
@@ -2066,4 +2122,8 @@ class BatchedTeamBattleEnv:
             "leader_relayed_enemy_mask": le_rel.detach().cpu().numpy().copy(),
             "leader_direct_enemy_mask": le_dir.detach().cpu().numpy().copy(),
             "leader_bel_enemy_age": le_age.detach().cpu().numpy().copy(),
+            "attack_splash_radius": float(self.cfg.attack_splash_radius),
+            "attack_splash_ratio": float(self.cfg.attack_splash_ratio),
+            "last_hit_mask": self.last_hit_mask[e].detach().cpu().numpy().copy(),
+            "last_hit_pos": self.last_hit_pos[e].detach().cpu().numpy().copy(),
         }

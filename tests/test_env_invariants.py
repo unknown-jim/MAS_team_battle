@@ -248,7 +248,7 @@ class EnvInvariantTests(unittest.TestCase):
                 e.pos[0, 0, idx_u] = torch.tensor([-8.5 + 1.3 * idx_u, 8.5])
                 e.pos[0, 1, idx_u] = torch.tensor([8.5 - 1.3 * idx_u, -8.5])
             e.pos[0, 0, atk_idx] = torch.tensor([0.0, 0.0])
-            e.pos[0, 0, heal_idx] = torch.tensor([-1.5, 0.0])
+            e.pos[0, 0, heal_idx] = torch.tensor([-3.0, 0.0])
             e.pos[0, 1, atk_idx] = torch.tensor([1.5, 0.0])
 
         for e in (env1, env2):

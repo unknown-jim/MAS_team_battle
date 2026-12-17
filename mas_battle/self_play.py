@@ -87,7 +87,12 @@ class JointTeamPolicy:
             else self.scripted_leader
         )
         new_sf = (
-            ScriptedFollowerPolicy(self.scripted_follower.style, arena_half=ah)
+            ScriptedFollowerPolicy(
+                self.scripted_follower.style,
+                arena_half=ah,
+                attack_splash_radius=self.scripted_follower.attack_splash_radius,
+                attack_splash_ratio=self.scripted_follower.attack_splash_ratio,
+            )
             if need_f
             else self.scripted_follower
         )
@@ -171,6 +176,8 @@ class JointTeamPolicy:
         *,
         max_cache_age: int = BattleConfig.max_cache_age,
         scripted_leader_ttl: Optional[float] = None,
+        attack_splash_radius: float = BattleConfig.attack_splash_radius,
+        attack_splash_ratio: float = BattleConfig.attack_splash_ratio,
     ) -> "JointTeamPolicy":
         if not _is_strict_int(max_cache_age) or not (1 <= max_cache_age <= 1_000_000):
             raise ValueError(f"max_cache_age must be an int in [1, 1_000_000], got {max_cache_age!r}")
@@ -191,7 +198,12 @@ class JointTeamPolicy:
                 max_cache_age=max_cache_age,
                 scripted_leader_ttl=eff_sttl,
             ),
-            scripted_follower=ScriptedFollowerPolicy(style, arena_half=arena_half),
+            scripted_follower=ScriptedFollowerPolicy(
+                style,
+                arena_half=arena_half,
+                attack_splash_radius=attack_splash_radius,
+                attack_splash_ratio=attack_splash_ratio,
+            ),
         )
 
     @classmethod
@@ -833,6 +845,9 @@ def evaluate_matchup(
     wp_dists = []
     heal_totals = []
     dmg_totals = []
+    splash_dmg_totals = []
+    nn_dists = []
+    clump_rates = []
     vantage_rates = []
     col_fallback_rates = []
     uplink_del_rates = []
@@ -878,6 +893,10 @@ def evaluate_matchup(
         sum_wp = torch.zeros(n_g, device=dev)
         sum_heal = torch.zeros(n_g, device=dev)
         sum_dmg = torch.zeros(n_g, device=dev)
+        sum_splash_dmg = torch.zeros(n_g, device=dev)
+        sum_nn_dist = torch.zeros(n_g, device=dev)
+        sum_clump_rate = torch.zeros(n_g, device=dev)
+        pair_steps_taken = torch.zeros(n_g, device=dev)
         sum_vp = torch.zeros(n_g, device=dev)
         sum_col_fb = torch.zeros(n_g, device=dev)
         steps_taken = torch.zeros(n_g, device=dev)
@@ -924,6 +943,11 @@ def evaluate_matchup(
             sum_wp += info["mean_wp_dist"][:, p0_team] * af
             sum_heal += info["healing_done"][:, p0_team] * af
             sum_dmg += info["damage_dealt"][:, p0_team] * af
+            sum_splash_dmg += info["splash_damage_dealt"][:, p0_team] * af
+            pf = info["has_follower_pair"][:, p0_team] * af
+            pair_steps_taken += pf
+            sum_nn_dist += info["follower_nn_dist"][:, p0_team] * pf
+            sum_clump_rate += info["follower_clump_rate"][:, p0_team] * pf
             sum_vp += info["leader_on_vantage"][:, p0_team] * af
             sum_col_fb += info["collision_fallback"].to(torch.float32) * af
             if active.any():
@@ -975,6 +999,10 @@ def evaluate_matchup(
         wp_dists.extend((sum_wp / denom).cpu().tolist())
         heal_totals.extend(sum_heal.cpu().tolist())
         dmg_totals.extend(sum_dmg.cpu().tolist())
+        splash_dmg_totals.extend(sum_splash_dmg.cpu().tolist())
+        p_denom = pair_steps_taken.clamp(min=1.0)
+        nn_dists.extend((sum_nn_dist / p_denom).cpu().tolist())
+        clump_rates.extend((sum_clump_rate / p_denom).cpu().tolist())
         vantage_rates.extend((sum_vp / denom).cpu().tolist())
         col_fallback_rates.extend((sum_col_fb / denom).cpu().tolist())
 
@@ -1033,6 +1061,10 @@ def evaluate_matchup(
         "mean_wp_dist": float(np.mean(wp_dists)),
         "mean_healing_done": float(np.mean(heal_totals)),
         "mean_damage_dealt": float(np.mean(dmg_totals)),
+        "mean_splash_damage_dealt": float(np.mean(splash_dmg_totals)),
+        "splash_damage_share": float(np.sum(splash_dmg_totals) / max(1e-6, float(np.sum(dmg_totals)))),
+        "mean_follower_nn_dist": float(np.mean(nn_dists)),
+        "mean_follower_clump_rate": float(np.mean(clump_rates)),
         "mean_leader_vantage_rate": float(np.mean(vantage_rates)),
         "collision_fallback_rate": float(np.mean(col_fallback_rates)),
         "max_penetration": float(max_pen_all),
@@ -1175,6 +1207,8 @@ def evaluate_canonical_team_score(
                 arena_half=sc_cfg.arena_half,
                 max_cache_age=sc_cfg.max_cache_age,
                 scripted_leader_ttl=sc_cfg.scripted_leader_ttl,
+                attack_splash_radius=sc_cfg.attack_splash_radius,
+                attack_splash_ratio=sc_cfg.attack_splash_ratio,
             )
             res = evaluate_matchup(
                 pol_sc, opp,

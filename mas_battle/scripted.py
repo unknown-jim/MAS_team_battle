@@ -243,13 +243,41 @@ class ScriptedLeaderPolicy:
 
 
 class ScriptedFollowerPolicy:
-    """Competent rule-based Follower policy (strictly local FOV; zero hardcoded vision scalings)."""
+    """Competent rule-based Follower policy (strictly local FOV; zero hardcoded vision scalings).
 
-    def __init__(self, style: str = "balanced", arena_half: float = BattleConfig.arena_half):
+    When splash damage is enabled (`attack_splash_radius > 0` and `attack_splash_ratio > 0`),
+    attackers prioritize clustered targets in local FOV and all followers apply a local
+    anti-clump separation force during combat to spread outside splash radius.
+    """
+
+    def __init__(
+        self,
+        style: str = "balanced",
+        arena_half: float = BattleConfig.arena_half,
+        *,
+        attack_splash_radius: float = BattleConfig.attack_splash_radius,
+        attack_splash_ratio: float = BattleConfig.attack_splash_ratio,
+    ):
         if style not in ("balanced", "aggressive", "defensive"):
             raise ValueError(f"Unknown follower style: {style}")
+        if (
+            isinstance(attack_splash_radius, bool)
+            or not isinstance(attack_splash_radius, (int, float))
+            or not math.isfinite(float(attack_splash_radius))
+            or float(attack_splash_radius) < 0.0
+        ):
+            raise ValueError(f"attack_splash_radius must be finite >= 0, got {attack_splash_radius!r}")
+        if (
+            isinstance(attack_splash_ratio, bool)
+            or not isinstance(attack_splash_ratio, (int, float))
+            or not math.isfinite(float(attack_splash_ratio))
+            or not (0.0 <= float(attack_splash_ratio) <= 1.0)
+        ):
+            raise ValueError(f"attack_splash_ratio must be finite in [0, 1], got {attack_splash_ratio!r}")
         self.style = style
         self.arena_half = float(arena_half)
+        self.attack_splash_radius = float(attack_splash_radius)
+        self.attack_splash_ratio = float(attack_splash_ratio)
 
     @torch.no_grad()
     def act(self, obs: dict, team: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -261,6 +289,7 @@ class ScriptedFollowerPolicy:
         E, N, _ = f_self.shape
         device = f_self.device
         ah = self.arena_half
+        use_splash = (self.attack_splash_radius > 0.0) and (self.attack_splash_ratio > 0.0)
 
         is_heal = f_self[..., 8] > 0.5   # role_onehot idx 2
         rel_own_wp = f_self[..., 11:13] * ah
@@ -271,7 +300,19 @@ class ScriptedFollowerPolicy:
         cand_is_leader = skill_feats[..., 6]
         cand_is_healer = skill_feats[..., 7]
 
+        e_valid = enemy_ctx[..., -1] > 0.5
+        e_has = e_valid.any(dim=-1)
+        e_rel_all = enemy_ctx[..., 0:2] * ah  # (E, N, 6, 2)
+
         atk_score = (1.5 - cand_hp) + 0.6 * cand_is_leader + 0.25 * cand_is_healer
+        if use_splash:
+            # Count other visible enemies within splash radius of each candidate target (strictly local FOV, C_2 invariant)
+            cand_rel = skill_feats[..., 0:2] * ah  # (E, N, K_s, 2)
+            diff_ce = cand_rel.unsqueeze(3) - e_rel_all.unsqueeze(2)  # (E, N, K_s, 6, 2)
+            dist_ce = torch.linalg.norm(diff_ce, dim=-1)  # (E, N, K_s, 6)
+            other_in_splash = e_valid.unsqueeze(2) & (dist_ce > 0.05) & (dist_ce <= self.attack_splash_radius)
+            cluster_cnt = other_in_splash.to(torch.float32).sum(dim=-1)  # (E, N, K_s)
+            atk_score = atk_score + (0.45 * self.attack_splash_ratio / 0.5) * cluster_cnt
         heal_score = (1.5 - cand_hp) + 0.8 * cand_is_leader
         score = torch.where(is_heal.unsqueeze(-1), heal_score, atk_score)
         score = torch.where(cand_valid, score, torch.full_like(score, -1e9))
@@ -280,13 +321,12 @@ class ScriptedFollowerPolicy:
         has_legal = cand_valid.any(dim=-1)
         skill_slot = torch.where(has_legal, best_idx + 1, torch.zeros_like(best_idx))
 
-        # Recover true nearest enemy distance directly from relative displacement (never hardcoded ×12!)
-        e_valid = enemy_ctx[..., -1] > 0.5
-        e_has = e_valid.any(dim=-1)
-        nearest_e_rel = enemy_ctx[..., 0, 0:2] * ah
+        # Recover true nearest enemy distance directly from relative displacement (never hardcoded x12!)
+        nearest_e_rel = e_rel_all[..., 0, :]
         nearest_e_dist = torch.linalg.norm(nearest_e_rel, dim=-1)
 
         a_valid = ally_ctx[..., -1] > 0.5
+        a_rel_all = ally_ctx[..., 0:2] * ah  # (E, N, 6, 2)
         a_hp = ally_ctx[..., 5]
         a_lead = ally_ctx[..., 6]
         a_heal_prio = torch.where(
@@ -295,7 +335,7 @@ class ScriptedFollowerPolicy:
             torch.full_like(a_hp, -1.0),
         )
         best_a_val, best_a_idx = a_heal_prio.max(dim=-1)
-        best_a_rel = torch.gather(ally_ctx[..., 0:2], 2, best_a_idx.view(E, N, 1, 1).expand(E, N, 1, 2)).squeeze(2) * ah
+        best_a_rel = torch.gather(a_rel_all, 2, best_a_idx.view(E, N, 1, 1).expand(E, N, 1, 2)).squeeze(2)
         needs_ally_move = best_a_val > 0.02
 
         default_push = torch.tensor([1.0, 0.0], device=device).view(1, 1, 2).expand(E, N, 2)
@@ -317,6 +357,16 @@ class ScriptedFollowerPolicy:
         heal_vec = torch.where(enemy_close.unsqueeze(-1), heal_vec - 0.7 * nearest_e_rel, heal_vec)
 
         move_vec = torch.where(is_heal.unsqueeze(-1), heal_vec, atk_vec)
+        if use_splash:
+            # Local anti-clump separation during combat so followers fan out beyond splash radius (C_2 equivariant)
+            a_dist = torch.linalg.norm(a_rel_all, dim=-1)  # (E, N, 6)
+            sep_thresh = self.attack_splash_radius + 0.3
+            close_ally = a_valid & (a_dist > 1e-4) & (a_dist < sep_thresh)
+            rep_mag = torch.where(close_ally, (sep_thresh - a_dist) / max(1e-4, sep_thresh), torch.zeros_like(a_dist))
+            rep_dir = -a_rel_all / a_dist.clamp(min=1e-4).unsqueeze(-1)
+            sep_vec = (rep_dir * rep_mag.unsqueeze(-1)).sum(dim=2)  # (E, N, 2)
+            move_vec = torch.where(e_has.unsqueeze(-1), move_vec + 0.55 * sep_vec, move_vec)
+
         norm = torch.linalg.norm(move_vec, dim=-1, keepdim=True).clamp(min=1e-6)
         follower_move = torch.where(norm > 0.25, move_vec / norm, move_vec / 0.25).clamp(-1.0, 1.0)
 

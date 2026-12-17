@@ -703,7 +703,12 @@ def collect_follower_bc_dataset(
         exp_f_sc = (
             expert_follower
             if float(expert_follower.arena_half) == float(env.cfg.arena_half)
-            else ScriptedFollowerPolicy(expert_follower.style, arena_half=env.cfg.arena_half)
+            else ScriptedFollowerPolicy(
+                expert_follower.style,
+                arena_half=env.cfg.arena_half,
+                attack_splash_radius=env.cfg.attack_splash_radius,
+                attack_splash_ratio=env.cfg.attack_splash_ratio,
+            )
         )
         sc_rollouts_per_block = max(
             1,
@@ -1344,7 +1349,12 @@ def run_training(
             block_idx_per_scale[n] = -1
 
         if st == 1 and int(stage1_bc_steps) > 0 and init_checkpoint is None:
-            expert_follower = ScriptedFollowerPolicy(active_scripted_style, arena_half=battle_cfg.arena_half)
+            expert_follower = ScriptedFollowerPolicy(
+                active_scripted_style,
+                arena_half=battle_cfg.arena_half,
+                attack_splash_radius=battle_cfg.attack_splash_radius,
+                attack_splash_ratio=battle_cfg.attack_splash_ratio,
+            )
             f_ds, f_diag = collect_follower_bc_dataset(
                 envs, scale_list, pool, scripted_leader, expert_follower,
                 rollout_steps=rollout_steps,
