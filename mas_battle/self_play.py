@@ -394,6 +394,8 @@ class PFSPOpponentPool:
         max_cache_age: int = BattleConfig.max_cache_age,
         min_adaptive_ttl: float = BattleConfig.min_adaptive_ttl,
         scripted_leader_ttl: Optional[float] = None,
+        attack_splash_radius: float = BattleConfig.attack_splash_radius,
+        attack_splash_ratio: float = BattleConfig.attack_splash_ratio,
     ):
         if not _valid_arch_dims(hidden_dim, num_heads):
             raise ValueError(f"Invalid pool dims: hidden_dim={hidden_dim!r}, num_heads={num_heads!r}")
@@ -407,6 +409,11 @@ class PFSPOpponentPool:
                 f"Invalid pool TTL contract: max_cache_age={max_cache_age!r}, "
                 f"min_adaptive_ttl={min_adaptive_ttl!r}, scripted_leader_ttl={scripted_leader_ttl!r}"
             )
+        f32_max = float(np.finfo(np.float32).max)
+        if not _is_finite_real(attack_splash_radius) or float(attack_splash_radius) < 0.0 or float(attack_splash_radius) > (f32_max - 1.0):
+            raise ValueError(f"Invalid pool attack_splash_radius: {attack_splash_radius!r}")
+        if not _is_finite_real(attack_splash_ratio) or not (0.0 <= float(attack_splash_ratio) <= 1.0):
+            raise ValueError(f"Invalid pool attack_splash_ratio: {attack_splash_ratio!r}")
         self.hidden_dim = int(hidden_dim)
         self.num_heads = int(num_heads)
         self.max_snapshots = int(max_snapshots)
@@ -415,6 +422,8 @@ class PFSPOpponentPool:
         self.max_cache_age = int(max_cache_age)
         self.min_adaptive_ttl = float(min_adaptive_ttl)
         self.scripted_leader_ttl = float(eff_sttl)
+        self.attack_splash_radius = float(attack_splash_radius) + 0.0
+        self.attack_splash_ratio = float(attack_splash_ratio) + 0.0
         self.rng = np.random.default_rng(seed)
         self.entries: List[PFSPPoolEntry] = []
 
@@ -714,6 +723,8 @@ class PFSPOpponentPool:
                 arena_half=eff_ah,
                 max_cache_age=self.max_cache_age,
                 scripted_leader_ttl=self.scripted_leader_ttl,
+                attack_splash_radius=self.attack_splash_radius,
+                attack_splash_ratio=self.attack_splash_ratio,
             )
         if entry.follower_kind != "learned":
             raise ValueError(f"Invalid PFSP entry follower_kind: {entry.follower_kind!r}")
@@ -1000,9 +1011,11 @@ def evaluate_matchup(
         heal_totals.extend(sum_heal.cpu().tolist())
         dmg_totals.extend(sum_dmg.cpu().tolist())
         splash_dmg_totals.extend(sum_splash_dmg.cpu().tolist())
-        p_denom = pair_steps_taken.clamp(min=1.0)
-        nn_dists.extend((sum_nn_dist / p_denom).cpu().tolist())
-        clump_rates.extend((sum_clump_rate / p_denom).cpu().tolist())
+        valid_pair_ep = pair_steps_taken > 0.5
+        if bool(valid_pair_ep.any().item()):
+            p_denom = pair_steps_taken[valid_pair_ep]
+            nn_dists.extend((sum_nn_dist[valid_pair_ep] / p_denom).cpu().tolist())
+            clump_rates.extend((sum_clump_rate[valid_pair_ep] / p_denom).cpu().tolist())
         vantage_rates.extend((sum_vp / denom).cpu().tolist())
         col_fallback_rates.extend((sum_col_fb / denom).cpu().tolist())
 
@@ -1063,8 +1076,8 @@ def evaluate_matchup(
         "mean_damage_dealt": float(np.mean(dmg_totals)),
         "mean_splash_damage_dealt": float(np.mean(splash_dmg_totals)),
         "splash_damage_share": float(np.sum(splash_dmg_totals) / max(1e-6, float(np.sum(dmg_totals)))),
-        "mean_follower_nn_dist": float(np.mean(nn_dists)),
-        "mean_follower_clump_rate": float(np.mean(clump_rates)),
+        "mean_follower_nn_dist": float(np.mean(nn_dists)) if nn_dists else 0.0,
+        "mean_follower_clump_rate": float(np.mean(clump_rates)) if clump_rates else 0.0,
         "mean_leader_vantage_rate": float(np.mean(vantage_rates)),
         "collision_fallback_rate": float(np.mean(col_fallback_rates)),
         "max_penetration": float(max_pen_all),
@@ -1126,8 +1139,11 @@ def _policy_weight_digest_short(policy: JointTeamPolicy) -> str:
     s_l_mca = int(policy.scripted_leader.max_cache_age) if policy.scripted_leader is not None else -1
     s_l_ttl = repr(float(policy.scripted_leader.scripted_leader_ttl)) if policy.scripted_leader is not None else "none"
     s_f_style = policy.scripted_follower.style if policy.scripted_follower is not None else "none"
+    s_f_ah = repr(float(policy.scripted_follower.arena_half) + 0.0) if policy.scripted_follower is not None else "none"
+    s_f_sr = repr(float(policy.scripted_follower.attack_splash_radius) + 0.0) if policy.scripted_follower is not None else "none"
+    s_f_srat = repr(float(policy.scripted_follower.attack_splash_ratio) + 0.0) if policy.scripted_follower is not None else "none"
     return hashlib.sha256(
-        f"scripted:{policy.leader_kind}:{s_l_style}:ah={s_l_ah}:mca={s_l_mca}:ttl={s_l_ttl}:{policy.follower_kind}:{s_f_style}:{policy.policy_id}".encode("utf-8")
+        f"scripted:{policy.leader_kind}:{s_l_style}:ah={s_l_ah}:mca={s_l_mca}:ttl={s_l_ttl}:{policy.follower_kind}:{s_f_style}:fah={s_f_ah}:sr={s_f_sr}:srat={s_f_srat}:{policy.policy_id}".encode("utf-8")
     ).hexdigest()[:16]
 
 

@@ -7,8 +7,10 @@ from relative displacements (zero hardcoded vision-radius multipliers, zero glob
 from __future__ import annotations
 
 import math
+import numbers
 from typing import Tuple
 
+import numpy as np
 import torch
 
 from .config import BattleConfig
@@ -260,24 +262,28 @@ class ScriptedFollowerPolicy:
     ):
         if style not in ("balanced", "aggressive", "defensive"):
             raise ValueError(f"Unknown follower style: {style}")
+        f32_max = float(np.finfo(np.float32).max)
         if (
-            isinstance(attack_splash_radius, bool)
-            or not isinstance(attack_splash_radius, (int, float))
+            isinstance(attack_splash_radius, (bool, np.bool_))
+            or not isinstance(attack_splash_radius, numbers.Real)
             or not math.isfinite(float(attack_splash_radius))
             or float(attack_splash_radius) < 0.0
+            or float(attack_splash_radius) > (f32_max - 1.0)
         ):
-            raise ValueError(f"attack_splash_radius must be finite >= 0, got {attack_splash_radius!r}")
+            raise ValueError(
+                f"attack_splash_radius must be finite in [0, float32 max - 1], got {attack_splash_radius!r}"
+            )
         if (
-            isinstance(attack_splash_ratio, bool)
-            or not isinstance(attack_splash_ratio, (int, float))
+            isinstance(attack_splash_ratio, (bool, np.bool_))
+            or not isinstance(attack_splash_ratio, numbers.Real)
             or not math.isfinite(float(attack_splash_ratio))
             or not (0.0 <= float(attack_splash_ratio) <= 1.0)
         ):
             raise ValueError(f"attack_splash_ratio must be finite in [0, 1], got {attack_splash_ratio!r}")
         self.style = style
-        self.arena_half = float(arena_half)
-        self.attack_splash_radius = float(attack_splash_radius)
-        self.attack_splash_ratio = float(attack_splash_ratio)
+        self.arena_half = float(arena_half) + 0.0
+        self.attack_splash_radius = float(attack_splash_radius) + 0.0
+        self.attack_splash_ratio = float(attack_splash_ratio) + 0.0
 
     @torch.no_grad()
     def act(self, obs: dict, team: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

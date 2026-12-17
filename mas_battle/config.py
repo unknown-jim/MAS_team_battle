@@ -572,9 +572,9 @@ class BattleConfig:
             raise ValueError(
                 f"effective_vantage_leader_comm_radius ({eff_vp_comm!r}) must be finite and <= float32 max"
             )
-        if self.attack_splash_radius < 0.0 or self.attack_splash_radius > f32_max:
+        if self.attack_splash_radius < 0.0 or self.attack_splash_radius > (f32_max - 1.0):
             raise ValueError(
-                f"attack_splash_radius ({self.attack_splash_radius!r}) must be in [0, float32 max]"
+                f"attack_splash_radius ({self.attack_splash_radius!r}) must be in [0, float32 max - 1]"
             )
         if not (0.0 <= self.attack_splash_ratio <= 1.0):
             raise ValueError(

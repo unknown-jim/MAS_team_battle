@@ -11,6 +11,7 @@ import unittest
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 import torch
 
 from mas_battle.config import (
@@ -24,6 +25,8 @@ from mas_battle.mappo import _read_team_checkpoint, save_canonical_team_checkpoi
 from mas_battle.scripted import ScriptedFollowerPolicy
 from mas_battle.self_play import (
     JointTeamPolicy,
+    PFSPOpponentPool,
+    _policy_weight_digest_short,
     compute_base_protocol_signature,
     compute_canonical_eval_signature,
     evaluate_matchup,
@@ -239,6 +242,34 @@ class V63AttackSplashTests(unittest.TestCase):
                     self.assertFalse(r_save["updated"])
                     self.assertEqual(r_save["reason"], "eval_signature_mismatch")
                     self.assertEqual(dst.read_bytes(), orig_bytes)
+
+    def test_step3_audit_regressions_pfsp_forwarding_f32_overflow_numpy_and_digest(self):
+        # P1-1: PFSPOpponentPool forwards custom attack_splash_radius / ratio to scripted anchors
+        pool = PFSPOpponentPool(32, 4, attack_splash_radius=1.5, attack_splash_ratio=0.0)
+        anchor_entry = [e for e in pool.entries if e.follower_kind == "scripted"][0]
+        mat = pool.materialize(anchor_entry, device="cpu", arena_half=40.0)
+        self.assertEqual(mat.scripted_follower.arena_half, 40.0)
+        self.assertEqual(mat.scripted_follower.attack_splash_radius, 1.5)
+        self.assertEqual(mat.scripted_follower.attack_splash_ratio, 0.0)
+        for bad_r in (-0.1, float("nan"), float("inf"), True, 1e39, 1e308):
+            with self.assertRaises(ValueError):
+                PFSPOpponentPool(32, 4, attack_splash_radius=bad_r)
+
+        # P1-2: ScriptedFollowerPolicy accepts numpy float scalars & rejects float32 overflow / NaN / bool
+        sf_np = ScriptedFollowerPolicy("balanced", attack_splash_radius=np.float32(2.5), attack_splash_ratio=np.float64(0.5))
+        self.assertAlmostEqual(sf_np.attack_splash_radius, 2.5, places=5)
+        self.assertAlmostEqual(sf_np.attack_splash_ratio, 0.5, places=5)
+        for bad_r in (-0.1, float("nan"), float("inf"), True, np.bool_(True), 1e39, 1e308):
+            with self.assertRaises(ValueError):
+                ScriptedFollowerPolicy("balanced", attack_splash_radius=bad_r)
+        for bad_rat in (-0.1, 1.1, float("nan"), float("inf"), True, np.bool_(True)):
+            with self.assertRaises(ValueError):
+                ScriptedFollowerPolicy("balanced", attack_splash_ratio=bad_rat)
+
+        # P2-1: _policy_weight_digest_short distinguishes splash-on vs splash-off scripted policies
+        p_on = JointTeamPolicy.scripted("balanced", attack_splash_radius=2.5, attack_splash_ratio=0.5)
+        p_off = JointTeamPolicy.scripted("balanced", attack_splash_radius=0.0, attack_splash_ratio=0.0)
+        self.assertNotEqual(_policy_weight_digest_short(p_on), _policy_weight_digest_short(p_off))
 
 
 if __name__ == "__main__":

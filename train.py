@@ -702,7 +702,11 @@ def collect_follower_bc_dataset(
         )
         exp_f_sc = (
             expert_follower
-            if float(expert_follower.arena_half) == float(env.cfg.arena_half)
+            if (
+                float(expert_follower.arena_half) == float(env.cfg.arena_half)
+                and float(expert_follower.attack_splash_radius) == float(env.cfg.attack_splash_radius)
+                and float(expert_follower.attack_splash_ratio) == float(env.cfg.attack_splash_ratio)
+            )
             else ScriptedFollowerPolicy(
                 expert_follower.style,
                 arena_half=env.cfg.arena_half,
@@ -1098,6 +1102,8 @@ def run_training(
         max_cache_age=battle_cfg.max_cache_age,
         min_adaptive_ttl=battle_cfg.min_adaptive_ttl,
         scripted_leader_ttl=battle_cfg.scripted_leader_ttl,
+        attack_splash_radius=battle_cfg.attack_splash_radius,
+        attack_splash_ratio=battle_cfg.attack_splash_ratio,
     )
 
     loaded_pool_entries: List[dict] = []
