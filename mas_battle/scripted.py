@@ -248,8 +248,8 @@ class ScriptedFollowerPolicy:
     """Competent rule-based Follower policy (strictly local FOV; zero hardcoded vision scalings).
 
     When splash damage is enabled (`attack_splash_radius > 0` and `attack_splash_ratio > 0`),
-    attackers prioritize clustered targets in local FOV and all followers apply a local
-    anti-clump separation force during combat to spread outside splash radius.
+    attackers prioritize clustered targets in local FOV and all followers apply a normalized
+    local anti-clump separation force in both transit and combat to spread outside splash radius.
     """
 
     def __init__(
@@ -318,7 +318,7 @@ class ScriptedFollowerPolicy:
             dist_ce = torch.linalg.norm(diff_ce, dim=-1)  # (E, N, K_s, 6)
             other_in_splash = e_valid.unsqueeze(2) & (dist_ce > 0.05) & (dist_ce <= self.attack_splash_radius)
             cluster_cnt = other_in_splash.to(torch.float32).sum(dim=-1)  # (E, N, K_s)
-            atk_score = atk_score + (0.45 * self.attack_splash_ratio / 0.5) * cluster_cnt
+            atk_score = atk_score + (0.90 * self.attack_splash_ratio) * cluster_cnt
         heal_score = (1.5 - cand_hp) + 0.8 * cand_is_leader
         score = torch.where(is_heal.unsqueeze(-1), heal_score, atk_score)
         score = torch.where(cand_valid, score, torch.full_like(score, -1e9))
