@@ -39,7 +39,7 @@ class V63AttackSplashTests(unittest.TestCase):
         cfg = BattleConfig()
         self.assertEqual(OBS_VERSION, 6)
         self.assertEqual(cfg.attack_splash_radius, 2.5)
-        self.assertEqual(cfg.attack_splash_ratio, 0.50)
+        self.assertEqual(cfg.attack_splash_ratio, 1.00)
 
         # Validation rejects negative, >1 ratio, bool, NaN, inf, and float32 overflow
         for bad_r in (-0.01, float("nan"), float("inf"), True, 1e308, 1e39):
@@ -58,7 +58,8 @@ class V63AttackSplashTests(unittest.TestCase):
         self.assertNotEqual(sig_splash, sig_nosplash)
 
     def test_exact_enemy_only_splash_radius_boundary_stacking_and_corpse_exclusion(self):
-        cfg = BattleConfig(attack_damage=18.0, attack_splash_radius=2.5, attack_splash_ratio=0.50, ideal_broadcast=True)
+        # Exact 100% default splash verification: 2 attackers * 18.0 = 36.0 on BOTH primary u=1 and neighbor u=2
+        cfg = BattleConfig(attack_damage=18.0, attack_splash_radius=2.5, attack_splash_ratio=1.00, ideal_broadcast=True)
         env = BatchedTeamBattleEnv(num_followers=6, num_squads=2, num_envs=1, config=cfg, device="cpu", auto_reset=False)
         env.reset(seed=7, symmetric=False)
         atks = [i for i in range(1, 7) if int(env.roles[i].item()) == ROLE_ATTACKER]
@@ -109,17 +110,17 @@ class V63AttackSplashTests(unittest.TestCase):
         )
         # Primary target u=1: 2 * 18.0 = 36.0 (NEVER double-splashed by itself!)
         self.assertAlmostEqual(float((hp_before_r[1] - env.hp[0, 1, 1]).item()), 36.0, places=5)
-        # Alive neighbor u=2 at 2.49m: 2 * 9.0 = 18.0 splash damage!
-        self.assertAlmostEqual(float((hp_before_r[2] - env.hp[0, 1, 2]).item()), 18.0, places=5)
+        # Alive neighbor u=2 at 2.49m: 2 * 18.0 = 36.0 full AoE splash damage!
+        self.assertAlmostEqual(float((hp_before_r[2] - env.hp[0, 1, 2]).item()), 36.0, places=5)
         # Alive neighbor u=3 at 2.51m: 0.0 damage!
         self.assertAlmostEqual(float((hp_before_r[3] - env.hp[0, 1, 3]).item()), 0.0, places=5)
         # Dead corpse u=4 at 1.0m: stays 0.0!
         self.assertEqual(float(env.hp[0, 1, 4].item()), 0.0)
         # Nearby Blue ally at 1.0m from primary target: ZERO friendly fire!
         self.assertAlmostEqual(float((hp_before_b[ally_near] - env.hp[0, 0, ally_near]).item()), 0.0, places=5)
-        # Telemetry exactness: damage_dealt = 36 + 18 = 54, splash_damage_dealt = 18
-        self.assertAlmostEqual(float(info["damage_dealt"][0, 0].item()), 54.0, places=5)
-        self.assertAlmostEqual(float(info["splash_damage_dealt"][0, 0].item()), 18.0, places=5)
+        # Telemetry exactness: damage_dealt = 36 + 36 = 72, splash_damage_dealt = 36
+        self.assertAlmostEqual(float(info["damage_dealt"][0, 0].item()), 72.0, places=5)
+        self.assertAlmostEqual(float(info["splash_damage_dealt"][0, 0].item()), 36.0, places=5)
         self.assertAlmostEqual(float(info["damage_dealt"][0, 1].item()), 0.0, places=5)
         self.assertAlmostEqual(float(info["splash_damage_dealt"][0, 1].item()), 0.0, places=5)
 
@@ -142,7 +143,7 @@ class V63AttackSplashTests(unittest.TestCase):
         self.assertEqual(len(splash_patches_off), 0)
 
     def test_c2_mirror_equivariance_with_splash_and_scripted_anticlump_behavior(self):
-        cfg = BattleConfig(attack_splash_radius=2.5, attack_splash_ratio=0.50)
+        cfg = BattleConfig(attack_splash_radius=2.5, attack_splash_ratio=1.00)
         env = BatchedTeamBattleEnv(num_followers=6, num_squads=2, num_envs=2, config=cfg, device="cpu", auto_reset=False)
         obs = env.reset(seed=101, symmetric=True)
         pol = JointTeamPolicy.scripted("aggressive", arena_half=cfg.arena_half)
@@ -267,9 +268,16 @@ class V63AttackSplashTests(unittest.TestCase):
                 ScriptedFollowerPolicy("balanced", attack_splash_ratio=bad_rat)
 
         # P2-1: _policy_weight_digest_short distinguishes splash-on vs splash-off scripted policies
-        p_on = JointTeamPolicy.scripted("balanced", attack_splash_radius=2.5, attack_splash_ratio=0.5)
+        p_on = JointTeamPolicy.scripted("balanced", attack_splash_radius=2.5, attack_splash_ratio=1.0)
         p_off = JointTeamPolicy.scripted("balanced", attack_splash_radius=0.0, attack_splash_ratio=0.0)
         self.assertNotEqual(_policy_weight_digest_short(p_on), _policy_weight_digest_short(p_off))
+
+        # Verify normalized anti-clump separation genuinely widens follower nearest-neighbor spacing
+        cfg_sep = BattleConfig(max_steps=120)
+        res_on = evaluate_matchup(p_on, p_off, num_followers=12, num_squads=3, num_games=4, cfg=cfg_sep, device="cpu", seed=91)
+        res_off = evaluate_matchup(p_off, p_off, num_followers=12, num_squads=3, num_games=4, cfg=cfg_sep, device="cpu", seed=91)
+        self.assertGreater(res_on["mean_follower_nn_dist"], res_off["mean_follower_nn_dist"] + 0.12)
+        self.assertGreater(res_on["win_rate"], res_off["win_rate"])
 
 
 if __name__ == "__main__":

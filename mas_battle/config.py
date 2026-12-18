@@ -436,7 +436,7 @@ class BattleConfig:
     attack_range: float = 3.5
     attack_damage: float = 18.0
     attack_splash_radius: float = 2.5
-    attack_splash_ratio: float = 0.50
+    attack_splash_ratio: float = 1.00
 
     healer_max_hp: float = 110.0
     healer_max_speed: float = 2.4

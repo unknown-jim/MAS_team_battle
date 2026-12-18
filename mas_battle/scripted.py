@@ -363,18 +363,26 @@ class ScriptedFollowerPolicy:
         heal_vec = torch.where(enemy_close.unsqueeze(-1), heal_vec - 0.7 * nearest_e_rel, heal_vec)
 
         move_vec = torch.where(is_heal.unsqueeze(-1), heal_vec, atk_vec)
+        norm = torch.linalg.norm(move_vec, dim=-1, keepdim=True).clamp(min=1e-6)
+        follower_move = torch.where(norm > 0.25, move_vec / norm, move_vec / 0.25).clamp(-1.0, 1.0)
         if use_splash:
-            # Local anti-clump separation during combat so followers fan out beyond splash radius (C_2 equivariant)
+            # Local anti-clump separation applied AFTER base steering normalization so followers
+            # maintain >= splash_radius + 0.4 m spacing both in transit and during combat (C_2 equivariant).
             a_dist = torch.linalg.norm(a_rel_all, dim=-1)  # (E, N, 6)
-            sep_thresh = self.attack_splash_radius + 0.3
+            sep_thresh = min(float(np.finfo(np.float32).max), self.attack_splash_radius + 0.4)
             close_ally = a_valid & (a_dist > 1e-4) & (a_dist < sep_thresh)
             rep_mag = torch.where(close_ally, (sep_thresh - a_dist) / max(1e-4, sep_thresh), torch.zeros_like(a_dist))
             rep_dir = -a_rel_all / a_dist.clamp(min=1e-4).unsqueeze(-1)
             sep_vec = (rep_dir * rep_mag.unsqueeze(-1)).sum(dim=2)  # (E, N, 2)
-            move_vec = torch.where(e_has.unsqueeze(-1), move_vec + 0.55 * sep_vec, move_vec)
-
-        norm = torch.linalg.norm(move_vec, dim=-1, keepdim=True).clamp(min=1e-6)
-        follower_move = torch.where(norm > 0.25, move_vec / norm, move_vec / 0.25).clamp(-1.0, 1.0)
+            ratio_scale = min(1.0, max(0.35, self.attack_splash_ratio))
+            sep_w = torch.where(
+                e_has,
+                torch.full_like(a_dist[..., 0], 1.8 * ratio_scale),
+                torch.full_like(a_dist[..., 0], 0.85 * ratio_scale),
+            ).unsqueeze(-1)
+            comb = follower_move + sep_w * sep_vec
+            c_norm = torch.linalg.norm(comb, dim=-1, keepdim=True).clamp(min=1e-6)
+            follower_move = torch.where(c_norm > 1.0, comb / c_norm, comb).clamp(-1.0, 1.0)
 
         has_unrelayed = f_self[..., 19] > 0.5
         theta_norm = torch.where(has_unrelayed, torch.full((E, N), 0.75, device=device), torch.full((E, N), 0.20, device=device))
